@@ -785,9 +785,9 @@ where
         guild_id: GuildKey,
         bot_channel: ChannelKey,
         peers: Vec<VoicePeerSnapshot>,
-    ) {
+    ) -> VoiceUpdateDecision {
         self.inner
-            .bootstrap_voice_state(guild_id, bot_channel, peers);
+            .bootstrap_voice_state(guild_id, bot_channel, peers)
     }
 
     fn update_bot_voice_channel(&self, guild_id: GuildKey, new_channel: Option<ChannelKey>) {
@@ -1043,7 +1043,8 @@ mod tests {
             _guild_id: GuildKey,
             _bot_channel: ChannelKey,
             _peers: Vec<VoicePeerSnapshot>,
-        ) {
+        ) -> VoiceUpdateDecision {
+            VoiceUpdateDecision::Ignore
         }
 
         fn update_bot_voice_channel(&self, _guild_id: GuildKey, _new_channel: Option<ChannelKey>) {}

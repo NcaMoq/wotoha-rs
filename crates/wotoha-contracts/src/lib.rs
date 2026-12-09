@@ -752,7 +752,7 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
         guild_id: GuildKey,
         bot_channel: ChannelKey,
         peers: Vec<VoicePeerSnapshot>,
-    );
+    ) -> VoiceUpdateDecision;
 
     fn update_bot_voice_channel(&self, guild_id: GuildKey, new_channel: Option<ChannelKey>);
     fn clear_voice_state(&self, guild_id: GuildKey);

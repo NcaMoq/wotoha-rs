@@ -203,6 +203,7 @@ where
     automix_enabled: bool,
     automix_rearm_in_progress: Option<PlaybackId>,
     prefetch_generation: u64,
+    skip_generation: u64,
     /// Non-StartedLate arm failures claim this token while a fresh native
     /// deck is prepared.  It prevents a concurrent TransitionDue/rearm from
     /// promoting the stopped speculative deck and closes the ABA window after
@@ -357,6 +358,7 @@ where
             automix_enabled: false,
             automix_rearm_in_progress: None,
             prefetch_generation: 0,
+            skip_generation: 0,
             fallback_replacement_generation: None,
             transition_due: None,
             prepared_transition: None,
@@ -949,6 +951,7 @@ where
         let _operation = session.operation.lock().await;
         let (enabled, prepared) = {
             let mut playback = session.playback.lock();
+            playback.logical.current()?;
             if playback.automix_enabled {
                 playback.automix_enabled = false;
                 abort_analysis_tasks(&mut playback);
@@ -965,16 +968,73 @@ where
 
     pub async fn skip(&self, guild_id: GuildKey) -> Option<bool> {
         let session = self.get_session(guild_id)?;
-        let _operation = session.operation.lock().await;
 
-        let (was_looping, handle, retiring, fade_abort, prepared) = {
+        // Loop is mutually exclusive with AutoMix, so its skip path has no
+        // transition deck to serialize against. Clear it before waiting for
+        // any in-flight end handler; that handler may itself be resolving the
+        // looped track and hold the operation lock for the duration.
+        let loop_skip = {
             let mut playback = session.playback.lock();
+            if !playback.logical.is_looping() || playback.logical.current().is_none() {
+                None
+            } else {
+                playback.logical.disable_loop();
+                playback.skip_generation = playback.skip_generation.wrapping_add(1);
+                let playback_id = playback.current_playback_id;
+                let handle = playback.active_handle.take();
+                let retiring = playback.retiring_handle.take().map(|(_, handle)| handle);
+                let fade_abort = playback.fade_abort.take();
+                let prepared = invalidate_prepared_transition(&mut playback);
+                Some((playback_id, handle, retiring, fade_abort, prepared))
+            }
+        };
+
+        if let Some((playback_id, handle, retiring, fade_abort, prepared)) = loop_skip {
+            if let Some(abort) = fade_abort {
+                abort.abort();
+            }
+            if let Some(handle) = handle {
+                handle.stop();
+            }
+            if let Some(handle) = retiring {
+                handle.stop();
+            }
+            if let Some(handle) = prepared {
+                handle.stop();
+            }
+
+            // If an end handler already cleared the active playback id, its
+            // generation check will discard a loop replay and select from the
+            // queue. Otherwise start that same id-guarded path ourselves.
+            if let Some(playback_id) = playback_id {
+                let playback = self.clone();
+                let session_id = session.id;
+                tokio::spawn(async move {
+                    playback
+                        .advance(guild_id, session_id, playback_id, TrackEndReason::Stopped)
+                        .await;
+                });
+            }
+            return Some(true);
+        }
+
+        let (was_looping, playback_id, handle, retiring, fade_abort, prepared) = {
+            let _operation = session.operation.lock().await;
+            let mut playback = session.playback.lock();
+            let playback_id = playback.current_playback_id?;
             let was_looping = playback.logical.disable_loop();
             let handle = playback.active_handle.take();
             let retiring = playback.retiring_handle.take().map(|(_, handle)| handle);
             let fade_abort = playback.fade_abort.take();
             let prepared = invalidate_prepared_transition(&mut playback);
-            (was_looping, handle, retiring, fade_abort, prepared)
+            (
+                was_looping,
+                playback_id,
+                handle,
+                retiring,
+                fade_abort,
+                prepared,
+            )
         };
 
         if let Some(abort) = fade_abort {
@@ -990,6 +1050,17 @@ where
         if let Some(handle) = prepared {
             handle.stop();
         }
+
+        // Stopping a runtime handle normally produces TrackEnded, but that
+        // notification can be delayed behind other runtime events. Schedule
+        // the same id-guarded advance directly; a later TrackEnded is harmless.
+        let playback = self.clone();
+        let session_id = session.id;
+        tokio::spawn(async move {
+            playback
+                .advance(guild_id, session_id, playback_id, TrackEndReason::Stopped)
+                .await;
+        });
 
         Some(was_looping)
     }
@@ -1009,6 +1080,7 @@ where
         let _operation = session.operation.lock().await;
         let (shuffled, prepared) = {
             let mut playback = session.playback.lock();
+            playback.logical.current()?;
             let shuffled = playback.logical.toggle_shuffle();
             let prepared = invalidate_prepared_transition(&mut playback);
             (shuffled, prepared)
@@ -1030,6 +1102,7 @@ where
         let _operation = session.operation.lock().await;
         let (enabled, prepared) = {
             let mut playback = session.playback.lock();
+            playback.logical.current()?;
             playback.automix_enabled = !playback.automix_enabled;
             if playback.automix_enabled {
                 playback.logical.disable_loop();
@@ -1301,10 +1374,10 @@ where
         guild_id: GuildKey,
         bot_channel: ChannelKey,
         peers: Vec<VoicePeerSnapshot>,
-    ) {
+    ) -> VoiceUpdateDecision {
         let session = self.get_or_create_session(guild_id);
         let mut voice = session.voice.lock();
-        voice.bootstrap(bot_channel, peers);
+        voice.bootstrap(bot_channel, peers)
     }
 
     pub fn update_bot_voice_channel(&self, guild_id: GuildKey, new_channel: Option<ChannelKey>) {
@@ -1610,18 +1683,25 @@ where
         let mut expected_playback_id = Some(playback_id);
 
         loop {
-            let (next, prepared) = {
+            let (next, prepared, skip_generation, loop_repeat) = {
                 let mut playback = session.playback.lock();
                 if playback.current_playback_id != expected_playback_id {
                     return;
                 }
+                let loop_repeat = playback.logical.is_looping();
+                let skip_generation = playback.skip_generation;
                 playback.active_handle = None;
                 playback.current_playback_id = None;
                 playback.current_analysis = None;
                 playback.current_gain = 1.0;
                 playback.current_tempo = None;
                 let prepared = invalidate_prepared_transition(&mut playback);
-                (playback.logical.prepare_next_track(), prepared)
+                (
+                    playback.logical.prepare_next_track(),
+                    prepared,
+                    skip_generation,
+                    loop_repeat,
+                )
             };
             if let Some(handle) = prepared {
                 handle.stop();
@@ -1633,19 +1713,29 @@ where
 
             match self.play_request(guild_id, session_id, &next, 1.0).await {
                 Ok(started) => {
-                    {
+                    let skipped_loop_replay = {
                         let mut playback = session.playback.lock();
-                        playback.logical.replace_current(next);
-                        playback.current_playback_id = Some(started.playback_id);
-                        playback.active_handle = Some(started.handle);
-                        playback.current_analysis = started.analysis.clone();
-                        playback.current_gain = started.base_gain;
-                        if let (Some(current), Some(analysis)) =
-                            (playback.logical.current(), started.analysis)
-                        {
-                            let key = track_analysis_key(current);
-                            playback.analysis_by_key.insert(key, analysis);
+                        if loop_repeat && playback.skip_generation != skip_generation {
+                            true
+                        } else {
+                            playback.logical.replace_current(next);
+                            playback.current_playback_id = Some(started.playback_id);
+                            playback.active_handle = Some(started.handle.clone());
+                            playback.current_analysis = started.analysis.clone();
+                            playback.current_gain = started.base_gain;
+                            if let (Some(current), Some(analysis)) =
+                                (playback.logical.current(), started.analysis)
+                            {
+                                let key = track_analysis_key(current);
+                                playback.analysis_by_key.insert(key, analysis);
+                            }
+                            false
                         }
+                    };
+                    if skipped_loop_replay {
+                        started.handle.stop();
+                        expected_playback_id = None;
+                        continue;
                     }
                     self.spawn_relevant_analyses(guild_id, session_id);
                     return;
@@ -3495,8 +3585,8 @@ where
         guild_id: GuildKey,
         bot_channel: ChannelKey,
         peers: Vec<VoicePeerSnapshot>,
-    ) {
-        Self::bootstrap_voice_state(self, guild_id, bot_channel, peers);
+    ) -> VoiceUpdateDecision {
+        Self::bootstrap_voice_state(self, guild_id, bot_channel, peers)
     }
 
     fn update_bot_voice_channel(&self, guild_id: GuildKey, new_channel: Option<ChannelKey>) {
@@ -3527,7 +3617,11 @@ where
 }
 
 impl GuildVoiceIndex {
-    fn bootstrap(&mut self, bot_channel: ChannelKey, peers: Vec<VoicePeerSnapshot>) {
+    fn bootstrap(
+        &mut self,
+        bot_channel: ChannelKey,
+        peers: Vec<VoicePeerSnapshot>,
+    ) -> VoiceUpdateDecision {
         self.clear();
         self.bot_channel = Some(bot_channel);
         self.bootstrapped = true;
@@ -3535,6 +3629,8 @@ impl GuildVoiceIndex {
         for peer in peers {
             self.set_peer_channel(peer.user_id, Some(peer.channel_id));
         }
+
+        self.decision()
     }
 
     fn update_bot_channel(&mut self, new_channel: Option<ChannelKey>) {

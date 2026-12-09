@@ -294,12 +294,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         guild_key: GuildKey,
     ) {
         self.mode_nickname_states.remove(&guild_key);
+        // Disconnect playback before waiting for a player-panel edit. A slow
+        // Discord HTTP request must not keep the bot in an empty voice room.
+        self.control.disconnect_guild(guild_key).await;
         let panel_lock = self.player_panel_lock(guild_key);
         let _panel_guard = panel_lock.lock().await;
         self.player_panels.remove(&guild_key);
         self.player_panel_skip_pending.remove(&guild_key);
         drop(_panel_guard);
-        self.control.disconnect_guild(guild_key).await;
         self.apply_mode_nickname(ctx, guild_id, ModeNicknameState::default())
             .await;
     }
@@ -738,11 +740,27 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     self.record_active_voice_counts();
                     let serenity_guild_id = serenity::all::GuildId::new(guild_id.get());
                     let bot_user_id = UserKey::new(ctx.cache.current_user().id.get());
-                    self.control.bootstrap_voice_state(
+                    let guild_cache_available = ctx.cache.guild(serenity_guild_id).is_some();
+                    let voice_decision = self.control.bootstrap_voice_state(
                         guild_id,
                         channel_id,
                         self.guild_voice_snapshot(ctx, serenity_guild_id, bot_user_id),
                     );
+                    if guild_cache_available
+                        && voice_decision == VoiceUpdateDecision::DisconnectAlone
+                    {
+                        self.active_voice_channels.remove(&guild_id);
+                        self.record_active_voice_counts();
+                        self.notification_channels.remove(&guild_id);
+                        self.reset_disconnected_guild(ctx, serenity_guild_id, guild_id)
+                            .await;
+                        info!(
+                            guild_id = guild_id.get(),
+                            channel_id = channel_id.get(),
+                            "skipped voice reconnect because the channel is empty"
+                        );
+                        continue;
+                    }
                     if let Some(snapshot) = playback {
                         let mode_state = ModeNicknameState {
                             looping: snapshot.looping,
@@ -919,11 +937,27 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             .insert(guild_key, user_channel_key);
 
         let bot_user_id = UserKey::new(ctx.cache.current_user().id.get());
-        self.control.bootstrap_voice_state(
+        let guild_cache_available = ctx.cache.guild(guild_id).is_some();
+        let voice_decision = self.control.bootstrap_voice_state(
             guild_key,
             user_channel_key,
             self.guild_voice_snapshot(ctx, guild_id, bot_user_id),
         );
+        if guild_cache_available && voice_decision == VoiceUpdateDecision::DisconnectAlone {
+            self.active_voice_channels.remove(&guild_key);
+            self.record_active_voice_counts();
+            self.reset_disconnected_guild(ctx, guild_id, guild_key)
+                .await;
+            command
+                .create_followup(
+                    &ctx.http,
+                    CreateInteractionResponseFollowup::new()
+                        .flags(MessageFlags::EPHEMERAL)
+                        .embed(error_embed(MSG_JOIN_ACTIVE_VOICE)),
+                )
+                .await?;
+            return Ok(());
+        }
 
         match self.control.play(guild_key, &source_url).await {
             Ok(outcome) => {
@@ -1027,12 +1061,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         operational_metrics().observe_interaction_ack(interaction_started.elapsed());
 
         let skip_action = matches!(action, ComponentAction::Skip);
-        let panel_lock = skip_action.then(|| self.player_panel_lock(guild_key));
-        let _panel_guard = if let Some(panel_lock) = panel_lock.as_ref() {
-            Some(panel_lock.lock().await)
-        } else {
-            None
-        };
         let skipped_playback_id = if skip_action {
             self.control
                 .now_playing_snapshot(guild_key)
@@ -1041,17 +1069,23 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         } else {
             None
         };
+        if let Some(playback_id) = skipped_playback_id {
+            // Mark the outgoing panel before the skip. The periodic panel
+            // updater can then leave it alone without making this interaction
+            // wait behind a Discord edit holding the panel lock.
+            self.player_panel_skip_pending
+                .insert(guild_key, playback_id);
+        }
         let outcome = self
             .control
             .handle_component(guild_key, actor_channel, action)
             .await;
-        if matches!(&outcome, ComponentOutcome::Skip { .. })
+        if !matches!(&outcome, ComponentOutcome::Skip { .. })
             && let Some(playback_id) = skipped_playback_id
         {
             self.player_panel_skip_pending
-                .insert(guild_key, playback_id);
+                .remove_if(&guild_key, |_, pending| *pending == playback_id);
         }
-        drop(_panel_guard);
 
         let mode_update = match &outcome {
             ComponentOutcome::Skip { .. } => Some((None, Some(false), None)),
@@ -1332,13 +1366,38 @@ where
             return;
         }
 
-        let decision = self.control.apply_peer_voice_state(
-            guild_key,
-            user_id,
-            old.and_then(|state| state.channel_id)
-                .map(|channel_id| ChannelKey::new(channel_id.get())),
-            new_channel,
-        );
+        let old_channel = old
+            .and_then(|state| state.channel_id)
+            .map(|channel_id| ChannelKey::new(channel_id.get()));
+        let decision =
+            self.control
+                .apply_peer_voice_state(guild_key, user_id, old_channel, new_channel);
+        let active_channel = self
+            .active_voice_channels
+            .get(&guild_key)
+            .map(|channel_id| *channel_id.value());
+        let guild_cache_available = ctx.cache.guild(guild_id).is_some();
+        let decision = if let Some(active_channel) = active_channel
+            && guild_cache_available
+            && (old_channel != new_channel || decision == VoiceUpdateDecision::DisconnectAlone)
+        {
+            // Rebuild the peer index from the current guild cache whenever a
+            // member changes channels. Apply this event's user state over the
+            // cache snapshot so a stale cache entry cannot keep the room
+            // appearing occupied after its last member left.
+            let mut peers = self.guild_voice_snapshot(ctx, guild_id, bot_user_id);
+            peers.retain(|peer| peer.user_id != user_id);
+            if let Some(channel_id) = new_channel {
+                peers.push(VoicePeerSnapshot {
+                    user_id,
+                    channel_id,
+                });
+            }
+            self.control
+                .bootstrap_voice_state(guild_key, active_channel, peers)
+        } else {
+            decision
+        };
         if decision != VoiceUpdateDecision::DisconnectAlone {
             return;
         }
