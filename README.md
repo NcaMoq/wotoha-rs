@@ -89,6 +89,8 @@ The repository includes a clean-room analysis lab for testing beat and tempo cha
 
 There is no recorded demo asset in the repository yet. [docs/demo-capture.md](docs/demo-capture.md) describes a small, honest capture that would show the analysis inputs and selected handoff without inventing benchmark claims.
 
+The [`apps/web`](apps/web) directory contains an Astro + SolidJS music-room dashboard prototype. It currently uses local demo state; the bot does not expose a web API yet, so the page does not control live playback. See [apps/web/README.md](apps/web/README.md) to run it locally.
+
 ## Documentation and contributing
 
 - [AutoMix architecture](docs/automix.md)
