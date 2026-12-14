@@ -1,0 +1,958 @@
+import type { Env, PlaybackEvent, RoomCommand, RoomSnapshot } from "./types";
+import {
+  beginDiscordOAuth,
+  clearSessionCookie,
+  completeDiscordOAuth,
+  constantTimeSecretEqual,
+  createDevelopmentSession,
+  discordGuildsForSession,
+  invalidateGuildMembershipCache,
+  HttpError,
+  isLocalDevelopment,
+  isAllowedWebOrigin,
+  randomToken,
+  requireSession,
+  resolveSession,
+  setSessionCookie,
+  verifyCsrf,
+} from "./security";
+import { GuildRoom } from "./durable-room";
+
+export { GuildRoom };
+
+const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
+const MAX_BODY_BYTES = 1_000_000;
+const DISCORD_PROFILE_TTL_MS = 15 * 60 * 1000;
+
+interface GuildMemberProfile {
+  user_id: string;
+  display_name: string;
+  avatar_url: string;
+  updated_at_ms: number;
+}
+
+interface DiscordGuildMemberResponse {
+  nick?: unknown;
+  avatar?: unknown;
+  user?: {
+    id?: unknown;
+    username?: unknown;
+    global_name?: unknown;
+    avatar?: unknown;
+    discriminator?: unknown;
+  };
+}
+
+interface DiscordUserResponse {
+  id?: unknown;
+  username?: unknown;
+  global_name?: unknown;
+  avatar?: unknown;
+  discriminator?: unknown;
+}
+
+function json(value: unknown, status = 200, headers?: HeadersInit): Response {
+  const responseHeaders = new Headers(JSON_HEADERS);
+  if (headers) new Headers(headers).forEach((value, key) => responseHeaders.set(key, value));
+  return new Response(JSON.stringify(value), { status, headers: responseHeaders });
+}
+
+function discordAvatarUrl(guildId: string, userId: string, guildAvatar: string | null, userAvatar: string | null, discriminator: string | null): string {
+  const extension = (hash: string) => hash.startsWith("a_") ? "gif" : "png";
+  if (guildAvatar) {
+    return `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${encodeURIComponent(guildAvatar)}.${extension(guildAvatar)}?size=128`;
+  }
+  if (userAvatar) {
+    return `https://cdn.discordapp.com/avatars/${userId}/${encodeURIComponent(userAvatar)}.${extension(userAvatar)}?size=128`;
+  }
+  let index: number;
+  if (discriminator && discriminator !== "0" && /^\d+$/u.test(discriminator)) {
+    index = Number(discriminator) % 5;
+  } else {
+    try { index = Number((BigInt(userId) >> 22n) % 6n); } catch { index = 0; }
+  }
+  return `https://cdn.discordapp.com/embed/avatars/${index}.png`;
+}
+
+async function fetchGuildMemberProfile(env: Env, guildId: string, userId: string): Promise<GuildMemberProfile | null> {
+  const token = env.DISCORD_BOT_TOKEN?.trim();
+  if (!token) return null;
+  try {
+    const response = await fetch(`https://discord.com/api/v10/guilds/${guildId}/members/${userId}`, {
+      headers: { Authorization: `Bot ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (response.ok) {
+      const member = await response.json() as DiscordGuildMemberResponse;
+      const user = member.user;
+      if (!user || user.id !== userId || typeof user.username !== "string" || !user.username.trim()) return null;
+      const globalName = typeof user.global_name === "string" && user.global_name.trim() ? user.global_name.trim() : null;
+      const nickname = typeof member.nick === "string" && member.nick.trim() ? member.nick.trim() : null;
+      const username = user.username.trim();
+      const guildAvatar = typeof member.avatar === "string" ? member.avatar : null;
+      const userAvatar = typeof user.avatar === "string" ? user.avatar : null;
+      const discriminator = typeof user.discriminator === "string" ? user.discriminator : null;
+      return {
+        user_id: userId,
+        display_name: nickname ?? globalName ?? username,
+        avatar_url: discordAvatarUrl(guildId, userId, guildAvatar, userAvatar, discriminator),
+        updated_at_ms: Date.now(),
+      };
+    }
+
+    // A historical requester may no longer be in this guild, or this Worker may
+    // use a development Bot that is not installed there. Keep their global name
+    // and avatar available through Discord's user endpoint in either case.
+    if (response.status !== 403 && response.status !== 404) return null;
+    const userResponse = await fetch(`https://discord.com/api/v10/users/${userId}`, {
+      headers: { Authorization: `Bot ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (!userResponse.ok) return null;
+    const user = await userResponse.json() as DiscordUserResponse;
+    if (user.id !== userId || typeof user.username !== "string" || !user.username.trim()) return null;
+    const globalName = typeof user.global_name === "string" && user.global_name.trim() ? user.global_name.trim() : null;
+    const username = user.username.trim();
+    const userAvatar = typeof user.avatar === "string" ? user.avatar : null;
+    const discriminator = typeof user.discriminator === "string" ? user.discriminator : null;
+    return {
+      user_id: userId,
+      display_name: globalName ?? username,
+      avatar_url: discordAvatarUrl(guildId, userId, null, userAvatar, discriminator),
+      updated_at_ms: Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function attachRecapProfiles(env: Env, guildId: string, summary: unknown, persistProfiles = true): Promise<unknown> {
+  if (!summary || typeof summary !== "object" || Array.isArray(summary)) return summary;
+  const recap = summary as Record<string, unknown>;
+  const userIds = [...new Set(["top_listeners", "top_requesters"].flatMap((key) => {
+    const entries = recap[key];
+    if (!Array.isArray(entries)) return [];
+    return entries.flatMap((entry) => {
+      if (!entry || typeof entry !== "object") return [];
+      const userId = (entry as Record<string, unknown>).user_id;
+      return typeof userId === "string" && /^\d{1,20}$/u.test(userId) ? [userId] : [];
+    });
+  }))];
+  if (userIds.length === 0) return recap;
+
+  const placeholders = userIds.map((_, index) => `?${index + 2}`).join(", ");
+  const now = Date.now();
+  const profiles = await env.DB.prepare(
+    `SELECT user_id, display_name, avatar_url, updated_at_ms FROM guild_member_profiles
+      WHERE guild_id = ?1 AND user_id IN (${placeholders})`,
+  ).bind(guildId, ...userIds).all<GuildMemberProfile>();
+  const byUser = new Map(profiles.results.map((profile) => [profile.user_id, profile]));
+  const refreshIds = userIds.filter((userId) => {
+    const profile = byUser.get(userId);
+    return !profile || now - profile.updated_at_ms >= DISCORD_PROFILE_TTL_MS;
+  });
+
+  if (env.DISCORD_BOT_TOKEN && refreshIds.length > 0) {
+    let cursor = 0;
+    const refreshed: GuildMemberProfile[] = [];
+    const refreshWorker = async () => {
+      while (cursor < refreshIds.length) {
+        const userId = refreshIds[cursor++];
+        if (!userId) continue;
+        const profile = await fetchGuildMemberProfile(env, guildId, userId);
+        if (profile) {
+          byUser.set(userId, profile);
+          refreshed.push(profile);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, refreshIds.length) }, refreshWorker));
+    if (persistProfiles && refreshed.length > 0) {
+      await env.DB.batch(refreshed.map((profile) => env.DB.prepare(
+        `INSERT INTO guild_member_profiles (guild_id, user_id, display_name, avatar_url, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(guild_id, user_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           avatar_url = excluded.avatar_url,
+           updated_at_ms = excluded.updated_at_ms`,
+      ).bind(guildId, profile.user_id, profile.display_name, profile.avatar_url, profile.updated_at_ms)));
+    }
+  }
+
+  const missingIds = userIds.filter((userId) => !byUser.has(userId));
+  if (missingIds.length > 0) {
+    const sessionPlaceholders = missingIds.map((_, index) => `?${index + 2}`).join(", ");
+    const sessions = await env.DB.prepare(
+      `SELECT user_id, username, avatar FROM sessions
+        WHERE expires_at_ms > ?1 AND user_id IN (${sessionPlaceholders})
+        ORDER BY created_at_ms DESC`,
+    ).bind(now, ...missingIds).all<{ user_id: string; username: string; avatar: string | null }>();
+    for (const session of sessions.results) {
+      if (byUser.has(session.user_id)) continue;
+      const avatarUrl = session.avatar
+        ? `https://cdn.discordapp.com/avatars/${session.user_id}/${encodeURIComponent(session.avatar)}.${session.avatar.startsWith("a_") ? "gif" : "png"}?size=128`
+        : discordAvatarUrl(guildId, session.user_id, null, null, null);
+      byUser.set(session.user_id, {
+        user_id: session.user_id,
+        display_name: session.username,
+        avatar_url: avatarUrl,
+        updated_at_ms: now,
+      });
+    }
+  }
+
+  const withProfiles = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    return value.map((entry) => {
+      if (!entry || typeof entry !== "object") return entry;
+      const record = entry as Record<string, unknown>;
+      const profile = typeof record.user_id === "string" ? byUser.get(record.user_id) : undefined;
+      if (!profile) return entry;
+      return {
+        ...record,
+        display_name: profile.display_name,
+        avatar_url: profile.avatar_url,
+      };
+    });
+  };
+  return {
+    ...recap,
+    top_listeners: withProfiles(recap.top_listeners),
+    top_requesters: withProfiles(recap.top_requesters),
+  };
+}
+
+function errorResponse(error: unknown): Response {
+  if (error instanceof HttpError) return json({ error: { code: error.code } }, error.status);
+  console.error("request failed", error instanceof Error ? error.name : "unknown");
+  return json({ error: { code: "internal_error" } }, 500);
+}
+
+async function readJson(request: Request): Promise<unknown> {
+  const contentLength = Number(request.headers.get("Content-Length") ?? 0);
+  if (contentLength > MAX_BODY_BYTES) throw new HttpError(413, "payload_too_large");
+  const raw = await request.text();
+  if (new TextEncoder().encode(raw).byteLength > MAX_BODY_BYTES) throw new HttpError(413, "payload_too_large");
+  try { return JSON.parse(raw) as unknown; } catch { throw new HttpError(400, "invalid_json"); }
+}
+
+function guildIdFrom(path: string, prefix = "/api/guilds/"): string {
+  const remainder = path.slice(prefix.length);
+  const guildId = remainder.split("/")[0] ?? "";
+  if (!/^\d{1,20}$/u.test(guildId)) throw new HttpError(400, "invalid_guild_id");
+  return guildId;
+}
+
+async function requireGuildAccess(request: Request, env: Env, guildId: string) {
+  const session = requireSession(await resolveSession(request, env));
+  const isReadOnlyRequest = request.method === "GET" && !new URL(request.url).pathname.endsWith("/ws");
+  const guilds = await discordGuildsForSession(env, session, {
+    allowStaleOnFailure: isReadOnlyRequest,
+    requireFresh: !isReadOnlyRequest,
+  });
+  const guild = guilds.find((item) => item.id === guildId);
+  if (!guild) throw new HttpError(403, "guild_forbidden");
+  const installed = await env.DB.prepare(
+    "SELECT guild_id FROM guild_settings WHERE guild_id = ?1 AND bot_installed = 1",
+  ).bind(guildId).first<{ guild_id: string }>();
+  if (!installed) throw new HttpError(404, "guild_not_found");
+  return { session, guild, isManager: session.authMode === "development" || hasManageGuildPermission(guild.permissions) };
+}
+
+function hasManageGuildPermission(permissions: string): boolean {
+  try {
+    const value = BigInt(permissions);
+    return (value & ((1n << 3n) | (1n << 5n))) !== 0n;
+  } catch { return false; }
+}
+
+async function verifyInternal(request: Request, env: Env): Promise<void> {
+  const configured = env.INTERNAL_BOT_TOKEN;
+  const supplied = request.headers.get("Authorization")?.replace(/^Bearer\s+/iu, "") ?? "";
+  if (!configured || configured.length < 32 || !constantTimeSecretEqual(supplied, configured)) {
+    throw new HttpError(401, "internal_unauthorized");
+  }
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function isSafeArtworkUrl(value: unknown): value is string | null | undefined {
+  if (value === null || value === undefined) return true;
+  if (typeof value !== "string" || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) return false;
+    const secretish = new Set(["token", "sig", "signature", "auth", "auth_key", "key", "secret", "credential", "policy", "jwt", "hdnea"]);
+    for (const key of url.searchParams.keys()) {
+      const normalized = key.toLowerCase();
+      if (secretish.has(normalized) || normalized.startsWith("x-amz-") || normalized.startsWith("x-goog-")) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+function isSafePageUrl(value: unknown): value is string | null | undefined {
+  if (value === null || value === undefined) return true;
+  if (typeof value !== "string" || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) return false;
+    const host = url.hostname.toLowerCase();
+    if (["googlevideo.com", "sndcdn.com", "media-streaming.soundcloud.cloud", "video.twimg.com", "bcbits.com", "vod-progressive.akamaized.net", "vod-adaptive.akamaized.net", "usher.ttvnw.net", "dmc.nico"].some((domain) => host === domain || host.endsWith(`.${domain}`))) return false;
+    if (/\.(?:m3u8|mp3|m4a|mp4|aac|ts|webm)$/iu.test(url.pathname)) return false;
+    for (const key of url.searchParams.keys()) {
+      const normalized = key.toLowerCase();
+      if (["token", "access_token", "refresh_token", "oauth_token", "client_secret", "auth", "auth_key", "signature", "sig", "secret", "credential", "policy", "jwt", "hdnea", "expires", "exp", "download_token", "secret_token"].includes(normalized) || normalized.startsWith("x-amz-") || normalized.startsWith("x-goog-") || normalized.startsWith("x-ms-")) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+function validateEvent(value: unknown): PlaybackEvent {
+  if (!value || typeof value !== "object") throw new HttpError(400, "invalid_event");
+  const event = value as PlaybackEvent;
+  const p = event.playback;
+  if (event.schema_version !== 1 || event.event_type !== "playback.ended" || !p || typeof p !== "object") {
+    throw new HttpError(400, "unsupported_event_schema");
+  }
+  if (!/^[a-zA-Z0-9._:-]{1,128}$/u.test(p.playback_id) || !/^\d{1,20}$/u.test(p.guild_id)) {
+    throw new HttpError(400, "invalid_event_identity");
+  }
+  if (typeof p.source !== "string" || p.source.length < 1 || p.source.length > 64) throw new HttpError(400, "invalid_source");
+  for (const [name, id] of [["source_id", p.source_id], ["request_source_id", p.request_source_id]] as const) {
+    if (id !== null && (typeof id !== "string" || id.length > 512)) throw new HttpError(400, `invalid_${name}`);
+  }
+  for (const [name, id] of [["request_source", p.request_source], ["title", p.title], ["artist", p.artist], ["isrc", p.isrc], ["requested_by", p.requested_by]] as const) {
+    if (id !== null && (typeof id !== "string" || id.length > 512)) throw new HttpError(400, `invalid_${name}`);
+  }
+  if (!isSafeArtworkUrl(p.artwork_url)) throw new HttpError(400, "invalid_artwork_url");
+  if (!isSafePageUrl(p.request_url) || !isSafePageUrl(p.source_url)) throw new HttpError(400, "invalid_playback_page_url");
+  const integers = [p.started_at_ms, p.ended_at_ms, p.played_ms];
+  if (!integers.every((number) => Number.isSafeInteger(number) && number >= 0) || p.ended_at_ms < p.started_at_ms) {
+    throw new HttpError(400, "invalid_playback_times");
+  }
+  if (p.duration_ms !== null && (!Number.isSafeInteger(p.duration_ms) || p.duration_ms < 0)) throw new HttpError(400, "invalid_duration");
+  if (typeof p.end_reason !== "string" || p.end_reason.length > 32 || typeof p.enqueue_type !== "string" || p.enqueue_type.length > 32) {
+    throw new HttpError(400, "invalid_playback_classification");
+  }
+  if (!Array.isArray(event.listeners) || event.listeners.length > 200) throw new HttpError(400, "invalid_listeners");
+  const seen = new Set<string>();
+  for (const listener of event.listeners) {
+    if (!listener || !/^\d{1,20}$/u.test(listener.user_id) || !Number.isSafeInteger(listener.listened_ms) || listener.listened_ms < 0 || seen.has(listener.user_id)) {
+      throw new HttpError(400, "invalid_listener");
+    }
+    seen.add(listener.user_id);
+  }
+  return event;
+}
+
+async function ingestBatch(request: Request, env: Env): Promise<Response> {
+  await verifyInternal(request, env);
+  const body = await readJson(request) as { events?: unknown };
+  if (!Array.isArray(body?.events) || body.events.length > 25) throw new HttpError(400, "invalid_batch");
+  const events = body.events.map(validateEvent);
+  const hashes = new Map<string, { current: string; legacy: string[] }>();
+  for (const event of events) {
+    const id = event.playback.playback_id;
+    if (hashes.has(id)) throw new HttpError(400, "duplicate_playback_id_in_batch");
+    const current = await sha256Hex(canonical({
+      ...event,
+      playback: {
+        ...event.playback,
+        request_url: event.playback.request_url ?? null,
+        source_url: event.playback.source_url ?? null,
+      },
+    }));
+    const legacy: PlaybackEvent[] = [];
+    if (event.playback.request_url == null && event.playback.source_url == null) {
+      const beforePageUrls = structuredClone(event);
+      delete beforePageUrls.playback.request_url;
+      delete beforePageUrls.playback.source_url;
+      legacy.push(beforePageUrls);
+      if (event.playback.artwork_url == null) {
+        const beforeArtwork = structuredClone(beforePageUrls);
+        delete beforeArtwork.playback.artwork_url;
+        legacy.push(beforeArtwork);
+      }
+    }
+    hashes.set(id, { current, legacy: await Promise.all(legacy.map((value) => sha256Hex(canonical(value)))) });
+  }
+  if (events.length === 0) return json({ accepted: 0, inserted: 0, duplicates: 0, rejected: 0 });
+
+  let inserted = 0;
+  let duplicates = 0;
+  const touchedGuilds = new Set<string>();
+  const ids = events.map((event) => event.playback.playback_id);
+  const placeholders = ids.map((_, index) => `?${index + 1}`).join(", ");
+  const existingRows = await env.DB.prepare(
+    `SELECT playback_id, payload_hash FROM playback_history WHERE playback_id IN (${placeholders})`,
+  ).bind(...ids).all<{ playback_id: string; payload_hash: string | null }>();
+  const existingById = new Map(existingRows.results.map((row) => [row.playback_id, row.payload_hash]));
+
+  for (const event of events) {
+    const p = event.playback;
+    const eventHashes = hashes.get(p.playback_id)!;
+    const payloadHash = eventHashes.current;
+    touchedGuilds.add(p.guild_id);
+    if (existingById.has(p.playback_id)) {
+      const storedHash = existingById.get(p.playback_id);
+      if (storedHash !== payloadHash && !eventHashes.legacy.includes(storedHash ?? "")) throw new HttpError(409, "playback_id_payload_mismatch");
+      duplicates += 1;
+      continue;
+    }
+    const statements: D1PreparedStatement[] = [env.DB.prepare(
+      `INSERT INTO playback_history
+       (playback_id, guild_id, source, source_id, request_source, request_source_id, request_url, source_url, title, artist,
+        duration_ms, isrc, requested_by, started_at_ms, ended_at_ms, played_ms, end_reason,
+        enqueue_type, played_ms_quality, artwork_url, payload_hash)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+       ON CONFLICT(playback_id) DO NOTHING`,
+    ).bind(p.playback_id, p.guild_id, p.source, p.source_id, p.request_source, p.request_source_id,
+      p.request_url ?? null, p.source_url ?? null, p.title, p.artist, p.duration_ms, p.isrc,
+      p.requested_by, p.started_at_ms, p.ended_at_ms, p.played_ms, p.end_reason,
+      p.enqueue_type, p.played_ms_quality,
+      p.artwork_url ?? null, payloadHash)];
+    for (const listener of event.listeners) {
+      statements.push(env.DB.prepare(
+        "INSERT INTO listening_history (playback_id, user_id, listened_ms) VALUES (?1, ?2, ?3) ON CONFLICT(playback_id, user_id) DO NOTHING",
+      ).bind(p.playback_id, listener.user_id, listener.listened_ms));
+    }
+    // Each playback row and its listeners commit in one D1 transaction. A trigger
+    // rejects a conflicting ID even when a concurrent request wins the insert race.
+    try {
+      const results = await env.DB.batch(statements);
+      if ((results[0]?.meta.changes ?? 1) === 0) duplicates += 1;
+      else inserted += 1;
+    } catch {
+      const raced = await env.DB.prepare("SELECT payload_hash FROM playback_history WHERE playback_id = ?1")
+        .bind(p.playback_id).first<{ payload_hash: string | null }>();
+      if (raced?.payload_hash === payloadHash || eventHashes.legacy.includes(raced?.payload_hash ?? "")) { duplicates += 1; continue; }
+      if (raced) throw new HttpError(409, "playback_id_payload_mismatch");
+      throw new HttpError(503, "database_unavailable");
+    }
+  }
+  const now = Date.now();
+  if (touchedGuilds.size > 0) {
+    await env.DB.batch([...touchedGuilds].map((guildId) => env.DB.prepare(
+      "INSERT INTO guild_settings (guild_id, bot_installed, first_seen_at_ms, last_seen_at_ms) VALUES (?1, 1, ?2, ?2) ON CONFLICT(guild_id) DO NOTHING",
+    ).bind(guildId, now)));
+  }
+  return json({ accepted: inserted, inserted, duplicates, rejected: 0 });
+}
+
+function roomStub(env: Env, guildId: string): DurableObjectStub<import("./durable-room").GuildRoom> {
+  return env.GUILD_ROOM.get(env.GUILD_ROOM.idFromName(guildId));
+}
+
+async function roomRequest(env: Env, guildId: string, path: string, init?: RequestInit): Promise<Response> {
+  return roomStub(env, guildId).fetch(`https://guild-room/${path.replace(/^\//u, "")}?guild_id=${guildId}`, init);
+}
+
+function cursorEncode(startedAtMs: number, playbackId: string): string {
+  const raw = JSON.stringify([startedAtMs, playbackId]);
+  return btoa(raw).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+}
+
+function cursorDecode(value: string): [number, string] {
+  if (value.length > 256) throw new HttpError(400, "invalid_cursor");
+  try {
+    const raw = atob(value.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - value.length % 4) % 4));
+    const pair = JSON.parse(raw) as unknown;
+    if (Array.isArray(pair) && Number.isSafeInteger(pair[0]) && typeof pair[1] === "string" && pair[1].length <= 128) return [pair[0], pair[1]];
+  } catch { /* invalid cursor */ }
+  throw new HttpError(400, "invalid_cursor");
+}
+
+async function generatePersonalReplay(env: Env, userId: string, year: number) {
+  if (!Number.isSafeInteger(year) || year < 2000 || year > 2200) throw new HttpError(400, "invalid_replay_year");
+  const generatedAtMs = Date.now();
+  const currentYear = new Date(generatedAtMs).getUTCFullYear();
+  const periodStartMs = Date.UTC(year, 0, 1);
+  const periodEndMs = year === currentYear ? generatedAtMs : Date.UTC(year + 1, 0, 1);
+  const trackIdentity = `CASE WHEN p.isrc IS NOT NULL AND p.isrc != '' THEN 'isrc:' || UPPER(p.isrc)
+    WHEN p.source_id IS NOT NULL AND p.source_id != '' THEN p.source || ':' || p.source_id
+    ELSE 'playback:' || p.playback_id END`;
+
+  const [listeningStats, requestStats, listeningTracks, requestTracks, artists, monthly, topServer] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(DISTINCT p.playback_id) AS playback_count,
+      COALESCE(SUM(l.listened_ms), 0) AS total_listened_ms,
+      COUNT(DISTINCT ${trackIdentity}) AS unique_track_count,
+      MIN(p.started_at_ms) AS data_available_from_ms
+      FROM listening_history l JOIN playback_history p USING(playback_id)
+      WHERE l.user_id = ?1 AND p.started_at_ms >= ?2 AND p.started_at_ms < ?3`)
+      .bind(userId, periodStartMs, periodEndMs).first<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT COUNT(*) AS request_count,
+      COALESCE(SUM(played_ms), 0) AS requested_played_ms,
+      MIN(started_at_ms) AS data_available_from_ms
+      FROM playback_history WHERE requested_by = ?1 AND started_at_ms >= ?2 AND started_at_ms < ?3`)
+      .bind(userId, periodStartMs, periodEndMs).first<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT MAX(p.title) AS title, MAX(p.artist) AS artist, MAX(p.artwork_url) AS artwork_url,
+      CASE WHEN COUNT(DISTINCT p.source_url) = 1 THEN MAX(p.source_url) ELSE NULL END AS source_url,
+      MAX(p.source) AS source, MAX(p.source_id) AS source_id, MAX(p.isrc) AS isrc,
+      COUNT(DISTINCT p.playback_id) AS playback_count, COALESCE(SUM(l.listened_ms), 0) AS listened_ms
+      FROM listening_history l JOIN playback_history p USING(playback_id)
+      WHERE l.user_id = ?1 AND p.started_at_ms >= ?2 AND p.started_at_ms < ?3
+      GROUP BY ${trackIdentity}
+      ORDER BY COUNT(DISTINCT p.playback_id) DESC, SUM(l.listened_ms) DESC LIMIT 10`)
+      .bind(userId, periodStartMs, periodEndMs).all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT MAX(title) AS title, MAX(artist) AS artist, MAX(artwork_url) AS artwork_url,
+      CASE WHEN COUNT(DISTINCT source_url) = 1 THEN MAX(source_url) ELSE NULL END AS source_url,
+      MAX(source) AS source, MAX(source_id) AS source_id, MAX(isrc) AS isrc,
+      COUNT(*) AS request_count, COALESCE(SUM(played_ms), 0) AS played_ms
+      FROM playback_history WHERE requested_by = ?1 AND started_at_ms >= ?2 AND started_at_ms < ?3
+      GROUP BY CASE WHEN isrc IS NOT NULL AND isrc != '' THEN 'isrc:' || UPPER(isrc)
+        WHEN source_id IS NOT NULL AND source_id != '' THEN source || ':' || source_id
+        ELSE 'playback:' || playback_id END
+      ORDER BY COUNT(*) DESC, SUM(played_ms) DESC LIMIT 10`)
+      .bind(userId, periodStartMs, periodEndMs).all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT p.artist AS artist, COUNT(DISTINCT p.playback_id) AS playback_count,
+      COALESCE(SUM(l.listened_ms), 0) AS listened_ms
+      FROM listening_history l JOIN playback_history p USING(playback_id)
+      WHERE l.user_id = ?1 AND p.started_at_ms >= ?2 AND p.started_at_ms < ?3
+        AND p.artist IS NOT NULL AND p.artist != ''
+      GROUP BY p.artist COLLATE NOCASE
+      ORDER BY COUNT(DISTINCT p.playback_id) DESC, SUM(l.listened_ms) DESC LIMIT 10`)
+      .bind(userId, periodStartMs, periodEndMs).all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT strftime('%Y-%m', p.started_at_ms / 1000, 'unixepoch') AS month,
+      COUNT(DISTINCT p.playback_id) AS playback_count, COALESCE(SUM(l.listened_ms), 0) AS listened_ms
+      FROM listening_history l JOIN playback_history p USING(playback_id)
+      WHERE l.user_id = ?1 AND p.started_at_ms >= ?2 AND p.started_at_ms < ?3
+      GROUP BY month ORDER BY month`)
+      .bind(userId, periodStartMs, periodEndMs).all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT p.guild_id, COUNT(DISTINCT p.playback_id) AS playback_count,
+      COALESCE(SUM(l.listened_ms), 0) AS listened_ms
+      FROM listening_history l JOIN playback_history p USING(playback_id)
+      WHERE l.user_id = ?1 AND p.started_at_ms >= ?2 AND p.started_at_ms < ?3
+      GROUP BY p.guild_id
+      ORDER BY COUNT(DISTINCT p.playback_id) DESC, SUM(l.listened_ms) DESC, p.guild_id ASC LIMIT 1`)
+      .bind(userId, periodStartMs, periodEndMs).first<Record<string, unknown>>(),
+  ]);
+
+  const listeningCount = Number(listeningStats?.playback_count ?? 0);
+  const requestCount = Number(requestStats?.request_count ?? 0);
+  if (listeningCount === 0 && requestCount === 0) return null;
+  const listeningAvailableFrom = listeningStats?.data_available_from_ms == null
+    ? null
+    : Number(listeningStats.data_available_from_ms);
+  const requestAvailableFrom = requestStats?.data_available_from_ms == null
+    ? null
+    : Number(requestStats.data_available_from_ms);
+
+  return {
+    schema_version: 1,
+    algorithm_version: "personal-d1-v1",
+    generated_at_ms: generatedAtMs,
+    period_start_ms: periodStartMs,
+    period_end_ms: periodEndMs,
+    data_available_from_ms: listeningAvailableFrom,
+    is_final: year < currentYear,
+    summary: {
+      listening: {
+        available: listeningCount > 0,
+        total_listened_ms: listeningCount > 0 ? Number(listeningStats?.total_listened_ms ?? 0) : null,
+        playback_count: listeningCount > 0 ? listeningCount : null,
+        unique_track_count: listeningCount > 0 ? Number(listeningStats?.unique_track_count ?? 0) : null,
+        top_tracks: listeningTracks.results,
+        top_artists: artists.results,
+        monthly: monthly.results,
+        top_server: topServer ? {
+          guild_id: String(topServer.guild_id),
+          playback_count: Number(topServer.playback_count ?? 0),
+          listened_ms: Number(topServer.listened_ms ?? 0),
+        } : null,
+        data_available_from_ms: listeningAvailableFrom,
+        missing_data_is_zero: false,
+      },
+      requests: {
+        available: requestAvailableFrom !== null,
+        request_count: requestCount,
+        requested_played_ms: Number(requestStats?.requested_played_ms ?? 0),
+        data_available_from_ms: requestAvailableFrom,
+        top_tracks: requestTracks.results,
+      },
+    },
+  };
+}
+
+async function handle(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (request.method === "OPTIONS") return new Response(null, { status: 204 });
+
+  if (path === "/api/auth/discord" && request.method === "GET") return beginDiscordOAuth(request, env);
+  if (path === "/api/auth/discord/callback" && request.method === "GET") return completeDiscordOAuth(request, env);
+  if (path === "/api/auth/dev" && request.method === "POST") {
+    if (!isLocalDevelopment(env)) throw new HttpError(404, "not_found");
+    const { token, csrfToken } = await createDevelopmentSession(env);
+    return json({ user: { id: env.DEV_USER_ID ?? "987654321012345678", username: env.DEV_USERNAME ?? "Local Developer" }, csrf_token: csrfToken }, 201, { "Set-Cookie": setSessionCookie(env, token) });
+  }
+  if (path === "/api/auth/logout" && request.method === "POST") {
+    const session = requireSession(await resolveSession(request, env));
+    await verifyCsrf(request, env, session);
+    await env.DB.prepare("DELETE FROM sessions WHERE session_id_hash = ?1").bind(session.sessionHash).run();
+    invalidateGuildMembershipCache(session.sessionHash);
+    return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookie(env) });
+  }
+  if (path === "/api/me" && request.method === "GET") {
+    const session = requireSession(await resolveSession(request, env));
+    return json({ user: { id: session.userId, username: session.username, avatar: session.avatar }, csrf_token: session.csrfToken });
+  }
+  const personalReplayMatch = path.match(/^\/api\/me\/recaps\/(\d{4})$/u);
+  if (personalReplayMatch && request.method === "GET") {
+    const session = requireSession(await resolveSession(request, env));
+    const recap = await generatePersonalReplay(env, session.userId, Number(personalReplayMatch[1]));
+    return recap ? json({ recap }) : json({ error: { code: "recap_not_found" } }, 404);
+  }
+  if (path === "/api/me/history" && request.method === "GET") {
+    const session = requireSession(await resolveSession(request, env));
+    const limitRaw = Number(url.searchParams.get("limit") ?? 50);
+    const limit = Number.isSafeInteger(limitRaw) ? Math.max(1, Math.min(100, limitRaw)) : 50;
+    const cursor = url.searchParams.get("cursor");
+    const after = cursor ? cursorDecode(cursor) : null;
+    const statement = after
+      ? env.DB.prepare(`SELECT playback_id, source, source_id, isrc, request_source, request_source_id,
+          request_url, source_url, title, artist, artwork_url, duration_ms, started_at_ms, ended_at_ms,
+          played_ms, played_ms_quality, end_reason, enqueue_type,
+          CASE WHEN enqueue_type IN ('loop', 'loop_heuristic') THEN 1 ELSE 0 END AS loop_count
+          FROM playback_history WHERE requested_by = ?1 AND (started_at_ms, playback_id) < (?2, ?3)
+          ORDER BY started_at_ms DESC, playback_id DESC LIMIT ?4`)
+        .bind(session.userId, after[0], after[1], limit + 1)
+      : env.DB.prepare(`SELECT playback_id, source, source_id, isrc, request_source, request_source_id,
+          request_url, source_url, title, artist, artwork_url, duration_ms, started_at_ms, ended_at_ms,
+          played_ms, played_ms_quality, end_reason, enqueue_type,
+          CASE WHEN enqueue_type IN ('loop', 'loop_heuristic') THEN 1 ELSE 0 END AS loop_count
+          FROM playback_history WHERE requested_by = ?1
+          ORDER BY started_at_ms DESC, playback_id DESC LIMIT ?2`)
+        .bind(session.userId, limit + 1);
+    const rows = await statement.all<Record<string, unknown>>();
+    const hasMore = rows.results.length > limit;
+    const items = rows.results.slice(0, limit);
+    const last = items.at(-1);
+    return json({
+      items,
+      next_cursor: hasMore && last
+        ? cursorEncode(Number(last.started_at_ms), String(last.playback_id))
+        : null,
+    });
+  }
+  if (path === "/api/me/favorites" && request.method === "GET") {
+    const session = requireSession(await resolveSession(request, env));
+    const result = await env.DB.prepare(
+      `SELECT favorite_key, source, source_id, isrc, title, artist, artwork_url, source_url, duration_ms, liked_at_ms
+         FROM user_favorites WHERE user_id = ?1
+        ORDER BY liked_at_ms DESC, favorite_key ASC`,
+    ).bind(session.userId).all();
+    return json({ favorites: result.results });
+  }
+  if (path === "/api/me/favorites" && request.method === "POST") {
+    const session = requireSession(await resolveSession(request, env));
+    await verifyCsrf(request, env, session);
+    const rawBody = await readJson(request);
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) throw new HttpError(400, "invalid_favorite_track");
+    const body = rawBody as Record<string, unknown>;
+    const source = typeof body.source === "string" ? body.source.trim().toLowerCase() : "";
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    if (!source || source.length > 64 || /[\u0000-\u001f\u007f]/u.test(source) || !title || title.length > 512) throw new HttpError(400, "invalid_favorite_track");
+    const nullableText = (key: string, maxLength: number): string | null => {
+      const value = body[key];
+      if (value === null || value === undefined) return null;
+      if (typeof value !== "string" || value.length > maxLength) throw new HttpError(400, `invalid_favorite_${key}`);
+      const trimmed = value.trim();
+      return trimmed || null;
+    };
+    const sourceId = nullableText("source_id", 512);
+    const isrc = nullableText("isrc", 32)?.toUpperCase() ?? null;
+    const artist = nullableText("artist", 512);
+    const artworkUrl = body.artwork_url === undefined ? null : body.artwork_url;
+    const sourceUrl = body.source_url === undefined ? null : body.source_url;
+    if (!isSafeArtworkUrl(artworkUrl) || !isSafePageUrl(sourceUrl)) throw new HttpError(400, "invalid_favorite_url");
+    const durationMs: number | null = body.duration_ms === null || body.duration_ms === undefined
+      ? null
+      : typeof body.duration_ms === "number" ? body.duration_ms : Number.NaN;
+    if (durationMs !== null && (!Number.isSafeInteger(durationMs) || durationMs < 0)) throw new HttpError(400, "invalid_favorite_duration");
+    const normalizedTitle = title.normalize("NFKC").replace(/\s+/gu, " ").toLocaleLowerCase();
+    const normalizedArtist = (artist ?? "").normalize("NFKC").replace(/\s+/gu, " ").toLocaleLowerCase();
+    const identity = isrc
+      ? `isrc:${isrc}`
+      : sourceId
+        ? `source:${source}:${sourceId}`
+        : `metadata:${canonical([source, normalizedTitle, normalizedArtist, durationMs === null ? null : Math.round(durationMs / 1000)])}`;
+    const favoriteKey = await sha256Hex(identity);
+    const likedAtMs = Date.now();
+    await env.DB.prepare(
+      `INSERT INTO user_favorites
+        (user_id, favorite_key, source, source_id, isrc, title, artist, artwork_url, source_url, duration_ms, liked_at_ms)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+       ON CONFLICT(user_id, favorite_key) DO UPDATE SET
+         source = excluded.source, source_id = excluded.source_id, isrc = excluded.isrc,
+         title = excluded.title, artist = excluded.artist, artwork_url = excluded.artwork_url,
+         source_url = excluded.source_url, duration_ms = excluded.duration_ms`,
+    ).bind(session.userId, favoriteKey, source, sourceId, isrc, title, artist, artworkUrl ?? null, sourceUrl ?? null, durationMs, likedAtMs).run();
+    const favorite = await env.DB.prepare(
+      `SELECT favorite_key, source, source_id, isrc, title, artist, artwork_url, source_url, duration_ms, liked_at_ms
+         FROM user_favorites WHERE user_id = ?1 AND favorite_key = ?2`,
+    ).bind(session.userId, favoriteKey).first();
+    return json({ favorite }, 201);
+  }
+  if (path.startsWith("/api/me/favorites/") && request.method === "DELETE") {
+    const session = requireSession(await resolveSession(request, env));
+    await verifyCsrf(request, env, session);
+    const favoriteKey = path.slice("/api/me/favorites/".length);
+    if (!/^[a-f0-9]{64}$/u.test(favoriteKey)) throw new HttpError(400, "invalid_favorite_key");
+    await env.DB.prepare("DELETE FROM user_favorites WHERE user_id = ?1 AND favorite_key = ?2").bind(session.userId, favoriteKey).run();
+    return json({ ok: true });
+  }
+  if (path === "/api/guilds" && request.method === "GET") {
+    const session = requireSession(await resolveSession(request, env));
+    const discordGuilds = await discordGuildsForSession(env, session, { allowStaleOnFailure: true });
+    if (discordGuilds.length === 0) return json({ guilds: [] });
+    const installed = await env.DB.prepare("SELECT guild_id FROM guild_settings WHERE bot_installed = 1").all<{ guild_id: string }>();
+    const available = new Set(installed.results.map((row) => row.guild_id));
+    return json({ guilds: discordGuilds.filter((guild) => available.has(guild.id)).map(({ permissions: _permissions, ...guild }) => guild) });
+  }
+  if (path === "/internal/telemetry/batch" && request.method === "POST") return ingestBatch(request, env);
+
+  if (path === "/internal/recaps/guild" && request.method === "POST") {
+    await verifyInternal(request, env);
+    const payload = await readJson(request) as Record<string, unknown>;
+    return saveRecap(env, payload, false);
+  }
+  if (path === "/internal/recaps/user" && request.method === "POST") {
+    await verifyInternal(request, env);
+    const payload = await readJson(request) as Record<string, unknown>;
+    return saveRecap(env, payload, true);
+  }
+
+  if (path === "/internal/bot/ws" && request.method === "GET") {
+    await verifyInternal(request, env);
+    const guildId = url.searchParams.get("guild_id") ?? "";
+    if (!/^\d{1,20}$/u.test(guildId) || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") throw new HttpError(400, "invalid_bot_websocket");
+    const now = Date.now();
+    await env.DB.prepare("INSERT INTO guild_settings (guild_id, bot_installed, first_seen_at_ms, last_seen_at_ms) VALUES (?1, 1, ?2, ?2) ON CONFLICT(guild_id) DO UPDATE SET bot_installed=1, last_seen_at_ms=excluded.last_seen_at_ms")
+      .bind(guildId, now).run();
+    const stub = roomStub(env, guildId);
+    return stub.fetch(new Request(`https://guild-room/bot?guild_id=${guildId}`, request));
+  }
+
+  if (path.startsWith("/api/guilds/")) {
+    const guildId = guildIdFrom(path);
+    const { session, isManager } = await requireGuildAccess(request, env, guildId);
+    if (path === `/api/guilds/${guildId}/room-profiles` && request.method === "GET") {
+      const requestedIds = url.searchParams.getAll("user_id");
+      if (requestedIds.length > 100 || requestedIds.some((userId) => !/^\d{1,20}$/u.test(userId))) {
+        throw new HttpError(400, "invalid_user_ids");
+      }
+      const room = await roomRequest(env, guildId, "snapshot");
+      const snapshot = await room.json() as Partial<RoomSnapshot>;
+      const availableIds = new Set<string>([
+        ...(snapshot.voice_members ?? []),
+        ...(snapshot.current?.requester_id ? [snapshot.current.requester_id] : []),
+        ...(snapshot.queue ?? []).flatMap((track) => track.requester_id ? [track.requester_id] : []),
+      ]);
+      const userIds = [...new Set(requestedIds)].filter((userId) => availableIds.has(userId));
+      if (userIds.length === 0) return json({ profiles: [] });
+      const enriched = await attachRecapProfiles(env, guildId, {
+        top_listeners: userIds.map((user_id) => ({ user_id })),
+        top_requesters: [],
+      }, false) as { top_listeners?: Array<Record<string, unknown>> };
+      return json({ profiles: enriched.top_listeners ?? [] });
+    }
+    if (path === `/api/guilds/${guildId}` && request.method === "GET") {
+      const room = await roomRequest(env, guildId, "snapshot");
+      return withNoStore(room);
+    }
+    if (path === `/api/guilds/${guildId}/playback` && request.method === "GET") {
+      const room = await roomRequest(env, guildId, "snapshot");
+      const value = await room.json();
+      return json({ playback: (value as { current?: unknown }).current ?? null, state: (value as { state?: unknown }).state ?? "offline", connected: (value as { connected?: unknown }).connected ?? false });
+    }
+    if (path === `/api/guilds/${guildId}/queue` && request.method === "GET") {
+      const room = await roomRequest(env, guildId, "snapshot");
+      const value = await room.json();
+      return json({ queue: (value as { queue?: unknown }).queue ?? [], queue_count: (value as { queue_count?: unknown }).queue_count ?? 0, state: (value as { state?: unknown }).state ?? "offline" });
+    }
+    if (path === `/api/guilds/${guildId}/queue` && request.method === "POST") {
+      await verifyCsrf(request, env, session);
+      const body = await readJson(request) as { url?: unknown; command_id?: unknown; process_epoch?: unknown; revision?: unknown };
+      if (typeof body.url !== "string" || body.url.length < 1 || body.url.length > 2048 || !/^https?:\/\//iu.test(body.url)) throw new HttpError(400, "invalid_url");
+      return sendRoomCommand(env, guildId, { type: "enqueue", command_id: body.command_id, user_id: session.userId, url: body.url, process_epoch: body.process_epoch, revision: body.revision });
+    }
+    if (path === `/api/guilds/${guildId}/playback/skip` && request.method === "POST") {
+      await verifyCsrf(request, env, session);
+      const body = await readJson(request) as Record<string, unknown>;
+      return sendRoomCommand(env, guildId, { type: "skip", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+    }
+    if (path === `/api/guilds/${guildId}/playback/stop` && request.method === "POST") {
+      await verifyCsrf(request, env, session);
+      const body = await readJson(request) as Record<string, unknown>;
+      return sendRoomCommand(env, guildId, { type: "stop", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+    }
+    if (path === `/api/guilds/${guildId}/playback/loop` && request.method === "POST") {
+      await verifyCsrf(request, env, session);
+      const body = await readJson(request) as Record<string, unknown>;
+      return sendRoomCommand(env, guildId, { type: "toggle_loop", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+    }
+    if (path === `/api/guilds/${guildId}/playback/shuffle` && request.method === "POST") {
+      await verifyCsrf(request, env, session);
+      const body = await readJson(request) as Record<string, unknown>;
+      return sendRoomCommand(env, guildId, { type: "toggle_shuffle", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+    }
+    if (path === `/api/guilds/${guildId}/history` && request.method === "GET") {
+      const limitRaw = Number(url.searchParams.get("limit") ?? 50);
+      const limit = Number.isSafeInteger(limitRaw) ? Math.max(1, Math.min(100, limitRaw)) : 50;
+      const cursor = url.searchParams.get("cursor");
+      const after = cursor ? cursorDecode(cursor) : null;
+        const statement = after
+        ? env.DB.prepare(`SELECT playback_id, source, source_id, isrc, request_source, request_source_id, request_url, source_url, title, artist, artwork_url,
+          duration_ms, started_at_ms, ended_at_ms, played_ms, played_ms_quality, end_reason, enqueue_type,
+          CASE WHEN enqueue_type IN ('loop', 'loop_heuristic') THEN 1 ELSE 0 END AS loop_count,
+          CASE WHEN enqueue_type = 'loop' THEN 'measured' WHEN enqueue_type = 'loop_heuristic' THEN 'estimated' ELSE 'none' END AS loop_count_quality,
+          requested_by
+          FROM playback_history WHERE guild_id = ?1 AND (started_at_ms, playback_id) < (?2, ?3)
+          ORDER BY started_at_ms DESC, playback_id DESC LIMIT ?4`)
+          .bind(guildId, after[0], after[1], limit + 1)
+        : env.DB.prepare(`SELECT playback_id, source, source_id, isrc, request_source, request_source_id, request_url, source_url, title, artist, artwork_url,
+          duration_ms, started_at_ms, ended_at_ms, played_ms, played_ms_quality, end_reason, enqueue_type,
+          CASE WHEN enqueue_type IN ('loop', 'loop_heuristic') THEN 1 ELSE 0 END AS loop_count,
+          CASE WHEN enqueue_type = 'loop' THEN 'measured' WHEN enqueue_type = 'loop_heuristic' THEN 'estimated' ELSE 'none' END AS loop_count_quality,
+          requested_by
+          FROM playback_history WHERE guild_id = ?1 ORDER BY started_at_ms DESC, playback_id DESC LIMIT ?2`)
+          .bind(guildId, limit + 1);
+      const rows = await statement.all<Record<string, unknown>>();
+      const hasMore = rows.results.length > limit;
+      const pageRows = rows.results.slice(0, limit);
+      const requesterIds = [...new Set(pageRows.flatMap((row) =>
+        typeof row.requested_by === "string" && /^\d{1,20}$/u.test(row.requested_by) ? [row.requested_by] : [],
+      ))];
+      const requesterProfiles = requesterIds.length > 0
+        ? await attachRecapProfiles(env, guildId, {
+          top_listeners: requesterIds.map((user_id) => ({ user_id })),
+          top_requesters: [],
+        }) as { top_listeners?: Array<{ user_id: string; avatar_url?: string | null }> }
+        : null;
+      const requesterAvatars = new Map((requesterProfiles?.top_listeners ?? []).flatMap((profile) =>
+        profile.avatar_url ? [[profile.user_id, profile.avatar_url] as const] : [],
+      ));
+      const page: Record<string, unknown>[] = pageRows.map((row) => {
+        const requesterId = typeof row.requested_by === "string" && /^\d{1,20}$/u.test(row.requested_by) ? row.requested_by : null;
+        const visibleRecord = isManager ? { ...row } : Object.fromEntries(
+          Object.entries(row).filter(([key]) => key !== "requested_by"),
+        );
+        return {
+          ...visibleRecord,
+          requester_avatar_url: requesterId
+            ? requesterAvatars.get(requesterId) ?? discordAvatarUrl(guildId, requesterId, null, null, null)
+            : null,
+        };
+      });
+      const last = page.at(-1);
+      return json({ items: page, next_cursor: hasMore && last ? cursorEncode(Number(last.started_at_ms), String(last.playback_id)) : null });
+    }
+    const recapMatch = path.match(new RegExp(`^/api/guilds/${guildId}/recaps/(\\d{4})(/me)?$`, "u"));
+    if (recapMatch && request.method === "GET") {
+      const year = Number(recapMatch[1]);
+      if (recapMatch[2]) {
+        const session = requireSession(await resolveSession(request, env));
+        const row = await env.DB.prepare("SELECT schema_version, algorithm_version, generated_at_ms, period_start_ms, period_end_ms, data_available_from_ms, is_final, summary_json FROM user_recaps WHERE guild_id = ?1 AND user_id = ?2 AND year = ?3")
+          .bind(guildId, session.userId, year).first<Record<string, unknown>>();
+        return row ? json({ recap: { ...row, summary: JSON.parse(String(row.summary_json)), summary_json: undefined } }) : json({ error: { code: "recap_not_found" } }, 404);
+      }
+      const row = await env.DB.prepare("SELECT schema_version, algorithm_version, generated_at_ms, period_start_ms, period_end_ms, data_available_from_ms, is_final, summary_json FROM guild_recaps WHERE guild_id = ?1 AND year = ?2")
+        .bind(guildId, year).first<Record<string, unknown>>();
+      return row ? json({ recap: { ...row, summary: await attachRecapProfiles(env, guildId, JSON.parse(String(row.summary_json))), summary_json: undefined } }) : json({ error: { code: "recap_not_found" } }, 404);
+    }
+    if (path === `/api/guilds/${guildId}/ws` && request.method === "GET") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") throw new HttpError(400, "websocket_required");
+      const target = new Request(`https://guild-room/client?guild_id=${guildId}`, request);
+      return roomStub(env, guildId).fetch(target);
+    }
+  }
+  throw new HttpError(404, "not_found");
+}
+
+function withNoStore(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("Cache-Control", "no-store");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+async function sendRoomCommand(env: Env, guildId: string, raw: Record<string, unknown>): Promise<Response> {
+  if (typeof raw.command_id !== "string" || !/^[0-9a-fA-F-]{36}$/u.test(raw.command_id) ||
+      typeof raw.process_epoch !== "string" || raw.process_epoch.length > 100 ||
+      !Number.isSafeInteger(raw.revision) || Number(raw.revision) < 0) throw new HttpError(400, "invalid_command");
+  const command = { ...raw, guild_id: guildId };
+  return roomRequest(env, guildId, "command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command) });
+}
+
+async function saveRecap(env: Env, value: Record<string, unknown>, user: boolean): Promise<Response> {
+  const guild = value.guild_id;
+  const userId = value.user_id;
+  const year = value.year;
+  const schema = value.schema_version;
+  const algorithm = value.algorithm_version;
+  const generated = value.generated_at_ms;
+  const start = value.period_start_ms;
+  const end = value.period_end_ms;
+  const available = value.data_available_from_ms ?? null;
+  const final = value.is_final === true ? 1 : 0;
+  const summary = value.summary;
+  if (typeof guild !== "string" || !/^\d{1,20}$/u.test(guild) || (user && (typeof userId !== "string" || !/^\d{1,20}$/u.test(userId))) ||
+      !Number.isSafeInteger(year) || Number(year) < 2000 || Number(year) > 2200 || !Number.isSafeInteger(schema) ||
+      typeof algorithm !== "string" || algorithm.length > 64 || ![generated, start, end].every((item) => Number.isSafeInteger(item)) ||
+      Number(end) < Number(start) || (available !== null && !Number.isSafeInteger(available)) || !summary || typeof summary !== "object") {
+    throw new HttpError(400, "invalid_recap");
+  }
+  const summaryJson = JSON.stringify(summary);
+  if (summaryJson.length > 100_000) throw new HttpError(413, "recap_too_large");
+  const sql = user
+    ? `INSERT INTO user_recaps (guild_id, user_id, year, schema_version, algorithm_version, generated_at_ms, period_start_ms, period_end_ms, data_available_from_ms, is_final, summary_json)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+       ON CONFLICT(guild_id, user_id, year) DO UPDATE SET schema_version=excluded.schema_version, algorithm_version=excluded.algorithm_version, generated_at_ms=excluded.generated_at_ms, period_start_ms=excluded.period_start_ms, period_end_ms=excluded.period_end_ms, data_available_from_ms=excluded.data_available_from_ms, is_final=excluded.is_final, summary_json=excluded.summary_json`
+    : `INSERT INTO guild_recaps (guild_id, year, schema_version, algorithm_version, generated_at_ms, period_start_ms, period_end_ms, data_available_from_ms, is_final, summary_json)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+       ON CONFLICT(guild_id, year) DO UPDATE SET schema_version=excluded.schema_version, algorithm_version=excluded.algorithm_version, generated_at_ms=excluded.generated_at_ms, period_start_ms=excluded.period_start_ms, period_end_ms=excluded.period_end_ms, data_available_from_ms=excluded.data_available_from_ms, is_final=excluded.is_final, summary_json=excluded.summary_json`;
+  const statement = user
+    ? env.DB.prepare(sql).bind(guild, userId, year, schema, algorithm, generated, start, end, available, final, summaryJson)
+    : env.DB.prepare(sql).bind(guild, year, schema, algorithm, generated, start, end, available, final, summaryJson);
+  await statement.run();
+  return json({ ok: true }, 201);
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    const isWorkerRoute = path === "/api" || path.startsWith("/api/") ||
+      path === "/internal" || path.startsWith("/internal/");
+    if (!isWorkerRoute) return env.ASSETS.fetch(request);
+
+    const origin = request.headers.get("Origin");
+    let result: Response;
+    try {
+      result = await handle(request, env);
+    } catch (error) {
+      result = errorResponse(error);
+    }
+    if (result.status === 101) return result;
+    const headers = new Headers(result.headers);
+    if (isAllowedWebOrigin(origin, env, request.url)) {
+      headers.set("Access-Control-Allow-Origin", origin!);
+      headers.set("Access-Control-Allow-Credentials", "true");
+      headers.set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token");
+      headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+      headers.append("Vary", "Origin");
+    }
+    return new Response(result.body, { status: result.status, statusText: result.statusText, headers });
+  },
+};

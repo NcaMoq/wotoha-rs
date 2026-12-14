@@ -12,10 +12,11 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::{
-    Mutex as AsyncMutex, Notify, Semaphore,
+    Mutex as AsyncMutex, Notify, Semaphore, broadcast,
     mpsc::{self, error::TrySendError},
     oneshot,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use wotoha_contracts::{
     ChannelKey, EnqueueOutcome, FrameScheduledTransitionSupport, GuildKey, MediaBackend,
@@ -41,6 +42,7 @@ use wotoha_core::{
     loudness::loudness_normalization_gain,
     operational_metrics,
 };
+use wotoha_telemetry::{PlaybackStart, TelemetryRecorder};
 
 use crate::playback_events::{
     MAX_CRITICAL_EVENT_OVERFLOW, is_critical_runtime_event, queue_critical_overflow,
@@ -128,6 +130,7 @@ struct PlaybackCoordinatorInner<M: MediaBackend, R: VoiceRuntime> {
     media: M,
     runtime: R,
     events: RuntimeEventSink,
+    state_updates: broadcast::Sender<GuildKey>,
     sessions: DashMap<GuildKey, SessionHandle<M::Error, R::Error>>,
     next_session_id: AtomicU64,
     next_playback_id: AtomicU64,
@@ -140,6 +143,14 @@ struct PlaybackCoordinatorInner<M: MediaBackend, R: VoiceRuntime> {
     event_workers: DashMap<GuildKey, EventWorker>,
     next_event_worker_id: AtomicU64,
     event_concurrency: Arc<Semaphore>,
+    telemetry: parking_lot::RwLock<Option<TelemetryRecorder>>,
+    request_contexts: DashMap<(GuildKey, wotoha_core::TrackRequestId), RequestContext>,
+    telemetry_playback_ids: DashMap<(GuildKey, PlaybackId), String>,
+}
+
+#[derive(Clone, Copy)]
+struct RequestContext {
+    requested_by: Option<UserKey>,
 }
 
 #[derive(Clone)]
@@ -204,6 +215,7 @@ where
     automix_rearm_in_progress: Option<PlaybackId>,
     prefetch_generation: u64,
     skip_generation: u64,
+    loop_restart_cancel: Option<(u64, CancellationToken)>,
     /// Non-StartedLate arm failures claim this token while a fresh native
     /// deck is prepared.  It prevents a concurrent TransitionDue/rearm from
     /// promoting the stopped speculative deck and closes the ABA window after
@@ -302,6 +314,7 @@ struct FallbackTransitionSpec {
 struct GuildVoiceIndex {
     bot_channel: Option<ChannelKey>,
     peers_by_user: HashMap<UserKey, ChannelKey>,
+    deafened_users: HashSet<UserKey>,
     peer_counts_by_channel: HashMap<ChannelKey, usize>,
     bootstrapped: bool,
 }
@@ -359,6 +372,7 @@ where
             automix_rearm_in_progress: None,
             prefetch_generation: 0,
             skip_generation: 0,
+            loop_restart_cancel: None,
             fallback_replacement_generation: None,
             transition_due: None,
             prepared_transition: None,
@@ -460,11 +474,13 @@ where
         automix_beatmatch: BeatmatchBlendConfig,
     ) -> Self {
         let (events, receiver) = RuntimeEventSink::channel();
+        let (state_updates, _) = broadcast::channel(256);
         let playback = Self {
             inner: Arc::new(PlaybackCoordinatorInner {
                 media,
                 runtime,
                 events,
+                state_updates,
                 sessions: DashMap::new(),
                 next_session_id: AtomicU64::new(1),
                 next_playback_id: AtomicU64::new(1),
@@ -477,10 +493,103 @@ where
                 event_workers: DashMap::new(),
                 next_event_worker_id: AtomicU64::new(1),
                 event_concurrency: Arc::new(Semaphore::new(GLOBAL_EVENT_CONCURRENCY)),
+                telemetry: parking_lot::RwLock::new(None),
+                request_contexts: DashMap::new(),
+                telemetry_playback_ids: DashMap::new(),
             }),
         };
         playback.spawn_runtime_event_loop(receiver);
         playback
+    }
+
+    /// Attach the optional best-effort telemetry recorder before the coordinator is shared.
+    pub fn with_telemetry(self, telemetry: TelemetryRecorder) -> Self {
+        *self.inner.telemetry.write() = Some(telemetry);
+        self
+    }
+
+    /// Subscribe to bounded, best-effort guild state invalidations. Consumers
+    /// should fetch a fresh snapshot; this is not a state replication log.
+    pub fn subscribe_state_updates(&self) -> broadcast::Receiver<GuildKey> {
+        self.inner.state_updates.subscribe()
+    }
+
+    fn notify_state(&self, guild_id: GuildKey) {
+        let _ = self.inner.state_updates.send(guild_id);
+    }
+
+    fn active_listener_ids(&self, guild_id: GuildKey) -> HashSet<String> {
+        let Some(session) = self.get_session(guild_id) else {
+            return HashSet::new();
+        };
+        let voice = session.voice.lock();
+        let Some(bot_channel) = voice.bot_channel else {
+            return HashSet::new();
+        };
+        voice
+            .peers_by_user
+            .iter()
+            .filter(|(user_id, channel)| {
+                **channel == bot_channel && !voice.deafened_users.contains(user_id)
+            })
+            .map(|(user_id, _)| user_id.get().to_string())
+            .collect()
+    }
+
+    fn refresh_telemetry_listeners(&self, guild_id: GuildKey) {
+        if let Some(telemetry) = self.inner.telemetry.read().as_ref() {
+            telemetry.update_listeners(
+                guild_id.get().to_string(),
+                self.active_listener_ids(guild_id),
+            );
+        }
+    }
+
+    fn start_telemetry(
+        &self,
+        guild_id: GuildKey,
+        playback_id: PlaybackId,
+        request: &TrackRequest,
+        enqueue_type_override: Option<&str>,
+    ) {
+        let Some(telemetry) = self.inner.telemetry.read().clone() else {
+            return;
+        };
+        let context = self
+            .inner
+            .request_contexts
+            .get(&(guild_id, request.request_id))
+            .map(|context| *context);
+        let enqueue_type = enqueue_type_override.unwrap_or(if context.is_some() {
+            "manual"
+        } else {
+            "restore"
+        });
+        let start = PlaybackStart::from_request(
+            guild_id.get().to_string(),
+            request,
+            context
+                .and_then(|context| context.requested_by)
+                .map(|user_id| user_id.get().to_string()),
+            enqueue_type,
+        );
+        let id = telemetry.start(start, self.active_listener_ids(guild_id));
+        self.inner
+            .telemetry_playback_ids
+            .insert((guild_id, playback_id), id);
+    }
+
+    fn finish_telemetry(&self, guild_id: GuildKey, playback_id: PlaybackId, reason: &str) {
+        let Some((_, id)) = self
+            .inner
+            .telemetry_playback_ids
+            .remove(&(guild_id, playback_id))
+        else {
+            return;
+        };
+        if let Some(telemetry) = self.inner.telemetry.read().as_ref() {
+            telemetry.finish(&id, reason);
+        }
     }
 
     pub fn v2_metrics_snapshot(&self) -> V2RuntimeMetricsSnapshot {
@@ -498,6 +607,7 @@ where
 
     fn route_runtime_event(&self, event: PlaybackRuntimeEvent) {
         let guild_id = runtime_event_guild(&event);
+        self.notify_state(guild_id);
         let worker = if let Some(worker) = self.inner.event_workers.get(&guild_id) {
             worker.clone()
         } else {
@@ -589,6 +699,13 @@ where
                     .await;
                 let Ok(_permit) = permit else { break };
                 playback.handle_runtime_event(event).await;
+                // Runtime events are announced before their async handler so
+                // the bridge can quickly clear a finished track. Handlers can
+                // then advance the queue or restore the next track, so publish
+                // the resulting state as well; otherwise a TrackStarted event
+                // racing ahead of the coordinator update can leave clients on
+                // a stale "idle" snapshot.
+                playback.notify_state(guild_id);
                 if disconnected {
                     playback
                         .inner
@@ -657,6 +774,14 @@ where
                 playback_id,
                 reason,
             } => {
+                self.finish_telemetry(
+                    guild_id,
+                    playback_id,
+                    match reason {
+                        TrackEndReason::Completed => "completed",
+                        TrackEndReason::Stopped => "stopped",
+                    },
+                );
                 self.advance(guild_id, session_id, playback_id, reason)
                     .await
             }
@@ -666,6 +791,7 @@ where
                 playback_id,
                 message,
             } => {
+                self.finish_telemetry(guild_id, playback_id, "error");
                 self.handle_track_error(guild_id, session_id, playback_id, message.as_ref())
                     .await
             }
@@ -850,6 +976,16 @@ where
         guild_id: GuildKey,
         source_url: &str,
     ) -> Result<EnqueueOutcome, PlaybackError<M::Error, R::Error>> {
+        self.enqueue_impl_with_requester(guild_id, source_url, None)
+            .await
+    }
+
+    async fn enqueue_impl_with_requester(
+        &self,
+        guild_id: GuildKey,
+        source_url: &str,
+        requested_by: Option<UserKey>,
+    ) -> Result<EnqueueOutcome, PlaybackError<M::Error, R::Error>> {
         let started = Instant::now();
         let session = self.get_or_create_session(guild_id);
         let session_id = session.id;
@@ -886,6 +1022,12 @@ where
             .await
             .map(|request| request.with_fresh_request_id())
             .map_err(PlaybackError::Resolve);
+        let request_id = resolved.as_ref().ok().map(|request| request.request_id);
+        if let Some(request_id) = request_id {
+            self.inner
+                .request_contexts
+                .insert((guild_id, request_id), RequestContext { requested_by });
+        }
         match &resolved {
             Ok(request) => append_debug_log(format!(
                 "voice: media.resolve ok guild_id={} provider={} key={} title={}",
@@ -899,8 +1041,15 @@ where
                 guild_id.get()
             )),
         }
-        self.finish_enqueue(guild_id, session.clone(), session_id, sequence, resolved)
-            .await?;
+        if let Err(error) = self
+            .finish_enqueue(guild_id, session.clone(), session_id, sequence, resolved)
+            .await
+        {
+            if let Some(request_id) = request_id {
+                self.inner.request_contexts.remove(&(guild_id, request_id));
+            }
+            return Err(error);
+        }
 
         let result = completion
             .await
@@ -914,6 +1063,36 @@ where
         let session = self.get_session(guild_id)?;
         let playback = session.playback.lock();
         Some(playback.logical.queue_preview(limit))
+    }
+
+    pub fn requester_for(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<UserKey> {
+        self.inner
+            .request_contexts
+            .get(&(guild_id, request_id))
+            .and_then(|context| context.requested_by)
+    }
+
+    pub fn voice_member_ids(&self, guild_id: GuildKey) -> Vec<UserKey> {
+        let Some(session) = self.get_session(guild_id) else {
+            return Vec::new();
+        };
+        let voice = session.voice.lock();
+        let Some(bot_channel) = voice.bot_channel else {
+            return Vec::new();
+        };
+        let mut members = voice
+            .peers_by_user
+            .iter()
+            .filter(|(_, channel)| **channel == bot_channel)
+            .map(|(user_id, _)| *user_id)
+            .collect::<Vec<_>>();
+        members.sort_unstable();
+        members.truncate(200);
+        members
     }
 
     pub async fn now_playing_snapshot(&self, guild_id: GuildKey) -> Option<NowPlayingSnapshot> {
@@ -947,26 +1126,73 @@ where
     }
 
     pub async fn toggle_loop(&self, guild_id: GuildKey) -> Option<bool> {
+        self.toggle_loop_for_request_inner(guild_id, None).await
+    }
+
+    pub async fn toggle_loop_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        self.toggle_loop_for_request_inner(guild_id, Some(request_id))
+            .await
+    }
+
+    async fn toggle_loop_for_request_inner(
+        &self,
+        guild_id: GuildKey,
+        expected_request_id: Option<wotoha_core::TrackRequestId>,
+    ) -> Option<bool> {
         let session = self.get_session(guild_id)?;
         let _operation = session.operation.lock().await;
-        let (enabled, prepared) = {
+        let (enabled, prepared, cancelled_restart) = {
             let mut playback = session.playback.lock();
-            playback.logical.current()?;
+            let current = playback.logical.current()?;
+            if expected_request_id.is_some_and(|request_id| current.request_id != request_id) {
+                return None;
+            }
             if playback.automix_enabled {
                 playback.automix_enabled = false;
                 abort_analysis_tasks(&mut playback);
                 playback.logical.disable_loop();
             }
             let prepared = invalidate_prepared_transition(&mut playback);
-            (playback.logical.toggle_loop(), prepared)
+            let enabled = playback.logical.toggle_loop();
+            let cancelled_restart = if enabled {
+                None
+            } else {
+                playback.loop_restart_cancel.take().map(|(_, token)| token)
+            };
+            (enabled, prepared, cancelled_restart)
         };
+        if let Some(token) = cancelled_restart {
+            token.cancel();
+        }
         if let Some(handle) = prepared {
             handle.stop();
         }
+        self.notify_state(guild_id);
         Some(enabled)
     }
 
     pub async fn skip(&self, guild_id: GuildKey) -> Option<bool> {
+        self.skip_for_request_inner(guild_id, None).await
+    }
+
+    pub async fn skip_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        self.skip_for_request_inner(guild_id, Some(request_id))
+            .await
+    }
+
+    async fn skip_for_request_inner(
+        &self,
+        guild_id: GuildKey,
+        expected_request_id: Option<wotoha_core::TrackRequestId>,
+    ) -> Option<bool> {
         let session = self.get_session(guild_id)?;
 
         // Loop is mutually exclusive with AutoMix, so its skip path has no
@@ -975,21 +1201,43 @@ where
         // looped track and hold the operation lock for the duration.
         let loop_skip = {
             let mut playback = session.playback.lock();
-            if !playback.logical.is_looping() || playback.logical.current().is_none() {
+            let Some(current) = playback.logical.current() else {
+                return None;
+            };
+            if expected_request_id.is_some_and(|request_id| current.request_id != request_id) {
+                return None;
+            }
+            if !playback.logical.is_looping() {
                 None
             } else {
                 playback.logical.disable_loop();
                 playback.skip_generation = playback.skip_generation.wrapping_add(1);
                 let playback_id = playback.current_playback_id;
+                let cancelled_restart = playback.loop_restart_cancel.take().map(|(_, token)| token);
                 let handle = playback.active_handle.take();
                 let retiring = playback.retiring_handle.take().map(|(_, handle)| handle);
                 let fade_abort = playback.fade_abort.take();
                 let prepared = invalidate_prepared_transition(&mut playback);
-                Some((playback_id, handle, retiring, fade_abort, prepared))
+                Some((
+                    playback_id,
+                    handle,
+                    retiring,
+                    fade_abort,
+                    prepared,
+                    cancelled_restart,
+                ))
             }
         };
 
-        if let Some((playback_id, handle, retiring, fade_abort, prepared)) = loop_skip {
+        if let Some((playback_id, handle, retiring, fade_abort, prepared, cancelled_restart)) =
+            loop_skip
+        {
+            if let Some(playback_id) = playback_id {
+                self.finish_telemetry(guild_id, playback_id, "skipped");
+            }
+            if let Some(token) = cancelled_restart {
+                token.cancel();
+            }
             if let Some(abort) = fade_abort {
                 abort.abort();
             }
@@ -1013,14 +1261,20 @@ where
                     playback
                         .advance(guild_id, session_id, playback_id, TrackEndReason::Stopped)
                         .await;
+                    playback.notify_state(guild_id);
                 });
             }
+            self.notify_state(guild_id);
             return Some(true);
         }
 
         let (was_looping, playback_id, handle, retiring, fade_abort, prepared) = {
             let _operation = session.operation.lock().await;
             let mut playback = session.playback.lock();
+            let current = playback.logical.current()?;
+            if expected_request_id.is_some_and(|request_id| current.request_id != request_id) {
+                return None;
+            }
             let playback_id = playback.current_playback_id?;
             let was_looping = playback.logical.disable_loop();
             let handle = playback.active_handle.take();
@@ -1036,6 +1290,8 @@ where
                 prepared,
             )
         };
+
+        self.finish_telemetry(guild_id, playback_id, "skipped");
 
         if let Some(abort) = fade_abort {
             abort.abort();
@@ -1060,8 +1316,10 @@ where
             playback
                 .advance(guild_id, session_id, playback_id, TrackEndReason::Stopped)
                 .await;
+            playback.notify_state(guild_id);
         });
 
+        self.notify_state(guild_id);
         Some(was_looping)
     }
 
@@ -1075,12 +1333,32 @@ where
     }
 
     pub async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {
+        self.toggle_shuffle_for_request_inner(guild_id, None).await
+    }
+
+    pub async fn toggle_shuffle_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        self.toggle_shuffle_for_request_inner(guild_id, Some(request_id))
+            .await
+    }
+
+    async fn toggle_shuffle_for_request_inner(
+        &self,
+        guild_id: GuildKey,
+        expected_request_id: Option<wotoha_core::TrackRequestId>,
+    ) -> Option<bool> {
         let session = self.get_session(guild_id)?;
 
         let _operation = session.operation.lock().await;
         let (shuffled, prepared) = {
             let mut playback = session.playback.lock();
-            playback.logical.current()?;
+            let current = playback.logical.current()?;
+            if expected_request_id.is_some_and(|request_id| current.request_id != request_id) {
+                return None;
+            }
             let shuffled = playback.logical.toggle_shuffle();
             let prepared = invalidate_prepared_transition(&mut playback);
             (shuffled, prepared)
@@ -1089,6 +1367,7 @@ where
             handle.stop();
         }
         self.spawn_relevant_analyses(guild_id, session.id);
+        self.notify_state(guild_id);
         Some(shuffled)
     }
 
@@ -1097,12 +1376,37 @@ where
             .is_some_and(|session| session.playback.lock().logical.is_shuffling())
     }
 
+    pub fn loop_enabled(&self, guild_id: GuildKey) -> bool {
+        self.get_session(guild_id)
+            .is_some_and(|session| session.playback.lock().logical.is_looping())
+    }
+
     pub async fn toggle_automix(&self, guild_id: GuildKey) -> Option<bool> {
+        self.toggle_automix_for_request_inner(guild_id, None).await
+    }
+
+    pub async fn toggle_automix_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        self.toggle_automix_for_request_inner(guild_id, Some(request_id))
+            .await
+    }
+
+    async fn toggle_automix_for_request_inner(
+        &self,
+        guild_id: GuildKey,
+        expected_request_id: Option<wotoha_core::TrackRequestId>,
+    ) -> Option<bool> {
         let session = self.get_session(guild_id)?;
         let _operation = session.operation.lock().await;
         let (enabled, prepared) = {
             let mut playback = session.playback.lock();
-            playback.logical.current()?;
+            let current = playback.logical.current()?;
+            if expected_request_id.is_some_and(|request_id| current.request_id != request_id) {
+                return None;
+            }
             playback.automix_enabled = !playback.automix_enabled;
             if playback.automix_enabled {
                 playback.logical.disable_loop();
@@ -1119,6 +1423,7 @@ where
             self.spawn_relevant_analyses(guild_id, session.id);
             self.spawn_current_automix_rearm(guild_id, session.id);
         }
+        self.notify_state(guild_id);
         Some(enabled)
     }
 
@@ -1240,6 +1545,11 @@ where
             .is_some_and(|session| session.playback.lock().automix_enabled)
     }
 
+    pub fn voice_connected(&self, guild_id: GuildKey) -> bool {
+        self.get_session(guild_id)
+            .is_some_and(|session| session.voice.lock().bot_channel.is_some())
+    }
+
     pub async fn restart_snapshot(&self, guild_id: GuildKey) -> Option<PlaybackRestartSnapshot> {
         let session = self.get_session(guild_id)?;
         let (
@@ -1253,7 +1563,7 @@ where
             let playback = session.playback.lock();
             let current = playback.logical.current()?;
             (
-                playback.active_handle.clone()?,
+                playback.active_handle.clone(),
                 current.source_url.to_string(),
                 playback
                     .logical
@@ -1266,14 +1576,20 @@ where
                 playback.automix_enabled,
             )
         };
+        let position = match handle {
+            Some(handle) => {
+                tokio::time::timeout(std::time::Duration::from_secs(2), handle.position())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            }
+            None => std::time::Duration::ZERO,
+        };
         Some(PlaybackRestartSnapshot {
             current_source_url,
             queued_source_urls,
-            position: tokio::time::timeout(std::time::Duration::from_secs(2), handle.position())
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
+            position,
             looping,
             shuffle_enabled,
             automix_enabled,
@@ -1285,23 +1601,32 @@ where
         guild_id: GuildKey,
         snapshot: PlaybackRestartSnapshot,
     ) -> bool {
-        if self
-            .enqueue_impl(guild_id, &snapshot.current_source_url)
-            .await
-            .is_err()
-        {
+        let mut sources = Vec::with_capacity(snapshot.queued_source_urls.len() + 1);
+        sources.push((snapshot.current_source_url.clone(), true));
+        sources.extend(
+            snapshot
+                .queued_source_urls
+                .iter()
+                .cloned()
+                .map(|source_url| (source_url, false)),
+        );
+        let mut restored_any = false;
+        for (source_url, is_original_current) in sources {
+            if self.enqueue_impl(guild_id, &source_url).await.is_err() {
+                continue;
+            }
+            restored_any = true;
+            if is_original_current && !snapshot.position.is_zero() {
+                let handle = self
+                    .get_session(guild_id)
+                    .and_then(|session| session.playback.lock().active_handle.clone());
+                if let Some(handle) = handle {
+                    let _ = handle.seek(snapshot.position).await;
+                }
+            }
+        }
+        if !restored_any {
             return false;
-        }
-        let handle = self
-            .get_session(guild_id)
-            .and_then(|session| session.playback.lock().active_handle.clone());
-        if let Some(handle) = handle
-            && !snapshot.position.is_zero()
-        {
-            let _ = handle.seek(snapshot.position).await;
-        }
-        for source_url in snapshot.queued_source_urls {
-            let _ = self.enqueue_impl(guild_id, &source_url).await;
         }
         if let Some(session) = self.get_session(guild_id) {
             let _operation = session.operation.lock().await;
@@ -1324,6 +1649,7 @@ where
                 self.spawn_relevant_analyses(guild_id, session.id);
             }
         }
+        self.notify_state(guild_id);
         true
     }
 
@@ -1335,20 +1661,52 @@ where
             .map(|(_, session)| session);
 
         if let Some(session) = session {
-            let (handle, retiring, fade_abort, prepared, pending) = {
+            let (
+                handle,
+                active_playback_id,
+                retiring,
+                retiring_playback_id,
+                fade_abort,
+                prepared,
+                loop_restart_cancel,
+                pending,
+            ) = {
                 let mut playback = session.playback.lock();
                 playback.logical.clear();
                 let handle = playback.active_handle.take();
-                let retiring = playback.retiring_handle.take().map(|(_, handle)| handle);
+                let active_playback_id = playback.current_playback_id.take();
+                let retiring_entry = playback.retiring_handle.take();
+                let retiring_playback_id = retiring_entry.as_ref().map(|(id, _)| *id);
+                let retiring = retiring_entry.map(|(_, handle)| handle);
                 let fade_abort = playback.fade_abort.take();
                 let prepared = invalidate_prepared_transition(&mut playback);
+                let loop_restart_cancel =
+                    playback.loop_restart_cancel.take().map(|(_, token)| token);
                 abort_analysis_tasks(&mut playback);
-                playback.current_playback_id = None;
                 let pending = drain_pending(&mut playback);
-                (handle, retiring, fade_abort, prepared, pending)
+                (
+                    handle,
+                    active_playback_id,
+                    retiring,
+                    retiring_playback_id,
+                    fade_abort,
+                    prepared,
+                    loop_restart_cancel,
+                    pending,
+                )
             };
             session.voice.lock().clear();
 
+            if let Some(playback_id) = active_playback_id {
+                self.finish_telemetry(guild_id, playback_id, "disconnected");
+            }
+            if let Some(playback_id) = retiring_playback_id {
+                self.finish_telemetry(guild_id, playback_id, "disconnected");
+            }
+
+            if let Some(token) = loop_restart_cancel {
+                token.cancel();
+            }
             if let Some(abort) = fade_abort {
                 abort.abort();
             }
@@ -1367,6 +1725,7 @@ where
         if let Err(error) = self.inner.runtime.disconnect_guild(guild_id).await {
             warn!(guild_id = guild_id.get(), error = %error, "failed to disconnect runtime session");
         }
+        self.notify_state(guild_id);
     }
 
     pub fn bootstrap_voice_state(
@@ -1377,7 +1736,11 @@ where
     ) -> VoiceUpdateDecision {
         let session = self.get_or_create_session(guild_id);
         let mut voice = session.voice.lock();
-        voice.bootstrap(bot_channel, peers)
+        let decision = voice.bootstrap(bot_channel, peers);
+        drop(voice);
+        self.refresh_telemetry_listeners(guild_id);
+        self.notify_state(guild_id);
+        decision
     }
 
     pub fn update_bot_voice_channel(&self, guild_id: GuildKey, new_channel: Option<ChannelKey>) {
@@ -1385,6 +1748,8 @@ where
             Some(channel_id) => {
                 let session = self.get_or_create_session(guild_id);
                 session.voice.lock().update_bot_channel(Some(channel_id));
+                self.refresh_telemetry_listeners(guild_id);
+                self.notify_state(guild_id);
             }
             None => self.clear_voice_state(guild_id),
         }
@@ -1396,6 +1761,8 @@ where
         };
 
         session.voice.lock().clear();
+        self.refresh_telemetry_listeners(guild_id);
+        self.notify_state(guild_id);
     }
 
     pub fn apply_peer_voice_state(
@@ -1410,7 +1777,11 @@ where
         };
 
         let mut voice = session.voice.lock();
-        voice.apply_peer_update(user_id, old_channel, new_channel)
+        let decision = voice.apply_peer_update(user_id, old_channel, new_channel);
+        drop(voice);
+        self.refresh_telemetry_listeners(guild_id);
+        self.notify_state(guild_id);
+        decision
     }
 
     pub fn voice_action_access(
@@ -1423,6 +1794,18 @@ where
         };
 
         session.voice.lock().action_access(actor_channel)
+    }
+
+    pub fn voice_action_access_for_user(
+        &self,
+        guild_id: GuildKey,
+        user_id: UserKey,
+    ) -> VoiceActionAccess {
+        let Some(session) = self.get_session(guild_id) else {
+            return VoiceActionAccess::NoActiveChannel;
+        };
+        let voice = session.voice.lock();
+        voice.action_access(voice.peers_by_user.get(&user_id).copied())
     }
 
     async fn finish_enqueue(
@@ -1453,6 +1836,7 @@ where
 
         self.flush_ready_prefix(guild_id, &session, session_id)
             .await;
+        self.notify_state(guild_id);
         Ok(())
     }
 
@@ -1493,7 +1877,10 @@ where
                 FlushAction::StartCurrent {
                     mut completion,
                     request,
-                } => match self.play_request(guild_id, session_id, &request, 1.0).await {
+                } => match self
+                    .play_request(guild_id, session_id, &request, 1.0, None)
+                    .await
+                {
                     Ok(started) => {
                         {
                             let mut playback = session.playback.lock();
@@ -1626,6 +2013,8 @@ where
                 let Some(prepared) = playback.prepared_transition.take() else {
                     return;
                 };
+                let outgoing_request_id =
+                    playback.logical.current().map(|request| request.request_id);
                 playback.fallback_replacement_generation = None;
                 playback.active_handle = Some(prepared.incoming.handle.clone());
                 let previous_retiring = playback
@@ -1642,10 +2031,21 @@ where
                     .tempo_envelope
                     .map(|envelope| (prepared.source_start, envelope));
                 playback.transition_due = None;
-                Some((prepared, outgoing, previous_retiring))
+                Some((prepared, outgoing, previous_retiring, outgoing_request_id))
             }
         };
-        if let Some((prepared, outgoing, previous_retiring)) = prepared_handoff {
+        if let Some((prepared, outgoing, previous_retiring, outgoing_request_id)) = prepared_handoff
+        {
+            self.finish_telemetry(guild_id, playback_id, "completed");
+            if let Some(request_id) = outgoing_request_id {
+                self.inner.request_contexts.remove(&(guild_id, request_id));
+            }
+            self.start_telemetry(
+                guild_id,
+                prepared.incoming.playback_id,
+                &prepared.next,
+                None,
+            );
             cancel_prepared_equalizer(&prepared, Some(&outgoing));
             if let Some((_, handle)) = previous_retiring {
                 handle.stop();
@@ -1683,13 +2083,33 @@ where
         let mut expected_playback_id = Some(playback_id);
 
         loop {
-            let (next, prepared, skip_generation, loop_repeat) = {
+            let (
+                next,
+                prepared,
+                skip_generation,
+                loop_repeat,
+                loop_restart_cancel,
+                ended_request_id,
+            ) = {
                 let mut playback = session.playback.lock();
                 if playback.current_playback_id != expected_playback_id {
                     return;
                 }
                 let loop_repeat = playback.logical.is_looping();
+                let ended_request_id = playback.logical.current().map(|request| request.request_id);
                 let skip_generation = playback.skip_generation;
+                let loop_restart_cancel = if loop_repeat {
+                    let token = CancellationToken::new();
+                    if let Some((_, previous)) = playback
+                        .loop_restart_cancel
+                        .replace((skip_generation, token.clone()))
+                    {
+                        previous.cancel();
+                    }
+                    Some(token)
+                } else {
+                    None
+                };
                 playback.active_handle = None;
                 playback.current_playback_id = None;
                 playback.current_analysis = None;
@@ -1701,17 +2121,76 @@ where
                     prepared,
                     skip_generation,
                     loop_repeat,
+                    loop_restart_cancel,
+                    ended_request_id,
                 )
             };
+            if !loop_repeat && let Some(request_id) = ended_request_id {
+                self.inner.request_contexts.remove(&(guild_id, request_id));
+            }
             if let Some(handle) = prepared {
                 handle.stop();
             }
 
             let Some(next) = next else {
+                if loop_restart_cancel.is_some() {
+                    let mut playback = session.playback.lock();
+                    if playback
+                        .loop_restart_cancel
+                        .as_ref()
+                        .is_some_and(|(generation, _)| *generation == skip_generation)
+                    {
+                        playback.loop_restart_cancel = None;
+                    }
+                }
                 return;
             };
 
-            match self.play_request(guild_id, session_id, &next, 1.0).await {
+            let play_result = if let Some(token) = loop_restart_cancel.as_ref() {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        let mut playback = session.playback.lock();
+                        if playback
+                            .loop_restart_cancel
+                            .as_ref()
+                            .is_some_and(|(generation, _)| *generation == skip_generation)
+                        {
+                            playback.loop_restart_cancel = None;
+                        }
+                        expected_playback_id = None;
+                        continue;
+                    }
+                    result = self.play_request(
+                        guild_id,
+                        session_id,
+                        &next,
+                        1.0,
+                        loop_repeat.then_some("loop"),
+                    ) => result,
+                }
+            } else {
+                self.play_request(
+                    guild_id,
+                    session_id,
+                    &next,
+                    1.0,
+                    loop_repeat.then_some("loop"),
+                )
+                .await
+            };
+            if loop_restart_cancel.is_some() {
+                let mut playback = session.playback.lock();
+                if playback
+                    .loop_restart_cancel
+                    .as_ref()
+                    .is_some_and(|(generation, _)| *generation == skip_generation)
+                {
+                    playback.loop_restart_cancel = None;
+                }
+            }
+
+            match play_result {
                 Ok(started) => {
                     let skipped_loop_replay = {
                         let mut playback = session.playback.lock();
@@ -2658,7 +3137,7 @@ where
         }
 
         let _operation = session.operation.lock().await;
-        let (prepared, outgoing, outgoing_gain, previous_retiring) = {
+        let (prepared, outgoing, outgoing_gain, previous_retiring, outgoing_request_id) = {
             let mut playback = session.playback.lock();
             let invalid = !self.session_is_current(guild_id, session_id)
                 || playback.current_playback_id != Some(playback_id)
@@ -2706,6 +3185,7 @@ where
                 .retiring_handle
                 .replace((playback_id, outgoing.clone()));
             let outgoing_gain = playback.current_gain;
+            let outgoing_request_id = playback.logical.current().map(|request| request.request_id);
             playback.logical.prepare_next_track();
             playback.logical.replace_current(prepared.next.clone());
             playback.current_playback_id = Some(prepared.incoming.playback_id);
@@ -2715,8 +3195,23 @@ where
                 .tempo_envelope
                 .map(|envelope| (prepared.source_start, envelope));
             playback.transition_due = None;
-            (prepared, outgoing, outgoing_gain, previous_retiring)
+            (
+                prepared,
+                outgoing,
+                outgoing_gain,
+                previous_retiring,
+                outgoing_request_id,
+            )
         };
+        if let Some(request_id) = outgoing_request_id {
+            self.inner.request_contexts.remove(&(guild_id, request_id));
+        }
+        self.start_telemetry(
+            guild_id,
+            prepared.incoming.playback_id,
+            &prepared.next,
+            None,
+        );
         if let Some((_, handle)) = previous_retiring {
             handle.stop();
         }
@@ -2724,6 +3219,7 @@ where
             // The prepared incoming track starts at its audible cue and was
             // created at zero gain.  A gapless handoff must switch decks at
             // the boundary without launching a fade task (or EQ automation).
+            self.finish_telemetry(guild_id, playback_id, "replaced");
             outgoing.stop();
             prepared.incoming.handle.set_volume(prepared.incoming_gain);
             prepared.incoming.handle.resume();
@@ -2778,6 +3274,7 @@ where
                 prepared.peak_guard,
             )
             .await;
+            coordinator.finish_telemetry(guild_id, playback_id, "replaced");
             outgoing.stop();
             if let Some(session) = coordinator.get_session(guild_id)
                 && session.id == session_id
@@ -3074,6 +3571,7 @@ where
         session_id: u64,
         request: &TrackRequest,
         initial_gain: f32,
+        enqueue_type_override: Option<&str>,
     ) -> Result<StartedTrack, PlaybackError<M::Error, R::Error>> {
         if !self.session_is_current(guild_id, session_id) {
             return Err(PlaybackError::SessionExpired);
@@ -3114,7 +3612,15 @@ where
                 )
                 .await
             {
-                Ok(started) => return Ok(started),
+                Ok(started) => {
+                    self.start_telemetry(
+                        guild_id,
+                        started.playback_id,
+                        request,
+                        enqueue_type_override,
+                    );
+                    return Ok(started);
+                }
                 Err(PlaybackError::Runtime(error))
                     if refresh_attempt == 0
                         && self.inner.runtime.is_retryable_playback_error(&error) =>
@@ -3512,12 +4018,26 @@ where
 {
     type Error = PlaybackError<M::Error, R::Error>;
 
+    fn notify_state_update(&self, guild_id: GuildKey) {
+        self.notify_state(guild_id);
+    }
+
     async fn enqueue(
         &self,
         guild_id: GuildKey,
         source_url: &str,
     ) -> Result<EnqueueOutcome, Self::Error> {
         self.enqueue_impl(guild_id, source_url).await
+    }
+
+    async fn enqueue_as(
+        &self,
+        guild_id: GuildKey,
+        source_url: &str,
+        requested_by: UserKey,
+    ) -> Result<EnqueueOutcome, Self::Error> {
+        self.enqueue_impl_with_requester(guild_id, source_url, Some(requested_by))
+            .await
     }
 
     fn playback_failure_kind(&self, error: &Self::Error) -> Option<PlaybackFailureKind> {
@@ -3532,6 +4052,18 @@ where
         Self::queue_preview(self, guild_id, limit)
     }
 
+    fn requester_for(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<UserKey> {
+        Self::requester_for(self, guild_id, request_id)
+    }
+
+    fn voice_member_ids(&self, guild_id: GuildKey) -> Vec<UserKey> {
+        Self::voice_member_ids(self, guild_id)
+    }
+
     async fn now_playing_snapshot(&self, guild_id: GuildKey) -> Option<NowPlayingSnapshot> {
         Self::now_playing_snapshot(self, guild_id).await
     }
@@ -3540,8 +4072,24 @@ where
         Self::toggle_loop(self, guild_id).await
     }
 
+    async fn toggle_loop_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        Self::toggle_loop_for_request(self, guild_id, request_id).await
+    }
+
     async fn skip(&self, guild_id: GuildKey) -> Option<bool> {
         Self::skip(self, guild_id).await
+    }
+
+    async fn skip_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        Self::skip_for_request(self, guild_id, request_id).await
     }
 
     fn has_current_track(&self, guild_id: GuildKey) -> bool {
@@ -3550,6 +4098,14 @@ where
 
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {
         Self::toggle_shuffle(self, guild_id).await
+    }
+
+    async fn toggle_shuffle_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        Self::toggle_shuffle_for_request(self, guild_id, request_id).await
     }
 
     fn shuffle_enabled(&self, guild_id: GuildKey) -> bool {
@@ -3562,6 +4118,14 @@ where
 
     async fn toggle_automix(&self, guild_id: GuildKey) -> Option<bool> {
         Self::toggle_automix(self, guild_id).await
+    }
+
+    async fn toggle_automix_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: wotoha_core::TrackRequestId,
+    ) -> Option<bool> {
+        Self::toggle_automix_for_request(self, guild_id, request_id).await
     }
 
     async fn restart_snapshot(&self, guild_id: GuildKey) -> Option<PlaybackRestartSnapshot> {
@@ -3614,6 +4178,22 @@ where
     ) -> VoiceActionAccess {
         Self::voice_action_access(self, guild_id, actor_channel)
     }
+
+    fn voice_action_access_for_user(
+        &self,
+        guild_id: GuildKey,
+        user_id: UserKey,
+    ) -> VoiceActionAccess {
+        Self::voice_action_access_for_user(self, guild_id, user_id)
+    }
+
+    fn voice_connected(&self, guild_id: GuildKey) -> bool {
+        Self::voice_connected(self, guild_id)
+    }
+
+    fn loop_enabled(&self, guild_id: GuildKey) -> bool {
+        Self::loop_enabled(self, guild_id)
+    }
 }
 
 impl GuildVoiceIndex {
@@ -3627,7 +4207,12 @@ impl GuildVoiceIndex {
         self.bootstrapped = true;
 
         for peer in peers {
-            self.set_peer_channel(peer.user_id, Some(peer.channel_id));
+            if !peer.is_bot {
+                self.set_peer_channel(peer.user_id, Some(peer.channel_id));
+                if peer.is_deafened {
+                    self.deafened_users.insert(peer.user_id);
+                }
+            }
         }
 
         self.decision()
@@ -3640,6 +4225,7 @@ impl GuildVoiceIndex {
     fn clear(&mut self) {
         self.bot_channel = None;
         self.peers_by_user.clear();
+        self.deafened_users.clear();
         self.peer_counts_by_channel.clear();
         self.bootstrapped = false;
     }
@@ -3692,6 +4278,8 @@ impl GuildVoiceIndex {
         if let Some(channel_id) = new_channel {
             self.peers_by_user.insert(user_id, channel_id);
             *self.peer_counts_by_channel.entry(channel_id).or_default() += 1;
+        } else {
+            self.deafened_users.remove(&user_id);
         }
     }
 
@@ -3909,8 +4497,8 @@ mod tests {
     use wotoha_contracts::{
         ChannelKey, EnqueueOutcome, FrameScheduledTransitionSupport, GuildKey, MediaBackend,
         PlaybackId, PlaybackRuntimeEvent, RuntimeEventSink, RuntimeTrackHandle, TrackEndReason,
-        TrackStartOptions, TransitionArmFailureKind, TransitionArmResult, VoiceActionAccess,
-        VoiceRuntime,
+        TrackStartOptions, TransitionArmFailureKind, TransitionArmResult, UserKey,
+        VoiceActionAccess, VoicePeerSnapshot, VoiceRuntime,
     };
     use wotoha_core::{
         PreparedSource, TrackMetadata, TrackRequest,
@@ -5248,6 +5836,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn voice_snapshot_excludes_bots_and_tracks_deafened_members() {
+        let channel = ChannelKey::new(10);
+        let mut voice = GuildVoiceIndex::default();
+        voice.bootstrap(
+            channel,
+            vec![
+                VoicePeerSnapshot {
+                    user_id: UserKey::new(1),
+                    channel_id: channel,
+                    is_bot: false,
+                    is_deafened: false,
+                },
+                VoicePeerSnapshot {
+                    user_id: UserKey::new(2),
+                    channel_id: channel,
+                    is_bot: true,
+                    is_deafened: false,
+                },
+                VoicePeerSnapshot {
+                    user_id: UserKey::new(3),
+                    channel_id: channel,
+                    is_bot: false,
+                    is_deafened: true,
+                },
+            ],
+        );
+
+        assert!(voice.peers_by_user.contains_key(&UserKey::new(1)));
+        assert!(!voice.peers_by_user.contains_key(&UserKey::new(2)));
+        assert!(voice.deafened_users.contains(&UserKey::new(3)));
+    }
+
     #[tokio::test]
     async fn enqueue_preserves_reservation_order_when_resolution_finishes_out_of_order() {
         let guild_id = GuildKey::new(1);
@@ -5450,8 +6071,32 @@ mod tests {
         assert!(!after.now_playing);
 
         let first_play = runtime.played()[0].clone();
+        let mut state_updates = playback.subscribe_state_updates();
         assert_eq!(playback.skip(guild_id).await, Some(false));
+        assert_eq!(
+            state_updates
+                .recv()
+                .await
+                .expect("skip state update missing"),
+            guild_id
+        );
         assert_eq!(runtime.stopped(), vec![first_play.playback_id]);
+
+        runtime.wait_for_play_count(2).await;
+        timeout(Duration::from_secs(3), state_updates.recv())
+            .await
+            .expect("advance state update timed out")
+            .expect("advance state update missing");
+        assert_eq!(
+            playback
+                .now_playing_snapshot(guild_id)
+                .await
+                .expect("next track snapshot missing")
+                .metadata
+                .title
+                .as_ref(),
+            "queued"
+        );
 
         first_play
             .events

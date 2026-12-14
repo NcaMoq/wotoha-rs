@@ -1,0 +1,203 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "wotoha-rs Backend API",
+    "version": "1.0.0",
+    "description": "Local-first music room API. Playback authority stays in the on-prem Rust bot. Seek, search, queue removal/reordering, and pause APIs are intentionally not exposed."
+  },
+  "servers": [{ "url": "http://127.0.0.1:8787", "description": "Local Wrangler development server" }],
+  "tags": [
+    { "name": "Auth" },
+    { "name": "Guilds" },
+    { "name": "Playback" },
+    { "name": "History" },
+    { "name": "Recaps" },
+    { "name": "Internal" }
+  ],
+  "paths": {
+    "/api/auth/discord": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "Start Discord OAuth2 login",
+        "responses": { "302": { "description": "Redirect to Discord with an HttpOnly state cookie." }, "503": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/auth/discord/callback": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "Complete Discord OAuth2 login",
+        "parameters": [
+          { "name": "code", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "302": { "description": "Redirect to the configured web origin and set a session cookie." }, "400": { "$ref": "#/components/responses/ApiError" }, "502": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/auth/dev": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Create a local-only development session",
+        "description": "Available only when ENVIRONMENT=local and DEV_AUTH_ENABLED=true. It is not available in production.",
+        "responses": { "201": { "description": "Session created.", "content": { "application/json": { "schema": { "type": "object", "required": ["user", "csrf_token"], "properties": { "user": { "$ref": "#/components/schemas/User" }, "csrf_token": { "type": "string" } } } } } }, "404": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": ["Auth"], "summary": "Revoke the current session", "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": { "200": { "description": "Session revoked." }, "401": { "$ref": "#/components/responses/ApiError" }, "403": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/me": {
+      "get": {
+        "tags": ["Auth"], "summary": "Get the signed-in user", "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "User and CSRF token." }, "401": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/me/recaps/{year}": {
+      "parameters": [{ "$ref": "#/components/parameters/Year" }],
+      "get": {
+        "tags": ["Recaps"], "summary": "Get the signed-in user's personal Replay across all guilds",
+        "description": "Aggregates only the authenticated user's listening and request history across guilds. No selected guild is required.",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "Personal Replay for the authenticated user." }, "401": { "$ref": "#/components/responses/ApiError" }, "404": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/me/history": {
+      "get": {
+        "tags": ["History"], "summary": "Get the signed-in user's requested playback history across all guilds",
+        "description": "Only records whose requested_by matches the authenticated session are returned.",
+        "security": [{ "sessionCookie": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "A cursor-paginated page of the current user's requested playback records." }, "400": { "$ref": "#/components/responses/ApiError" }, "401": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/me/favorites": {
+      "get": {
+        "tags": ["Auth"], "summary": "List the signed-in user's saved tracks", "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "Saved tracks belonging only to the current user." }, "401": { "$ref": "#/components/responses/ApiError" } }
+      },
+      "post": {
+        "tags": ["Auth"], "summary": "Save or update a track in the signed-in user's Likes", "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["source", "title"], "properties": { "source": { "type": "string", "maxLength": 64 }, "source_id": { "type": ["string", "null"], "maxLength": 512 }, "isrc": { "type": ["string", "null"], "maxLength": 32 }, "title": { "type": "string", "maxLength": 512 }, "artist": { "type": ["string", "null"], "maxLength": 512 }, "artwork_url": { "type": ["string", "null"], "format": "uri", "maxLength": 2048 }, "source_url": { "type": ["string", "null"], "format": "uri", "maxLength": 2048 }, "duration_ms": { "type": ["integer", "null"], "minimum": 0 } } } } } },
+        "responses": { "201": { "description": "Saved track." }, "400": { "$ref": "#/components/responses/ApiError" }, "401": { "$ref": "#/components/responses/ApiError" }, "403": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/me/favorites/{favorite_key}": {
+      "delete": {
+        "tags": ["Auth"], "summary": "Remove one of the signed-in user's saved tracks", "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "parameters": [{ "name": "favorite_key", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }],
+        "responses": { "200": { "description": "Favorite removed if owned by the current user." }, "401": { "$ref": "#/components/responses/ApiError" }, "403": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/guilds": {
+      "get": {
+        "tags": ["Guilds"], "summary": "List guilds shared by the user and installed bot", "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "Guilds visible to the session." }, "401": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/guilds/{guild_id}": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "get": { "tags": ["Guilds"], "summary": "Get a room state snapshot", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Current snapshot, or a stale offline snapshot." }, "403": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/playback": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "get": { "tags": ["Playback"], "summary": "Get current playback", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Current playback and connection state." }, "403": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/queue": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "get": { "tags": ["Playback"], "summary": "Get the current queue", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Queue snapshot." }, "403": { "$ref": "#/components/responses/ApiError" } } },
+      "post": {
+        "tags": ["Playback"], "summary": "Enqueue a URL", "description": "The bot resolves the URL and performs final VC and state checks.",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/CommandEnqueue" },
+        "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "400": { "$ref": "#/components/responses/ApiError" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/guilds/{guild_id}/playback/skip": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "post": { "tags": ["Playback"], "summary": "Skip the current track", "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/playback/stop": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "post": { "tags": ["Playback"], "summary": "Stop playback and disconnect the bot", "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/playback/loop": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "post": { "tags": ["Playback"], "summary": "Toggle loop for the current track", "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/playback/shuffle": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "post": { "tags": ["Playback"], "summary": "Toggle queue shuffle", "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/history": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "get": {
+        "tags": ["History"], "summary": "Get playback history", "security": [{ "sessionCookie": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "A page of history and an optional opaque next cursor. Includes requester_avatar_url when a requester is recorded; raw requested_by IDs are returned only to guild managers." }, "400": { "$ref": "#/components/responses/ApiError" }, "403": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/guilds/{guild_id}/recaps/{year}": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }, { "$ref": "#/components/parameters/Year" }],
+      "get": { "tags": ["Recaps"], "summary": "Get the server recap", "description": "Top requester counts include every user recorded in playback history, regardless of web login. Ranking entries include display_name and avatar_url from Discord profile lookup when available. avatar_url points directly to the Discord CDN.", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Stored Server Recap with Discord profile data for ranked members when available." }, "404": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/recaps/{year}/me": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }, { "$ref": "#/components/parameters/Year" }],
+      "get": { "tags": ["Recaps"], "summary": "Get the signed-in user's recap for this guild", "description": "The path has no user_id parameter; a session can read only its own recap.", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Stored My Recap." }, "404": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/internal/telemetry/batch": {
+      "post": { "tags": ["Internal"], "summary": "Idempotently ingest up to 25 playback events", "security": [{ "botBearer": [] }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["events"], "properties": { "events": { "type": "array", "maxItems": 25, "items": { "$ref": "#/components/schemas/PlaybackEvent" } } } } } } }, "responses": { "200": { "description": "Inserted and duplicate counts." }, "400": { "$ref": "#/components/responses/ApiError" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/internal/recaps/guild": {
+      "post": { "tags": ["Internal"], "summary": "Upsert an on-prem generated Server Recap", "security": [{ "botBearer": [] }], "requestBody": { "$ref": "#/components/requestBodies/Recap" }, "responses": { "201": { "description": "Saved." }, "400": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/internal/recaps/user": {
+      "post": { "tags": ["Internal"], "summary": "Upsert an on-prem generated My Recap", "security": [{ "botBearer": [] }], "requestBody": { "$ref": "#/components/requestBodies/Recap" }, "responses": { "201": { "description": "Saved." }, "400": { "$ref": "#/components/responses/ApiError" } } }
+    }
+  },
+  "x-websocket": {
+    "client": { "path": "/api/guilds/{guild_id}/ws", "authentication": "HttpOnly session cookie; guild membership is checked before upgrade", "send": "No client frames are accepted. Send control requests through the HTTP API." },
+    "bot": { "path": "/internal/bot/ws?guild_id={guild_id}", "authentication": "Authorization: Bearer INTERNAL_BOT_TOKEN", "on_connect": "hello {schema_version,guild_id,snapshot}", "bot_to_room": ["snapshot {snapshot}", "state {snapshot}", "command_result {command_id,ok,result?,error?}"], "room_to_bot": ["command {command}"], "room_to_client": ["snapshot {snapshot}", "connection {connected,guild_id,stale,at_ms}", "command_result {command_id,ok,result?,error?}"], "command": "enqueue, skip, stop, toggle_loop, toggle_shuffle; process_epoch and revision must match. No seek command exists.", "uncertain_timeout_ms": 10000, "idempotency_retention_days": 7 }
+  },
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": { "type": "apiKey", "in": "cookie", "name": "__Host-wotoha_session", "description": "Local Wrangler uses wotoha_session without the __Host- prefix." },
+      "csrfToken": { "type": "apiKey", "in": "header", "name": "X-CSRF-Token" },
+      "botBearer": { "type": "http", "scheme": "bearer", "description": "Dedicated Bot-to-Worker token; never use the Discord bot token." }
+    },
+    "parameters": {
+      "GuildId": { "name": "guild_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[0-9]{1,20}$" } },
+      "Year": { "name": "year", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 2000, "maximum": 2200 } }
+    },
+    "schemas": {
+      "User": { "type": "object", "properties": { "id": { "type": "string" }, "username": { "type": "string" }, "avatar": { "type": ["string", "null"] } } },
+      "Guild": { "type": "object", "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "icon": { "type": ["string", "null"] } } },
+      "PlaybackEvent": {
+        "type": "object", "required": ["schema_version", "event_type", "playback", "listeners"],
+        "properties": {
+          "schema_version": { "const": 1 }, "event_type": { "const": "playback.ended" },
+          "playback": { "type": "object", "required": ["playback_id", "guild_id", "source", "started_at_ms", "ended_at_ms", "played_ms", "end_reason", "enqueue_type", "played_ms_quality"], "properties": {
+            "playback_id": { "type": "string" }, "guild_id": { "type": "string" }, "source": { "type": "string" }, "source_id": { "type": ["string", "null"] }, "request_source": { "type": ["string", "null"] }, "request_source_id": { "type": ["string", "null"] }, "request_url": { "type": ["string", "null"], "format": "uri" }, "source_url": { "type": ["string", "null"], "format": "uri" }, "title": { "type": ["string", "null"] }, "artist": { "type": ["string", "null"] }, "artwork_url": { "type": ["string", "null"], "format": "uri" }, "duration_ms": { "type": ["integer", "null"], "minimum": 0 }, "isrc": { "type": ["string", "null"] }, "requested_by": { "type": ["string", "null"] }, "started_at_ms": { "type": "integer", "minimum": 0 }, "ended_at_ms": { "type": "integer", "minimum": 0 }, "played_ms": { "type": "integer", "minimum": 0 }, "end_reason": { "type": "string" }, "enqueue_type": { "type": "string" }, "played_ms_quality": { "type": "string" }
+          } },
+          "listeners": { "type": "array", "maxItems": 200, "items": { "type": "object", "required": ["user_id", "listened_ms"], "properties": { "user_id": { "type": "string" }, "listened_ms": { "type": "integer", "minimum": 0 } } } }
+        }
+      },
+      "Command": { "type": "object", "required": ["command_id", "process_epoch", "revision"], "properties": { "command_id": { "type": "string", "format": "uuid" }, "process_epoch": { "type": "string" }, "revision": { "type": "integer", "minimum": 0 } } },
+      "ApiError": { "type": "object", "properties": { "error": { "type": "object", "properties": { "code": { "type": "string" } } } } }
+    },
+    "requestBodies": {
+      "Command": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Command" } } } },
+      "CommandEnqueue": { "required": true, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Command" }, { "type": "object", "required": ["url"], "properties": { "url": { "type": "string", "format": "uri", "maxLength": 2048 } } }] } } } },
+      "Recap": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["guild_id", "year", "schema_version", "algorithm_version", "generated_at_ms", "period_start_ms", "period_end_ms", "summary"], "properties": { "guild_id": { "type": "string" }, "user_id": { "type": "string" }, "year": { "type": "integer" }, "schema_version": { "type": "integer" }, "algorithm_version": { "type": "string" }, "generated_at_ms": { "type": "integer" }, "period_start_ms": { "type": "integer" }, "period_end_ms": { "type": "integer" }, "data_available_from_ms": { "type": ["integer", "null"] }, "is_final": { "type": "boolean" }, "summary": { "type": "object" } } } } } }
+    },
+    "responses": {
+      "ApiError": { "description": "Request failed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+      "CommandResult": { "description": "The Bot has completed this command.", "content": { "application/json": { "schema": { "type": "object", "properties": { "command_id": { "type": "string" }, "ok": { "type": "boolean" }, "result": {}, "error": { "type": ["string", "null"] } } } } } }
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "wotoha-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm run dev:local",
+    "dev:local": "npm run db:migrate:local && npm run build:web && wrangler dev --local --config wrangler.toml",
+    "dev:integrated": "npm run dev:local",
+    "build:web": "npm --prefix ../web run build",
+    "db:migrate:local": "wrangler d1 migrations apply wotoha-local --local --config wrangler.toml",
+    "db:migrate:production": "wrangler d1 migrations apply wotoha-production --remote --config wrangler.production.toml",
+    "preflight:production": "npm run build:web && node scripts/deploy-preflight.mjs production && wrangler deploy --dry-run --config wrangler.production.toml",
+    "deploy:production": "npm run build:web && node scripts/deploy-preflight.mjs production --require-secrets && wrangler deploy --config wrangler.production.toml --secrets-file .secrets.production",
+    "recap:publish": "node scripts/publish-recap.mjs",
+    "bot:local": "node scripts/run-local-bot.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261207.1",
+    "typescript": "^5.9.3",
+    "wrangler": "4.172.1",
+    "ws": "^8.23.1"
+  }
+}

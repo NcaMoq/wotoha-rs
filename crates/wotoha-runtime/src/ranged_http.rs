@@ -180,9 +180,8 @@ impl RangedHttpRequest {
                 continue;
             }
 
-            let total_length = self
-                .content_length
-                .or_else(|| parse_content_range_total(response.headers()));
+            let total_length =
+                parse_content_range_total(response.headers()).or(self.content_length);
             let resume_supported = (self.range_mode == PreparedRangeMode::QueryParam
                 && total_length.is_some())
                 || response.status() == StatusCode::PARTIAL_CONTENT

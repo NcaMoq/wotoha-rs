@@ -17,17 +17,14 @@ export interface MusicTrack {
   album: string;
   duration: string;
   art: ArtworkKey;
-  mood: string;
-}
-
-export interface MusicAlbum {
-  id: string;
-  title: string;
-  artist: string;
-  art: ArtworkKey;
-  trackId: string;
-  mood: string;
-  year: string;
+  source?: string;
+  sourceId?: string | null;
+  isrc?: string | null;
+  durationMs?: number | null;
+  artworkUrl?: string;
+  sourceUrl?: string;
+  requestedBy?: string | null;
+  requesterAvatarUrl?: string;
 }
 
 export interface QueueEntry {

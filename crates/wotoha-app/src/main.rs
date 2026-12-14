@@ -1,3 +1,5 @@
+mod cloudflare;
+
 use std::{
     collections::HashMap,
     error::Error,
@@ -25,7 +27,7 @@ use wotoha_contracts::{
 };
 use wotoha_control::ControlService;
 use wotoha_core::{
-    BotConfig, QueuePreview, TrackRequest,
+    BotConfig, QueuePreview, TrackRequest, TrackRequestId,
     automix::EqTransition,
     config::{AutoMixPlannerMode, PlaybackConfig},
     debug::{append_debug_log, sanitize_log_message},
@@ -36,6 +38,7 @@ use wotoha_runtime::{
     DiscordGateway, SongbirdRuntime, recommended_cache_settings, reconnect_self_check_read,
     reconnect_self_check_write, self_check_embedded_models,
 };
+use wotoha_telemetry::TelemetryRecorder;
 use wotoha_voice::PlaybackCoordinator;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -127,6 +130,20 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     );
     let resolver = MediaResolver::new()?;
     append_debug_log("main: media resolver created");
+    let telemetry_path = std::env::var_os("WOTOHA_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/wotoha"))
+        .join("telemetry.sqlite3");
+    let telemetry = match TelemetryRecorder::open(&telemetry_path) {
+        Ok(recorder) => {
+            info!(path = %telemetry_path.display(), "playback telemetry enabled");
+            Some(recorder)
+        }
+        Err(error) => {
+            tracing::warn!(path = %telemetry_path.display(), error = %error, "playback telemetry unavailable; continuing without telemetry");
+            None
+        }
+    };
     let resolver_warmup = resolver.clone();
     let warmup_task = tokio::spawn(async move {
         append_debug_log("main: media provider warmup starting");
@@ -150,16 +167,32 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.playback.automix_planner_mode,
         config.playback.automix_beatmatch,
     );
+    let playback = match telemetry.as_ref() {
+        Some(telemetry) => playback.with_telemetry(telemetry.clone()),
+        None => playback,
+    };
+    let state_updates = playback.subscribe_state_updates();
+    let mode_nickname_updates = state_updates.resubscribe();
     let playback = ConfiguredPlayback::new(playback, config.playback.clone());
     let control = ControlService::new(playback);
-    let handler = DiscordGateway::new(control, playback_runtime);
+    let handler = DiscordGateway::new_with_state_updates(
+        control.clone(),
+        playback_runtime,
+        mode_nickname_updates,
+    );
     let shutdown_handler = handler.clone();
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
     let mut client = Client::builder(config.discord_token, intents)
         .cache_settings(recommended_cache_settings())
-        .event_handler(handler)
+        .event_handler(handler.clone())
         .register_songbird_with(songbird)
         .await?;
+    let bridge_task = cloudflare::spawn_if_configured(
+        control,
+        handler.clone(),
+        client.cache.clone(),
+        state_updates,
+    );
     let http = client.http.clone();
     let shard_manager = client.shard_manager.clone();
     append_debug_log("main: serenity client built");
@@ -168,43 +201,61 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     append_debug_log("main: starting client");
+    let mut gateway_error = None;
+    let mut signal_error = None;
     tokio::select! {
         result = client.start() => {
             operational_metrics().record_gateway_disconnected();
-            result?;
+            gateway_error = result.err();
         },
         result = shutdown_signal() => {
-            result?;
-            operational_metrics().record_shutdown_signal();
-            append_debug_log("main: shutdown signal received; persisting active sessions");
-            if tokio::time::timeout(
-                RESTART_STATE_TIMEOUT,
-                shutdown_handler.persist_restart_state(),
-            )
-            .await
-            .is_err()
-            {
-                append_debug_log("main: reconnect state persistence timed out");
-            }
-            append_debug_log("main: reconnect state persisted; notifying active sessions");
-            if tokio::time::timeout(
-                RESTART_NOTIFICATION_TIMEOUT,
-                shutdown_handler.notify_restart(&http),
-            )
-            .await
-            .is_err()
-            {
-                append_debug_log("main: restart notifications timed out");
-            }
-            if tokio::time::timeout(SHARD_SHUTDOWN_TIMEOUT, shard_manager.shutdown_all())
+            if let Err(error) = result {
+                signal_error = Some(error);
+            } else {
+                operational_metrics().record_shutdown_signal();
+                append_debug_log("main: shutdown signal received; persisting active sessions");
+                if tokio::time::timeout(
+                    RESTART_STATE_TIMEOUT,
+                    shutdown_handler.persist_restart_state(),
+                )
                 .await
                 .is_err()
-            {
-                append_debug_log("main: shard shutdown timed out");
+                {
+                    append_debug_log("main: reconnect state persistence timed out");
+                }
+                append_debug_log("main: reconnect state persisted; notifying active sessions");
+                if tokio::time::timeout(
+                    RESTART_NOTIFICATION_TIMEOUT,
+                    shutdown_handler.notify_restart(&http),
+                )
+                .await
+                .is_err()
+                {
+                    append_debug_log("main: restart notifications timed out");
+                }
+                if tokio::time::timeout(SHARD_SHUTDOWN_TIMEOUT, shard_manager.shutdown_all())
+                    .await
+                    .is_err()
+                {
+                    append_debug_log("main: shard shutdown timed out");
+                }
             }
         }
     }
+    if let Some(task) = bridge_task {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(error) = signal_error {
+        return Err(error.into());
+    }
+    if let Some(error) = gateway_error {
+        return Err(error.into());
+    }
     info!(snapshot = ?operational_metrics().snapshot(), "operational metrics snapshot");
+    if let Some(telemetry) = &telemetry {
+        telemetry.interrupt_all();
+    }
     drop(_log_guard);
     append_debug_log("main: client exited");
     Ok(())
@@ -707,6 +758,10 @@ where
 {
     type Error = ConfiguredPlaybackError<P::Error>;
 
+    fn notify_state_update(&self, guild_id: GuildKey) {
+        self.inner.notify_state_update(guild_id);
+    }
+
     async fn enqueue(
         &self,
         guild_id: GuildKey,
@@ -715,6 +770,19 @@ where
         let _reservation = self.reserve_enqueue(guild_id)?;
         self.inner
             .enqueue(guild_id, source_url)
+            .await
+            .map_err(ConfiguredPlaybackError::Inner)
+    }
+
+    async fn enqueue_as(
+        &self,
+        guild_id: GuildKey,
+        source_url: &str,
+        requested_by: UserKey,
+    ) -> Result<EnqueueOutcome, Self::Error> {
+        let _reservation = self.reserve_enqueue(guild_id)?;
+        self.inner
+            .enqueue_as(guild_id, source_url, requested_by)
             .await
             .map_err(ConfiguredPlaybackError::Inner)
     }
@@ -730,6 +798,14 @@ where
         self.inner.queue_preview(guild_id, limit)
     }
 
+    fn requester_for(&self, guild_id: GuildKey, request_id: TrackRequestId) -> Option<UserKey> {
+        self.inner.requester_for(guild_id, request_id)
+    }
+
+    fn voice_member_ids(&self, guild_id: GuildKey) -> Vec<UserKey> {
+        self.inner.voice_member_ids(guild_id)
+    }
+
     async fn now_playing_snapshot(&self, guild_id: GuildKey) -> Option<NowPlayingSnapshot> {
         self.inner.now_playing_snapshot(guild_id).await
     }
@@ -738,8 +814,26 @@ where
         self.inner.toggle_loop(guild_id).await
     }
 
+    async fn toggle_loop_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: TrackRequestId,
+    ) -> Option<bool> {
+        self.inner
+            .toggle_loop_for_request(guild_id, request_id)
+            .await
+    }
+
     async fn skip(&self, guild_id: GuildKey) -> Option<bool> {
         self.inner.skip(guild_id).await
+    }
+
+    async fn skip_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: TrackRequestId,
+    ) -> Option<bool> {
+        self.inner.skip_for_request(guild_id, request_id).await
     }
 
     fn has_current_track(&self, guild_id: GuildKey) -> bool {
@@ -748,6 +842,16 @@ where
 
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {
         self.inner.toggle_shuffle(guild_id).await
+    }
+
+    async fn toggle_shuffle_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: TrackRequestId,
+    ) -> Option<bool> {
+        self.inner
+            .toggle_shuffle_for_request(guild_id, request_id)
+            .await
     }
 
     fn shuffle_enabled(&self, guild_id: GuildKey) -> bool {
@@ -760,6 +864,16 @@ where
 
     async fn toggle_automix(&self, guild_id: GuildKey) -> Option<bool> {
         self.inner.toggle_automix(guild_id).await
+    }
+
+    async fn toggle_automix_for_request(
+        &self,
+        guild_id: GuildKey,
+        request_id: TrackRequestId,
+    ) -> Option<bool> {
+        self.inner
+            .toggle_automix_for_request(guild_id, request_id)
+            .await
     }
 
     async fn restart_snapshot(&self, guild_id: GuildKey) -> Option<PlaybackRestartSnapshot> {
@@ -815,6 +929,22 @@ where
         actor_channel: Option<ChannelKey>,
     ) -> VoiceActionAccess {
         self.inner.voice_action_access(guild_id, actor_channel)
+    }
+
+    fn voice_action_access_for_user(
+        &self,
+        guild_id: GuildKey,
+        user_id: UserKey,
+    ) -> VoiceActionAccess {
+        self.inner.voice_action_access_for_user(guild_id, user_id)
+    }
+
+    fn voice_connected(&self, guild_id: GuildKey) -> bool {
+        self.inner.voice_connected(guild_id)
+    }
+
+    fn loop_enabled(&self, guild_id: GuildKey) -> bool {
+        self.inner.loop_enabled(guild_id)
     }
 }
 

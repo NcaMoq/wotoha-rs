@@ -15,17 +15,19 @@ use serenity::{
         CommandOptionType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
         CreateButton, CreateCommand, CreateCommandOption, CreateComponentV2, CreateEmbed,
         CreateInteractionResponse, CreateInteractionResponseFollowup,
-        CreateInteractionResponseMessage, CreateSectionAccessory, EditMessage, EmojiId, Guild,
-        Interaction, MessageFlags, MessageId, ReactionType, Ready, UnavailableGuild,
-        VoiceServerUpdateEvent, VoiceState,
+        CreateInteractionResponseMessage, CreateSectionAccessory, EditInteractionResponse,
+        EditMessage, EmojiId, Guild, Interaction, MessageFlags, MessageId, ReactionType, Ready,
+        UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
     },
     async_trait,
     builder::CreateMessage,
+    cache::Cache,
     cache::Settings as CacheSettings,
     client::{Client, EventHandler},
     http::Http,
 };
 use songbird::{SerenityInit, Songbird};
+use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 use wotoha_contracts::{
     ChannelKey, GuildKey, PlaybackFailureKind, PlaybackId, PlaybackService, UserKey,
@@ -58,6 +60,7 @@ const RESTART_NOTIFICATION_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_RESTART_SNAPSHOTS: usize = 128;
 const PLAYER_PANEL_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_secs(30);
+const SILENT_PLAY_ACK: &str = "\u{200B}";
 const EMBED_FIELD_LIMIT: usize = 1024;
 const EMBED_TITLE_LIMIT: usize = 180;
 const WOTOHA_INVITE_URL: &str =
@@ -102,7 +105,10 @@ pub struct DiscordGateway<P: PlaybackService, R: VoiceGatewayRuntime> {
     player_panel_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
     player_panel_skip_pending: Arc<DashMap<GuildKey, PlaybackId>>,
     active_voice_channels: Arc<DashMap<GuildKey, ChannelKey>>,
+    voice_operation_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
     mode_nickname_states: Arc<DashMap<GuildKey, ModeNicknameState>>,
+    mode_nickname_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
+    mode_nickname_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
     reconnect_store: ReconnectStore,
 }
 
@@ -192,6 +198,15 @@ struct StartupState {
 
 impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
     pub fn new(control: ControlService<P>, runtime: R) -> Self {
+        let (_, mode_nickname_updates) = broadcast::channel(1);
+        Self::new_with_state_updates(control, runtime, mode_nickname_updates)
+    }
+
+    pub fn new_with_state_updates(
+        control: ControlService<P>,
+        runtime: R,
+        mode_nickname_updates: broadcast::Receiver<GuildKey>,
+    ) -> Self {
         Self {
             control,
             runtime,
@@ -201,7 +216,10 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             player_panel_locks: Arc::default(),
             player_panel_skip_pending: Arc::default(),
             active_voice_channels: Arc::default(),
+            voice_operation_locks: Arc::default(),
             mode_nickname_states: Arc::default(),
+            mode_nickname_locks: Arc::default(),
+            mode_nickname_updates: Arc::new(tokio::sync::Mutex::new(Some(mode_nickname_updates))),
             reconnect_store: ReconnectStore::from_env(),
         }
     }
@@ -210,6 +228,79 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let count = self.active_voice_channels.len();
         operational_metrics().set_active_guilds(count);
         operational_metrics().set_active_voice_sessions(count);
+    }
+
+    /// Ensures a web queue request is associated with the authenticated
+    /// user's current voice channel, joining it when the bot is not connected.
+    /// The channel is always resolved from Serenity's cache rather than from
+    /// data supplied by the browser.
+    pub async fn prepare_remote_enqueue(
+        &self,
+        cache: &Cache,
+        guild_key: GuildKey,
+        user_key: UserKey,
+    ) -> Result<(), &'static str> {
+        let voice_operation_lock = self
+            .voice_operation_locks
+            .entry(guild_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .value()
+            .clone();
+        let _voice_operation = voice_operation_lock.lock().await;
+
+        let serenity_guild_id = serenity::all::GuildId::new(guild_key.get());
+        let serenity_user_id = serenity::all::UserId::new(user_key.get());
+        let user_channel = cache
+            .guild(serenity_guild_id)
+            .and_then(|guild| guild.voice_states.get(&serenity_user_id)?.channel_id)
+            .ok_or("voice_channel_required")?;
+        let user_channel_key = ChannelKey::new(user_channel.get());
+
+        let bot_user_id = cache.current_user().id;
+        let cached_bot_channel = cache
+            .guild(serenity_guild_id)
+            .and_then(|guild| guild.voice_states.get(&bot_user_id)?.channel_id)
+            .map(|channel_id| ChannelKey::new(channel_id.get()));
+        let active_channel = self
+            .active_voice_channels
+            .get(&guild_key)
+            .map(|channel_id| *channel_id.value())
+            .or(cached_bot_channel);
+        if active_channel.is_some_and(|channel_id| channel_id != user_channel_key)
+            || matches!(
+                self.control
+                    .voice_action_access(guild_key, Some(user_channel_key)),
+                VoiceActionAccess::DifferentChannel { .. }
+            )
+        {
+            return Err("bot_in_another_voice");
+        }
+
+        self.runtime
+            .ensure_joined(guild_key, user_channel_key)
+            .await
+            .map_err(|_| "voice_join_failed")?;
+
+        self.active_voice_channels
+            .insert(guild_key, user_channel_key);
+        self.record_active_voice_counts();
+
+        let peers = Self::guild_voice_snapshot_from_cache(
+            cache,
+            serenity_guild_id,
+            UserKey::new(bot_user_id.get()),
+        );
+        let decision = self
+            .control
+            .bootstrap_voice_state(guild_key, user_channel_key, peers);
+        if decision == VoiceUpdateDecision::DisconnectAlone {
+            self.active_voice_channels.remove(&guild_key);
+            self.record_active_voice_counts();
+            self.control.disconnect_guild(guild_key).await;
+            return Err("voice_channel_required");
+        }
+
+        Ok(())
     }
 
     async fn refresh_mode_nickname(
@@ -221,6 +312,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         looping_override: Option<bool>,
         automix_override: Option<bool>,
     ) {
+        let update_lock = self
+            .mode_nickname_locks
+            .entry(guild_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .value()
+            .clone();
+        let _update_guard = update_lock.lock().await;
         let previous = self
             .mode_nickname_states
             .get(&guild_key)
@@ -248,8 +346,54 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         if let Some(automix) = automix_override {
             state.automix = automix;
         }
+        if self
+            .mode_nickname_states
+            .get(&guild_key)
+            .is_some_and(|current| *current == state)
+        {
+            return;
+        }
         self.mode_nickname_states.insert(guild_key, state);
         self.apply_mode_nickname(ctx, guild_id, state).await;
+    }
+
+    async fn start_mode_nickname_updates(&self, ctx: &Context) {
+        let Some(mut updates) = self.mode_nickname_updates.lock().await.take() else {
+            return;
+        };
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                match updates.recv().await {
+                    Ok(guild_key) => {
+                        gateway
+                            .refresh_mode_nickname(
+                                &ctx,
+                                serenity::all::GuildId::new(guild_key.get()),
+                                guild_key,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(
+                            skipped,
+                            "mode nickname update listener lagged; reconciling guilds"
+                        );
+                        for guild_id in ctx.cache.guilds() {
+                            let guild_key = GuildKey::new(guild_id.get());
+                            gateway
+                                .refresh_mode_nickname(&ctx, guild_id, guild_key, None, None, None)
+                                .await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     async fn apply_mode_nickname(
@@ -346,6 +490,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let message = command
             .create_followup(&ctx.http, player_panel_followup(components))
             .await?;
+        info!(
+            guild_id = guild_key.get(),
+            provider_id = request.provider_id.as_ref(),
+            request_id = request.request_id.get(),
+            message_id = message.id.get(),
+            "published player card"
+        );
         let request_panel = PlayerPanelState {
             channel_id: message.channel_id,
             message_id: message.id,
@@ -394,6 +545,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let message = command
             .create_followup(&ctx.http, player_panel_followup(components))
             .await?;
+        info!(
+            guild_id = guild_key.get(),
+            provider_id = request.provider_id.as_ref(),
+            request_id = request.request_id.get(),
+            message_id = message.id.get(),
+            "published queued track card"
+        );
         register_player_panel(
             &mut panels,
             PlayerPanelState {
@@ -911,6 +1069,43 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             .create_response(&ctx.http, deferred_play_response())
             .await?;
         operational_metrics().observe_interaction_ack(interaction_started.elapsed());
+
+        // Serialize the active-channel check and connection reservation per
+        // guild. A second /play must re-read the caller's voice state after
+        // acquiring this lock because its initial check may have raced.
+        let voice_operation_lock = self
+            .voice_operation_locks
+            .entry(guild_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .value()
+            .clone();
+        let _voice_operation = voice_operation_lock.lock().await;
+        let Some(user_channel) = self.user_voice_channel(ctx, guild_id, command.user.id) else {
+            respond_to_public_play_defer(ctx, command, error_embed(MSG_JOIN_VOICE_FIRST)).await?;
+            return Ok(());
+        };
+        let user_channel_key = ChannelKey::new(user_channel.get());
+        match self
+            .control
+            .voice_action_access(guild_key, Some(user_channel_key))
+        {
+            VoiceActionAccess::NoActiveChannel | VoiceActionAccess::SameChannel { .. } => {}
+            VoiceActionAccess::DifferentChannel { .. } => {
+                respond_to_public_play_defer(
+                    ctx,
+                    command,
+                    error_embed(MSG_PLAYING_IN_ANOTHER_VOICE),
+                )
+                .await?;
+                return Ok(());
+            }
+            VoiceActionAccess::UserNotInVoice => {
+                respond_to_public_play_defer(ctx, command, error_embed(MSG_JOIN_VOICE_FIRST))
+                    .await?;
+                return Ok(());
+            }
+        }
+
         let joined_now = match self
             .runtime
             .ensure_joined(guild_key, user_channel_key)
@@ -920,16 +1115,12 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             Err(error) => {
                 let safe_error = sanitize_log_message(&error.to_string());
                 append_debug_log(format!("discord: ensure_joined failed: {safe_error}"));
-                command
-                    .create_followup(
-                        &ctx.http,
-                        CreateInteractionResponseFollowup::new()
-                            .flags(MessageFlags::EPHEMERAL)
-                            .embed(error_embed(
-                                "接続に失敗しました。しばらくしてから再試行してください。",
-                            )),
-                    )
-                    .await?;
+                respond_to_public_play_defer(
+                    ctx,
+                    command,
+                    error_embed("接続に失敗しました。しばらくしてから再試行してください。"),
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -948,61 +1139,106 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             self.record_active_voice_counts();
             self.reset_disconnected_guild(ctx, guild_id, guild_key)
                 .await;
-            command
-                .create_followup(
-                    &ctx.http,
-                    CreateInteractionResponseFollowup::new()
-                        .flags(MessageFlags::EPHEMERAL)
-                        .embed(error_embed(MSG_JOIN_ACTIVE_VOICE)),
-                )
-                .await?;
+            respond_to_public_play_defer(ctx, command, error_embed(MSG_JOIN_ACTIVE_VOICE)).await?;
             return Ok(());
         }
 
-        match self.control.play(guild_key, &source_url).await {
+        // The connection and voice index are now committed, so later /play
+        // requests can safely validate their channel while this request
+        // resolves and queues media.
+        drop(_voice_operation);
+
+        match self
+            .control
+            .play_as(guild_key, &source_url, UserKey::new(command.user.id.get()))
+            .await
+        {
             Ok(outcome) => {
                 self.notification_channels
                     .insert(guild_key, command.channel_id);
+                let guild_name = ctx
+                    .cache
+                    .guild(guild_id)
+                    .map(|guild| sanitize_log_message(guild.name.as_str()))
+                    .unwrap_or_else(|| "<unknown>".to_owned());
                 let safe_canonical_key =
                     sanitize_log_message(outcome.request.canonical_key.as_ref());
                 let safe_title = sanitize_log_message(outcome.request.metadata.title.as_ref());
+                let safe_artist = sanitize_log_message(outcome.request.metadata.author.as_ref());
                 append_debug_log(format!(
-                    "discord: control.play ok provider={} key={} title={} now_playing={}",
+                    "discord: control.play ok guild_id={} guild={} provider={} key={} title={} artist={} now_playing={}",
+                    guild_key.get(),
+                    guild_name,
                     outcome.request.provider_id.as_ref(),
                     safe_canonical_key,
                     safe_title,
+                    safe_artist,
                     outcome.now_playing
                 ));
                 info!(
                     guild_id = guild_id.get(),
+                    guild_name = guild_name.as_str(),
                     provider_id = outcome.request.provider_id.as_ref(),
                     canonical_key = safe_canonical_key.as_str(),
                     title = safe_title.as_str(),
+                    artist = safe_artist.as_str(),
                     now_playing = outcome.now_playing,
                     "play command resolved successfully"
                 );
-                self.refresh_mode_nickname(ctx, guild_id, guild_key, None, None, None)
-                    .await;
                 let requested_by = UserKey::new(command.user.id.get());
-                if outcome.now_playing {
-                    self.publish_player_panel(
+                let panel_result = tokio::time::timeout(Duration::from_secs(30), async {
+                    if outcome.now_playing {
+                        self.publish_player_panel(
+                            ctx,
+                            command,
+                            guild_key,
+                            &outcome.request,
+                            requested_by,
+                        )
+                        .await
+                    } else {
+                        self.publish_queued_track_response(
+                            ctx,
+                            command,
+                            guild_key,
+                            &outcome.request,
+                            requested_by,
+                        )
+                        .await
+                    }
+                })
+                .await;
+                let panel_error = match panel_result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(sanitize_log_message(&error.to_string())),
+                    Err(_) => Some("player card publication timed out after 30 seconds".to_owned()),
+                };
+                if let Some(safe_error) = panel_error {
+                    append_debug_log(format!(
+                        "discord: player card publish failed provider={} request_id={} error={safe_error}",
+                        outcome.request.provider_id.as_ref(),
+                        outcome.request.request_id.get()
+                    ));
+                    error!(
+                        guild_id = guild_id.get(),
+                        provider_id = outcome.request.provider_id.as_ref(),
+                        request_id = outcome.request.request_id.get(),
+                        now_playing = outcome.now_playing,
+                        error = safe_error.as_str(),
+                        "failed to publish player card after playback started"
+                    );
+
+                    respond_to_public_play_defer(
                         ctx,
                         command,
-                        guild_key,
-                        &outcome.request,
-                        requested_by,
-                    )
-                    .await?;
-                } else {
-                    self.publish_queued_track_response(
-                        ctx,
-                        command,
-                        guild_key,
-                        &outcome.request,
-                        requested_by,
+                        error_embed(
+                            "再生は開始しましたが、操作付きの曲カードを送信できませんでした。",
+                        ),
                     )
                     .await?;
                 }
+                self.refresh_mode_nickname(ctx, guild_id, guild_key, None, None, None)
+                    .await;
             }
             Err(error) => {
                 let safe_error = sanitize_log_message(&error.to_string());
@@ -1020,16 +1256,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     self.reset_disconnected_guild(ctx, guild_id, guild_key)
                         .await;
                 }
-                command
-                    .create_followup(
-                        &ctx.http,
-                        CreateInteractionResponseFollowup::new()
-                            .flags(MessageFlags::EPHEMERAL)
-                            .embed(error_embed(playback_failure_message(
-                                self.control.playback_failure_kind(&error),
-                            ))),
-                    )
-                    .await?;
+                respond_to_public_play_defer(
+                    ctx,
+                    command,
+                    error_embed(playback_failure_message(
+                        self.control.playback_failure_kind(&error),
+                    )),
+                )
+                .await?;
             }
         }
 
@@ -1060,11 +1294,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         component.defer(&ctx.http).await?;
         operational_metrics().observe_interaction_ack(interaction_started.elapsed());
 
+        let current_snapshot = self.control.now_playing_snapshot(guild_key).await;
         let skip_action = matches!(action, ComponentAction::Skip);
         let skipped_playback_id = if skip_action {
-            self.control
-                .now_playing_snapshot(guild_key)
-                .await
+            current_snapshot
+                .as_ref()
                 .map(|snapshot| snapshot.playback_id)
         } else {
             None
@@ -1094,18 +1328,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             ComponentOutcome::AutoMix { enabled } => Some((None, None, Some(*enabled))),
             _ => None,
         };
-        if let Some((shuffle_override, looping_override, automix_override)) = mode_update {
-            self.refresh_mode_nickname(
-                ctx,
-                guild_id,
-                guild_key,
-                shuffle_override,
-                looping_override,
-                automix_override,
-            )
-            .await;
-        }
-
         if matches!(
             &outcome,
             ComponentOutcome::Loop { .. }
@@ -1117,6 +1339,17 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 "discord: player panel interaction refresh guild_id={} result={result:?}",
                 guild_key.get()
             ));
+        }
+        if let Some((shuffle_override, looping_override, automix_override)) = mode_update {
+            self.refresh_mode_nickname(
+                ctx,
+                guild_id,
+                guild_key,
+                shuffle_override,
+                looping_override,
+                automix_override,
+            )
+            .await;
         }
 
         match outcome {
@@ -1185,7 +1418,15 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         guild_id: serenity::all::GuildId,
         bot_user_id: UserKey,
     ) -> Vec<VoicePeerSnapshot> {
-        let Some(guild) = ctx.cache.guild(guild_id) else {
+        Self::guild_voice_snapshot_from_cache(&ctx.cache, guild_id, bot_user_id)
+    }
+
+    fn guild_voice_snapshot_from_cache(
+        cache: &Cache,
+        guild_id: serenity::all::GuildId,
+        bot_user_id: UserKey,
+    ) -> Vec<VoicePeerSnapshot> {
+        let Some(guild) = cache.guild(guild_id) else {
             return Vec::new();
         };
 
@@ -1201,6 +1442,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 state.channel_id.map(|channel_id| VoicePeerSnapshot {
                     user_id: user_key,
                     channel_id: ChannelKey::new(channel_id.get()),
+                    is_bot: state
+                        .member
+                        .as_ref()
+                        .map(|member| member.user.bot)
+                        .or_else(|| cache.user(*user_id).map(|user| user.bot))
+                        .unwrap_or(false),
+                    is_deafened: state.deaf || state.self_deaf,
                 })
             })
             .collect()
@@ -1273,12 +1521,18 @@ where
         operational_metrics().set_active_guilds(self.active_voice_channels.len());
         operational_metrics().set_active_voice_sessions(self.active_voice_channels.len());
         update_version_activity(&ctx);
+        self.start_mode_nickname_updates(&ctx).await;
         if self.startup.boot_tasks_done.swap(true, Ordering::AcqRel) {
             info!("Gateway ready received again; skipping boot-only tasks");
             return;
         }
 
         info!(guild_count = ready.guilds.len(), "Bot is ready");
+
+        for guild in &ready.guilds {
+            self.control
+                .notify_state_update(GuildKey::new(guild.id.get()));
+        }
 
         self.restore_voice_connections(&ctx).await;
 
@@ -1320,7 +1574,7 @@ where
         update_version_activity(&ctx);
     }
 
-    async fn voice_state_update(&self, ctx: Context, old: Option<VoiceState>, new: VoiceState) {
+    async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
         let Some(guild_id) = new.guild_id else {
             return;
         };
@@ -1366,38 +1620,25 @@ where
             return;
         }
 
-        let old_channel = old
-            .and_then(|state| state.channel_id)
-            .map(|channel_id| ChannelKey::new(channel_id.get()));
-        let decision =
-            self.control
-                .apply_peer_voice_state(guild_key, user_id, old_channel, new_channel);
         let active_channel = self
             .active_voice_channels
             .get(&guild_key)
             .map(|channel_id| *channel_id.value());
-        let guild_cache_available = ctx.cache.guild(guild_id).is_some();
-        let decision = if let Some(active_channel) = active_channel
-            && guild_cache_available
-            && (old_channel != new_channel || decision == VoiceUpdateDecision::DisconnectAlone)
-        {
-            // Rebuild the peer index from the current guild cache whenever a
-            // member changes channels. Apply this event's user state over the
-            // cache snapshot so a stale cache entry cannot keep the room
-            // appearing occupied after its last member left.
-            let mut peers = self.guild_voice_snapshot(ctx, guild_id, bot_user_id);
-            peers.retain(|peer| peer.user_id != user_id);
-            if let Some(channel_id) = new_channel {
-                peers.push(VoicePeerSnapshot {
-                    user_id,
-                    channel_id,
-                });
-            }
-            self.control
-                .bootstrap_voice_state(guild_key, active_channel, peers)
-        } else {
-            decision
+        let Some(active_channel) = active_channel else {
+            return;
         };
+        if ctx.cache.guild(guild_id).is_none() {
+            // An incomplete cache cannot establish that the room is empty.
+            return;
+        }
+        // Serenity runs event handlers asynchronously after updating cache.
+        // The event payload may already be stale by the time it arrives, so
+        // use the latest cache as the sole source of peer membership.
+        let decision = self.control.bootstrap_voice_state(
+            guild_key,
+            active_channel,
+            self.guild_voice_snapshot(&ctx, guild_id, bot_user_id),
+        );
         if decision != VoiceUpdateDecision::DisconnectAlone {
             return;
         }
@@ -1497,7 +1738,12 @@ fn error_embed(message: &str) -> CreateEmbed {
 }
 
 fn component_action(custom_id: &str) -> Option<ComponentAction> {
-    match custom_id {
+    // Player controls are guild-scoped: legacy cards may still carry a
+    // request-specific suffix, but the action always targets current state.
+    let action_id = custom_id
+        .split_once(':')
+        .map_or(custom_id, |(action_id, _)| action_id);
+    match action_id {
         BUTTON_SKIP => Some(ComponentAction::Skip),
         BUTTON_LOOP => Some(ComponentAction::Loop),
         BUTTON_SHUFFLE => Some(ComponentAction::Shuffle),
@@ -1511,6 +1757,55 @@ fn component_action(custom_id: &str) -> Option<ComponentAction> {
 
 fn deferred_play_response() -> CreateInteractionResponse {
     CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new())
+}
+
+async fn respond_to_public_play_defer(
+    ctx: &Context,
+    command: &CommandInteraction,
+    embed: CreateEmbed,
+) -> serenity::Result<()> {
+    let mut original_deleted = false;
+    if let Err(error) = command
+        .edit_response(
+            &ctx.http,
+            EditInteractionResponse::new().content(SILENT_PLAY_ACK),
+        )
+        .await
+    {
+        let safe_error = sanitize_log_message(&error.to_string());
+        error!(
+            error = safe_error.as_str(),
+            "failed to clear public deferred play response before private error"
+        );
+        if let Err(delete_error) = command.delete_response(&ctx.http).await {
+            let safe_delete_error = sanitize_log_message(&delete_error.to_string());
+            error!(
+                error = safe_delete_error.as_str(),
+                "failed to remove public deferred play response before private error"
+            );
+            return Err(delete_error);
+        }
+        original_deleted = true;
+    }
+
+    let followup_result = command
+        .create_followup(
+            &ctx.http,
+            CreateInteractionResponseFollowup::new()
+                .flags(MessageFlags::EPHEMERAL)
+                .embed(embed),
+        )
+        .await;
+
+    if !original_deleted && let Err(error) = command.delete_response(&ctx.http).await {
+        let safe_error = sanitize_log_message(&error.to_string());
+        warn!(
+            error = safe_error.as_str(),
+            "failed to remove public deferred play response after private error"
+        );
+    }
+
+    followup_result.map(|_| ())
 }
 
 fn player_panel_followup(components: Vec<CreateComponentV2>) -> CreateInteractionResponseFollowup {
@@ -1547,6 +1842,22 @@ fn player_panel_components(
     provider_id: &str,
     position: Option<Duration>,
     requested_by: Option<UserKey>,
+) -> Vec<CreateComponentV2> {
+    player_panel_components_with_action_row(
+        metadata,
+        provider_id,
+        position,
+        requested_by,
+        player_action_row(),
+    )
+}
+
+fn player_panel_components_with_action_row(
+    metadata: &TrackMetadata,
+    provider_id: &str,
+    position: Option<Duration>,
+    requested_by: Option<UserKey>,
+    action_row: CreateComponentV2,
 ) -> Vec<CreateComponentV2> {
     let title = escape_markdown(&single_line(&metadata.title, 256));
     let artist = escape_markdown(&single_line(&metadata.author, 256));
@@ -1588,7 +1899,7 @@ fn player_panel_components(
             requested_by.map_or_else(|| "不明".to_owned(), |user| format!("<@{}>", user.get())),
         )),
         CreateComponentV2::separator(true, 1),
-        player_action_row(),
+        action_row,
     ];
 
     vec![CreateComponentV2::container_with_accent(
@@ -2300,7 +2611,7 @@ mod tests {
     }
 
     #[test]
-    fn play_processing_uses_the_public_defer_from_the_previous_reply_flow() {
+    fn play_processing_uses_a_public_defer_for_the_player_card() {
         let payload = serde_json::to_value(deferred_play_response())
             .expect("deferred interaction response serializes");
         assert_eq!(payload["type"], 5);

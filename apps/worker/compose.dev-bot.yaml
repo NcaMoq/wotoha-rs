@@ -1,0 +1,50 @@
+services:
+  wotoha-data-init:
+    image: wotoha-rs:development
+    container_name: wotoha-development-data-init
+    user: "0:0"
+    entrypoint: ["/usr/bin/chown"]
+    command: ["10001:10001", "/data"]
+    network_mode: none
+    restart: "no"
+    volumes:
+      - wotoha-dev-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+
+  wotoha-dev:
+    image: wotoha-rs:development
+    container_name: wotoha-development
+    restart: "no"
+    network_mode: host
+    environment:
+      DISCORD_TOKEN: ${LOCAL_DISCORD_BOT_TOKEN:?set LOCAL_DISCORD_BOT_TOKEN in .local-bot.env}
+      WOTOHA_DATA_DIR: /data
+      WOTOHA_LOG_DIR: /data/logs
+      WOTOHA_RECONNECT_STATE_FILE: /data/reconnect.json
+      WOTOHA_CLOUDFLARE_URL: http://127.0.0.1:8787
+      WOTOHA_CLOUDFLARE_BOT_TOKEN: ${INTERNAL_BOT_TOKEN:?set INTERNAL_BOT_TOKEN in .local-bot.env}
+      WOTOHA_CLOUDFLARE_SYNC_TARGET: local-dev
+      WOTOHA_CLOUDFLARE_ACK_OUTBOX: "false"
+    depends_on:
+      wotoha-data-init:
+        condition: service_completed_successfully
+    volumes:
+      - wotoha-dev-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,exec,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+
+volumes:
+  wotoha-dev-data:
+    name: wotoha-dev-data

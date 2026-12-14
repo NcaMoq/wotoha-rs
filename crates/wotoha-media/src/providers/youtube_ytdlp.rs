@@ -172,6 +172,22 @@ struct PythonWorker {
     request_id: u64,
 }
 
+struct PythonWorkerLease {
+    guard: OwnedMutexGuard<Option<PythonWorker>>,
+    reusable: bool,
+}
+
+impl Drop for PythonWorkerLease {
+    fn drop(&mut self) {
+        if !self.reusable {
+            // Dropping PythonWorker also drops its child handle, which has
+            // kill_on_drop enabled. This prevents a cancelled exchange from
+            // leaving a stale response in the pooled worker's stdout stream.
+            *self.guard = None;
+        }
+    }
+}
+
 pub async fn probe(raw_url: &str) -> Result<TrackRequest, YtDlpError> {
     track_request_from_info(raw_url, extract_with_format_fallback(raw_url).await?)
 }
@@ -289,23 +305,25 @@ impl PythonWorkerPool {
     }
 
     async fn extract(&self, raw_url: &str, fast: bool) -> Result<YtDlpInfo, YtDlpError> {
-        let mut worker = self.lock_available_worker().await;
-        if worker.is_none() {
-            *worker = Some(PythonWorker::start().await?);
+        let mut worker = PythonWorkerLease {
+            guard: self.lock_available_worker().await,
+            reusable: false,
+        };
+        if worker.guard.is_none() {
+            *worker.guard = Some(PythonWorker::start().await?);
         }
         let result = worker
+            .guard
             .as_mut()
             .expect("worker was started")
             .extract(raw_url, fast)
             .await;
-        if matches!(
-            result,
+        worker.reusable = !matches!(
+            &result,
             Err(YtDlpError::PythonWorkerUnavailable)
                 | Err(YtDlpError::PythonWorkerProtocol)
                 | Err(YtDlpError::Timeout(_))
-        ) {
-            *worker = None;
-        }
+        );
         result
     }
 
@@ -788,8 +806,8 @@ fn track_request_from_info(
     let expires_at_unix = url_query_u64(&stream_url, "expire");
     let content_length = info
         .filesize
-        .or(info.filesize_approx)
-        .or_else(|| url_query_u64(&stream_url, "clen"));
+        .or_else(|| url_query_u64(&stream_url, "clen"))
+        .or(info.filesize_approx);
     let is_hls = info.is_live
         || info.protocol.as_deref().is_some_and(|p| p.contains("m3u8"))
         || stream_url.contains(".m3u8");

@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 ebur128 = "=0.1.10"
+futures.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,6 +16,7 @@ serenity.workspace = true
 sha2.workspace = true
 songbird.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
@@ -23,4 +25,6 @@ wotoha-control = { path = "../wotoha-control" }
 wotoha-core = { path = "../wotoha-core" }
 wotoha-media = { path = "../wotoha-media" }
 wotoha-runtime = { path = "../wotoha-runtime" }
+wotoha-telemetry = { path = "../wotoha-telemetry" }
 wotoha-voice = { path = "../wotoha-voice" }
+uuid.workspace = true

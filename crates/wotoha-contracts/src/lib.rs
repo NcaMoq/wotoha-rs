@@ -62,6 +62,8 @@ pub struct NowPlayingSnapshot {
 pub struct VoicePeerSnapshot {
     pub user_id: UserKey,
     pub channel_id: ChannelKey,
+    pub is_bot: bool,
+    pub is_deafened: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -708,24 +710,68 @@ pub trait VoiceGatewayRuntime: VoiceRuntime {
 pub trait PlaybackService: Clone + Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 
+    /// Publish an initial or refreshed state snapshot to best-effort listeners.
+    fn notify_state_update(&self, _guild_id: GuildKey) {}
+
     async fn enqueue(
         &self,
         guild_id: GuildKey,
         source_url: &str,
     ) -> Result<EnqueueOutcome, Self::Error>;
 
+    async fn enqueue_as(
+        &self,
+        guild_id: GuildKey,
+        source_url: &str,
+        _requested_by: UserKey,
+    ) -> Result<EnqueueOutcome, Self::Error> {
+        self.enqueue(guild_id, source_url).await
+    }
+
     fn playback_failure_kind(&self, _error: &Self::Error) -> Option<PlaybackFailureKind> {
         None
     }
 
     fn queue_preview(&self, guild_id: GuildKey, limit: usize) -> Option<QueuePreview>;
+    /// Requester identity is transient room metadata and is absent for restored tracks.
+    fn requester_for(&self, _guild_id: GuildKey, _request_id: TrackRequestId) -> Option<UserKey> {
+        None
+    }
+    /// Human members currently sharing the Bot's voice channel.
+    fn voice_member_ids(&self, _guild_id: GuildKey) -> Vec<UserKey> {
+        Vec::new()
+    }
     async fn now_playing_snapshot(&self, _guild_id: GuildKey) -> Option<NowPlayingSnapshot> {
         None
     }
     async fn toggle_loop(&self, guild_id: GuildKey) -> Option<bool>;
+    /// Panel actions must check the request identity in the same state change
+    /// critical section. The defaults fail closed for implementations that do
+    /// not provide that atomic check.
+    async fn toggle_loop_for_request(
+        &self,
+        _guild_id: GuildKey,
+        _request_id: TrackRequestId,
+    ) -> Option<bool> {
+        None
+    }
     async fn skip(&self, guild_id: GuildKey) -> Option<bool>;
+    async fn skip_for_request(
+        &self,
+        _guild_id: GuildKey,
+        _request_id: TrackRequestId,
+    ) -> Option<bool> {
+        None
+    }
     fn has_current_track(&self, guild_id: GuildKey) -> bool;
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool>;
+    async fn toggle_shuffle_for_request(
+        &self,
+        _guild_id: GuildKey,
+        _request_id: TrackRequestId,
+    ) -> Option<bool> {
+        None
+    }
     fn shuffle_enabled(&self, _guild_id: GuildKey) -> bool {
         false
     }
@@ -733,6 +779,13 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
         false
     }
     async fn toggle_automix(&self, _guild_id: GuildKey) -> Option<bool> {
+        None
+    }
+    async fn toggle_automix_for_request(
+        &self,
+        _guild_id: GuildKey,
+        _request_id: TrackRequestId,
+    ) -> Option<bool> {
         None
     }
     async fn restart_snapshot(&self, _guild_id: GuildKey) -> Option<PlaybackRestartSnapshot> {
@@ -770,6 +823,24 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
         guild_id: GuildKey,
         actor_channel: Option<ChannelKey>,
     ) -> VoiceActionAccess;
+
+    /// Resolve a Discord user's cached voice location inside the playback
+    /// service so remote controls cannot supply a spoofed channel ID.
+    fn voice_action_access_for_user(
+        &self,
+        _guild_id: GuildKey,
+        _user_id: UserKey,
+    ) -> VoiceActionAccess {
+        VoiceActionAccess::UserNotInVoice
+    }
+
+    fn voice_connected(&self, _guild_id: GuildKey) -> bool {
+        false
+    }
+
+    fn loop_enabled(&self, _guild_id: GuildKey) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

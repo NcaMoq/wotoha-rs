@@ -1,0 +1,14 @@
+ENVIRONMENT=local
+DEV_AUTH_ENABLED=true
+DEV_USER_ID=987654321012345678
+DEV_USERNAME=Local Developer
+DEV_GUILD_IDS=1149060302986547243,1151346712452018257,1291673002366210088,1478025281490128896,1497533791348985866,387271821457752064,759684081872797728
+INTERNAL_BOT_TOKEN=replace-with-a-long-random-local-token
+WEB_ORIGIN=http://localhost:4321
+DISCORD_REDIRECT_URI=http://localhost:8787/api/auth/discord/callback
+# Optional for Top listeners profile enrichment. Use only the dedicated development Bot token.
+# DISCORD_BOT_TOKEN=
+# Set these only when testing the real Discord OAuth2 flow locally.
+# DISCORD_CLIENT_ID=
+# DISCORD_CLIENT_SECRET=
+# SESSION_ENCRYPTION_KEY=

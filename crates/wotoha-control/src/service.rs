@@ -3,7 +3,7 @@ use wotoha_contracts::{
     PlaybackRestartSnapshot, PlaybackService, UserKey, VoiceActionAccess, VoicePeerSnapshot,
     VoiceUpdateDecision,
 };
-use wotoha_core::QueuePreview;
+use wotoha_core::{QueuePreview, TrackRequestId};
 
 #[derive(Clone)]
 pub struct ControlService<P: PlaybackService> {
@@ -36,12 +36,27 @@ impl<P: PlaybackService> ControlService<P> {
         Self { playback }
     }
 
+    pub fn notify_state_update(&self, guild_id: GuildKey) {
+        self.playback.notify_state_update(guild_id);
+    }
+
     pub async fn play(
         &self,
         guild_id: GuildKey,
         source_url: &str,
     ) -> Result<EnqueueOutcome, P::Error> {
         self.playback.enqueue(guild_id, source_url).await
+    }
+
+    pub async fn play_as(
+        &self,
+        guild_id: GuildKey,
+        source_url: &str,
+        requested_by: UserKey,
+    ) -> Result<EnqueueOutcome, P::Error> {
+        self.playback
+            .enqueue_as(guild_id, source_url, requested_by)
+            .await
     }
 
     pub fn playback_failure_kind(&self, error: &P::Error) -> Option<PlaybackFailureKind> {
@@ -56,11 +71,51 @@ impl<P: PlaybackService> ControlService<P> {
         self.playback.voice_action_access(guild_id, actor_channel)
     }
 
+    pub fn voice_action_access_for_user(
+        &self,
+        guild_id: GuildKey,
+        user_id: UserKey,
+    ) -> VoiceActionAccess {
+        self.playback
+            .voice_action_access_for_user(guild_id, user_id)
+    }
+
+    pub fn voice_connected(&self, guild_id: GuildKey) -> bool {
+        self.playback.voice_connected(guild_id)
+    }
+
+    pub fn loop_enabled(&self, guild_id: GuildKey) -> bool {
+        self.playback.loop_enabled(guild_id)
+    }
+
     pub async fn handle_component(
         &self,
         guild_id: GuildKey,
         actor_channel: Option<ChannelKey>,
         action: ComponentAction,
+    ) -> ComponentOutcome {
+        self.handle_component_inner(guild_id, actor_channel, action, None, false)
+            .await
+    }
+
+    pub async fn handle_player_component(
+        &self,
+        guild_id: GuildKey,
+        actor_channel: Option<ChannelKey>,
+        action: ComponentAction,
+        target_request_id: Option<TrackRequestId>,
+    ) -> ComponentOutcome {
+        self.handle_component_inner(guild_id, actor_channel, action, target_request_id, true)
+            .await
+    }
+
+    async fn handle_component_inner(
+        &self,
+        guild_id: GuildKey,
+        actor_channel: Option<ChannelKey>,
+        action: ComponentAction,
+        target_request_id: Option<TrackRequestId>,
+        require_target: bool,
     ) -> ComponentOutcome {
         if !matches!(
             self.voice_action_access(guild_id, actor_channel),
@@ -70,22 +125,76 @@ impl<P: PlaybackService> ControlService<P> {
         }
 
         match action {
-            ComponentAction::Skip => match self.playback.skip(guild_id).await {
-                Some(was_looping) => ComponentOutcome::Skip { was_looping },
-                None => ComponentOutcome::NoTrackPlaying,
-            },
-            ComponentAction::Loop => match self.playback.toggle_loop(guild_id).await {
-                Some(enabled) => ComponentOutcome::Loop { enabled },
-                None => ComponentOutcome::NoTrackPlaying,
-            },
-            ComponentAction::Shuffle => match self.playback.toggle_shuffle(guild_id).await {
-                Some(enabled) => ComponentOutcome::Shuffle { enabled },
-                None => ComponentOutcome::NoTrackPlaying,
-            },
-            ComponentAction::AutoMix => match self.playback.toggle_automix(guild_id).await {
-                Some(enabled) => ComponentOutcome::AutoMix { enabled },
-                None => ComponentOutcome::NoTrackPlaying,
-            },
+            ComponentAction::Skip => {
+                let result = if require_target {
+                    match target_request_id {
+                        Some(request_id) => {
+                            self.playback.skip_for_request(guild_id, request_id).await
+                        }
+                        None => None,
+                    }
+                } else {
+                    self.playback.skip(guild_id).await
+                };
+                match result {
+                    Some(was_looping) => ComponentOutcome::Skip { was_looping },
+                    None => ComponentOutcome::NoTrackPlaying,
+                }
+            }
+            ComponentAction::Loop => {
+                let result = if require_target {
+                    match target_request_id {
+                        Some(request_id) => {
+                            self.playback
+                                .toggle_loop_for_request(guild_id, request_id)
+                                .await
+                        }
+                        None => None,
+                    }
+                } else {
+                    self.playback.toggle_loop(guild_id).await
+                };
+                match result {
+                    Some(enabled) => ComponentOutcome::Loop { enabled },
+                    None => ComponentOutcome::NoTrackPlaying,
+                }
+            }
+            ComponentAction::Shuffle => {
+                let result = if require_target {
+                    match target_request_id {
+                        Some(request_id) => {
+                            self.playback
+                                .toggle_shuffle_for_request(guild_id, request_id)
+                                .await
+                        }
+                        None => None,
+                    }
+                } else {
+                    self.playback.toggle_shuffle(guild_id).await
+                };
+                match result {
+                    Some(enabled) => ComponentOutcome::Shuffle { enabled },
+                    None => ComponentOutcome::NoTrackPlaying,
+                }
+            }
+            ComponentAction::AutoMix => {
+                let result = if require_target {
+                    match target_request_id {
+                        Some(request_id) => {
+                            self.playback
+                                .toggle_automix_for_request(guild_id, request_id)
+                                .await
+                        }
+                        None => None,
+                    }
+                } else {
+                    self.playback.toggle_automix(guild_id).await
+                };
+                match result {
+                    Some(enabled) => ComponentOutcome::AutoMix { enabled },
+                    None => ComponentOutcome::NoTrackPlaying,
+                }
+            }
             ComponentAction::Queue { limit } => {
                 match self.playback.queue_preview(guild_id, limit) {
                     Some(preview) if preview.current().is_some() || preview.total_queued() > 0 => {
@@ -101,8 +210,28 @@ impl<P: PlaybackService> ControlService<P> {
         self.playback.has_current_track(guild_id)
     }
 
+    pub async fn skip(&self, guild_id: GuildKey) -> Option<bool> {
+        self.playback.skip(guild_id).await
+    }
+
+    pub async fn toggle_loop(&self, guild_id: GuildKey) -> Option<bool> {
+        self.playback.toggle_loop(guild_id).await
+    }
+
+    pub async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {
+        self.playback.toggle_shuffle(guild_id).await
+    }
+
     pub fn queue_preview(&self, guild_id: GuildKey, limit: usize) -> Option<QueuePreview> {
         self.playback.queue_preview(guild_id, limit)
+    }
+
+    pub fn requester_for(&self, guild_id: GuildKey, request_id: TrackRequestId) -> Option<UserKey> {
+        self.playback.requester_for(guild_id, request_id)
+    }
+
+    pub fn voice_member_ids(&self, guild_id: GuildKey) -> Vec<UserKey> {
+        self.playback.voice_member_ids(guild_id)
     }
 
     pub async fn now_playing_snapshot(&self, guild_id: GuildKey) -> Option<NowPlayingSnapshot> {

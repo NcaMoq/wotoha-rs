@@ -87,11 +87,12 @@
 
 現時点では、リポジトリに録画済みのデモ素材はありません。[docs/demo-capture.md](docs/demo-capture.md)に、解析入力と選択された曲間処理を正確に見せるための短い撮影案をまとめています。
 
-[`apps/web`](apps/web)には、Astro＋SolidJS製の音楽ルーム画面のたたき台があります。現在はローカルのデモ状態で動作し、BotのWeb APIは未実装のため、実際の再生は制御しません。起動方法は[apps/web/README.md](apps/web/README.md)を参照してください。
+[`apps/web`](apps/web)には、Astro＋SolidJS製の音楽ルーム画面があります。ローカルWorkers APIとRust Bot bridgeに接続します。現在の責務とデータ経路は[システム構成図](docs/architecture.md)、起動方法は[apps/web/README.md](apps/web/README.md)と[apps/worker/README.md](apps/worker/README.md)を参照してください。
 
 ## ドキュメントとコントリビューション
 
 - [AutoMixアーキテクチャ](docs/automix.md)
+- [現在のシステム構成](docs/architecture.md)
 - [開発環境](docs/development.md)
 - [Dockerデプロイ](docs/docker-deploy.md)
 - [YouTube/プロバイダの取得メモ](docs/youtube-extraction.md)

@@ -11,6 +11,8 @@ dashmap.workspace = true
 parking_lot = "0.12.5"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 wotoha-contracts = { path = "../wotoha-contracts" }
 wotoha-core = { path = "../wotoha-core" }
+wotoha-telemetry = { path = "../wotoha-telemetry" }

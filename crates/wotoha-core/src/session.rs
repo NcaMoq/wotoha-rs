@@ -7,6 +7,7 @@ use crate::model::{TrackMetadata, TrackRequest, TrackRequestId};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrackPreview {
     pub request_id: TrackRequestId,
+    pub provider_id: std::sync::Arc<str>,
     pub metadata: TrackMetadata,
 }
 
@@ -14,6 +15,7 @@ impl From<&TrackRequest> for TrackPreview {
     fn from(request: &TrackRequest) -> Self {
         Self {
             request_id: request.request_id,
+            provider_id: request.provider_id.clone(),
             metadata: request.metadata.clone(),
         }
     }

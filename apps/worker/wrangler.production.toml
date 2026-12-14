@@ -1,0 +1,36 @@
+# Cloudflare production Worker. The account, workers.dev origin, and D1
+# database are provisioned. Set the production Discord application values.
+name = "wotoha-web"
+main = "src/index.ts"
+account_id = "1443dbbf0f75d039fb8c92c3a6a70f8a"
+compatibility_date = "2026-12-09"
+compatibility_flags = ["web_socket_auto_reply_to_close"]
+workers_dev = true
+
+[vars]
+ENVIRONMENT = "production"
+WEB_ORIGIN = "https://wotoha-web.ncamoqi.workers.dev"
+DISCORD_REDIRECT_URI = "https://wotoha-web.ncamoqi.workers.dev/api/auth/discord/callback"
+DISCORD_CLIENT_ID = "REPLACE_WITH_PRODUCTION_DISCORD_APPLICATION_CLIENT_ID"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wotoha-production"
+database_id = "b3e572a4-8c2c-4d66-bc5e-b2c473cee211"
+migrations_dir = "../../crates/wotoha-telemetry/migrations/d1"
+
+[[durable_objects.bindings]]
+name = "GUILD_ROOM"
+class_name = "GuildRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GuildRoom"]
+
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/internal/*"]
+
+[secrets]
+required = ["INTERNAL_BOT_TOKEN", "DISCORD_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY", "DISCORD_BOT_TOKEN"]
