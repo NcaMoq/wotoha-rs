@@ -171,8 +171,7 @@ jobs:
           fs.closeSync(fd);
           NODE
 
-          npm run build:web
           node scripts/deploy-preflight.mjs production --require-secrets
           npm run preflight:production
           npm run db:migrate:production
-          npm run deploy:production
+          npx wrangler deploy --config wrangler.production.toml --secrets-file .secrets.production
