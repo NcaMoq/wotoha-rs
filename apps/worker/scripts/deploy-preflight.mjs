@@ -12,7 +12,12 @@ if (environment !== "production") {
   process.exit(2);
 }
 
-const expected = { name: "wotoha-web", database: "wotoha-production", secretFile: ".secrets.production" };
+const expected = {
+  name: "wotoha-web",
+  database: "wotoha-production",
+  secretFile: ".secrets.production",
+  webOrigin: "https://wotoha.ncamoq.com",
+};
 const configPath = resolve(workerDir, "wrangler.production.toml");
 const issues = [];
 
@@ -42,13 +47,13 @@ if (!existsSync(configPath)) {
 
   try {
     const origin = new URL(webOrigin ?? "");
-    if (origin.protocol !== "https:" || origin.hostname.includes("<") || !origin.hostname.startsWith(`${expected.name}.`) || !origin.hostname.endsWith(".workers.dev")) {
-      issues.push(`Set WEB_ORIGIN to the HTTPS ${expected.name}.<account-subdomain>.workers.dev origin.`);
+    if (origin.origin !== expected.webOrigin || webOrigin !== expected.webOrigin) {
+      issues.push(`Set WEB_ORIGIN to ${expected.webOrigin}.`);
     }
-    const expectedRedirect = new URL("/api/auth/discord/callback", origin).toString();
+    const expectedRedirect = new URL("/api/auth/discord/callback", expected.webOrigin).toString();
     if (redirectUri !== expectedRedirect) issues.push("DISCORD_REDIRECT_URI must be WEB_ORIGIN + /api/auth/discord/callback.");
   } catch {
-    issues.push("Set WEB_ORIGIN to a valid HTTPS workers.dev origin.");
+    issues.push(`Set WEB_ORIGIN to ${expected.webOrigin}.`);
   }
 
   if (!clientId || !/^\d{17,20}$/u.test(clientId)) issues.push("Set DISCORD_CLIENT_ID to the Discord application ID.");

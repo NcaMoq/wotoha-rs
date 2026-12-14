@@ -7,10 +7,14 @@ compatibility_date = "2026-12-09"
 compatibility_flags = ["web_socket_auto_reply_to_close"]
 workers_dev = true
 
+[[routes]]
+pattern = "wotoha.ncamoq.com"
+custom_domain = true
+
 [vars]
 ENVIRONMENT = "production"
-WEB_ORIGIN = "https://wotoha-web.ncamoqi.workers.dev"
-DISCORD_REDIRECT_URI = "https://wotoha-web.ncamoqi.workers.dev/api/auth/discord/callback"
+WEB_ORIGIN = "https://wotoha.ncamoq.com"
+DISCORD_REDIRECT_URI = "https://wotoha.ncamoq.com/api/auth/discord/callback"
 DISCORD_CLIENT_ID = "1238488423208063107"
 
 [[d1_databases]]

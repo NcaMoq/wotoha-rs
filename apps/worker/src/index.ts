@@ -74,14 +74,33 @@ function discordAvatarUrl(guildId: string, userId: string, guildAvatar: string |
   return `https://cdn.discordapp.com/embed/avatars/${index}.png`;
 }
 
+async function fetchDiscordProfileResponse(url: string, token: string): Promise<Response> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bot ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (response.status !== 429 || attempt === 2) return response;
+
+    const body = await response.clone().json().catch(() => null) as { retry_after?: unknown } | null;
+    const headerDelay = Number(response.headers.get("Retry-After"));
+    const bodyDelay = typeof body?.retry_after === "number" ? body.retry_after : 0;
+    const delayMs = Math.ceil(Math.max(
+      Number.isFinite(headerDelay) ? headerDelay * 1_000 : 0,
+      bodyDelay * 1_000,
+    ));
+    // Avoid holding a Worker request for an unusually long Discord rate limit.
+    if (delayMs <= 0 || delayMs > 2_000) return response;
+    await new Promise((resolve) => setTimeout(resolve, delayMs + 50));
+  }
+  throw new Error("discord_profile_retry_exhausted");
+}
+
 async function fetchGuildMemberProfile(env: Env, guildId: string, userId: string): Promise<GuildMemberProfile | null> {
   const token = env.DISCORD_BOT_TOKEN?.trim();
   if (!token) return null;
   try {
-    const response = await fetch(`https://discord.com/api/v10/guilds/${guildId}/members/${userId}`, {
-      headers: { Authorization: `Bot ${token}`, Accept: "application/json" },
-      signal: AbortSignal.timeout(4_000),
-    });
+    const response = await fetchDiscordProfileResponse(`https://discord.com/api/v10/guilds/${guildId}/members/${userId}`, token);
     if (response.ok) {
       const member = await response.json() as DiscordGuildMemberResponse;
       const user = member.user;
@@ -104,10 +123,7 @@ async function fetchGuildMemberProfile(env: Env, guildId: string, userId: string
     // use a development Bot that is not installed there. Keep their global name
     // and avatar available through Discord's user endpoint in either case.
     if (response.status !== 403 && response.status !== 404) return null;
-    const userResponse = await fetch(`https://discord.com/api/v10/users/${userId}`, {
-      headers: { Authorization: `Bot ${token}`, Accept: "application/json" },
-      signal: AbortSignal.timeout(4_000),
-    });
+    const userResponse = await fetchDiscordProfileResponse(`https://discord.com/api/v10/users/${userId}`, token);
     if (!userResponse.ok) return null;
     const user = await userResponse.json() as DiscordUserResponse;
     if (user.id !== userId || typeof user.username !== "string" || !user.username.trim()) return null;
