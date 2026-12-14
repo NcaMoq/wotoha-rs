@@ -10,7 +10,12 @@ use serenity::cache::Cache;
 use tokio::{sync::broadcast, task::JoinSet};
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{Message, client::IntoClientRequest, http::header::AUTHORIZATION},
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        http::HeaderValue,
+        http::header::{AUTHORIZATION, USER_AGENT},
+    },
 };
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -23,6 +28,8 @@ use wotoha_telemetry::{
     PendingSyncEvent, acknowledge_outbox_event, defer_target_event, mark_target_delivered,
     outbox_batch_for_target, safe_artwork_url,
 };
+
+const CLOUDFLARE_USER_AGENT: &str = concat!("wotoha-rs/", env!("CARGO_PKG_VERSION"));
 
 pub fn spawn_if_configured<P: PlaybackService, R: VoiceGatewayRuntime>(
     control: ControlService<P>,
@@ -76,6 +83,7 @@ async fn run_sync(
     acknowledge: bool,
 ) {
     let client = match reqwest::Client::builder()
+        .user_agent(CLOUDFLARE_USER_AGENT)
         .timeout(Duration::from_secs(30))
         .build()
     {
@@ -337,6 +345,9 @@ async fn run_guild<P: PlaybackService, R: VoiceGatewayRuntime>(
                 continue;
             }
         };
+        request
+            .headers_mut()
+            .insert(USER_AGENT, HeaderValue::from_static(CLOUDFLARE_USER_AGENT));
         let Ok(value) = config.token.parse() else {
             warn!("Cloudflare backend token is not a valid HTTP header value");
             return guild_id;
