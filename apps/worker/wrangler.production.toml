@@ -11,7 +11,7 @@ workers_dev = true
 ENVIRONMENT = "production"
 WEB_ORIGIN = "https://wotoha-web.ncamoqi.workers.dev"
 DISCORD_REDIRECT_URI = "https://wotoha-web.ncamoqi.workers.dev/api/auth/discord/callback"
-DISCORD_CLIENT_ID = "REPLACE_WITH_PRODUCTION_DISCORD_APPLICATION_CLIENT_ID"
+DISCORD_CLIENT_ID = "1238488423208063107"
 
 [[d1_databases]]
 binding = "DB"

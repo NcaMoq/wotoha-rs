@@ -267,7 +267,11 @@ async fn run<P: PlaybackService, R: VoiceGatewayRuntime>(
     token: String,
     mut state_updates: broadcast::Receiver<GuildKey>,
 ) {
-    let process_epoch = Uuid::new_v4().to_string();
+    let config = GuildBridgeConfig {
+        endpoint,
+        token,
+        process_epoch: Uuid::new_v4().to_string(),
+    };
     let mut guilds = HashSet::new();
     let mut tasks = JoinSet::new();
     loop {
@@ -275,7 +279,7 @@ async fn run<P: PlaybackService, R: VoiceGatewayRuntime>(
             update = state_updates.recv() => match update {
                 Ok(guild_id) if guilds.insert(guild_id) => {
                     tasks.spawn(run_guild(
-                        control.clone(), gateway.clone(), cache.clone(), endpoint.clone(), token.clone(), process_epoch.clone(),
+                        control.clone(), gateway.clone(), cache.clone(), config.clone(),
                         guild_id, state_updates.resubscribe(),
                     ));
                 }
@@ -296,13 +300,18 @@ async fn run<P: PlaybackService, R: VoiceGatewayRuntime>(
     tasks.abort_all();
 }
 
+#[derive(Clone)]
+struct GuildBridgeConfig {
+    endpoint: String,
+    token: String,
+    process_epoch: String,
+}
+
 async fn run_guild<P: PlaybackService, R: VoiceGatewayRuntime>(
     control: ControlService<P>,
     gateway: DiscordGateway<P, R>,
     cache: Arc<Cache>,
-    endpoint: String,
-    token: String,
-    process_epoch: String,
+    config: GuildBridgeConfig,
     guild_id: GuildKey,
     mut state_updates: broadcast::Receiver<GuildKey>,
 ) -> GuildKey {
@@ -310,7 +319,7 @@ async fn run_guild<P: PlaybackService, R: VoiceGatewayRuntime>(
     let mut revision = 0_u64;
     let mut retry = 0_u32;
     loop {
-        let ws_url = match websocket_url(&endpoint, &guild) {
+        let ws_url = match websocket_url(&config.endpoint, &guild) {
             Some(value) => value,
             None => {
                 warn!(
@@ -328,7 +337,7 @@ async fn run_guild<P: PlaybackService, R: VoiceGatewayRuntime>(
                 continue;
             }
         };
-        let Ok(value) = token.parse() else {
+        let Ok(value) = config.token.parse() else {
             warn!("Cloudflare backend token is not a valid HTTP header value");
             return guild_id;
         };
@@ -337,7 +346,8 @@ async fn run_guild<P: PlaybackService, R: VoiceGatewayRuntime>(
             Ok((mut socket, _response)) => {
                 retry = 0;
                 revision = revision.wrapping_add(1);
-                let snapshot = build_snapshot(&control, guild_id, &process_epoch, revision).await;
+                let snapshot =
+                    build_snapshot(&control, guild_id, &config.process_epoch, revision).await;
                 if socket
                     .send(Message::Text(
                         json!({"type":"snapshot", "snapshot":snapshot})
@@ -358,26 +368,26 @@ async fn run_guild<P: PlaybackService, R: VoiceGatewayRuntime>(
                         update = state_updates.recv() => match update {
                             Ok(updated_guild) if updated_guild == guild_id => {
                                 revision = revision.wrapping_add(1);
-                                let snapshot = build_snapshot(&control, guild_id, &process_epoch, revision).await;
+                                let snapshot = build_snapshot(&control, guild_id, &config.process_epoch, revision).await;
                                 if send_json(&mut socket, json!({"type":"state", "snapshot":snapshot})).await.is_err() { break; }
                             }
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 warn!(guild_id = guild_id.get(), skipped, "guild bridge missed state notifications; publishing current snapshot");
                                 revision = revision.wrapping_add(1);
-                                let snapshot = build_snapshot(&control, guild_id, &process_epoch, revision).await;
+                                let snapshot = build_snapshot(&control, guild_id, &config.process_epoch, revision).await;
                                 if send_json(&mut socket, json!({"type":"state", "snapshot":snapshot})).await.is_err() { break; }
                             }
                             Err(broadcast::error::RecvError::Closed) => return guild_id,
                         },
                         message = socket.next() => match message {
                             Some(Ok(Message::Text(text))) => {
-                                let reply = handle_bot_message(&control, &gateway, &cache, guild_id, &process_epoch, revision, &text).await;
+                                let reply = handle_bot_message(&control, &gateway, &cache, guild_id, &config.process_epoch, revision, &text).await;
                                 if let Some((message, changed)) = reply {
                                     if send_json(&mut socket, message).await.is_err() { break; }
                                     if changed {
                                         revision = revision.wrapping_add(1);
-                                        let snapshot = build_snapshot(&control, guild_id, &process_epoch, revision).await;
+                                        let snapshot = build_snapshot(&control, guild_id, &config.process_epoch, revision).await;
                                         if send_json(&mut socket, json!({"type":"state", "snapshot":snapshot})).await.is_err() { break; }
                                     }
                                 }

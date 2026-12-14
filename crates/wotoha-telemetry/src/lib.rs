@@ -351,7 +351,7 @@ impl TelemetryRecorder {
         let request_url = start
             .requested_by
             .as_ref()
-            .and_then(|_| start.request_url.as_deref())
+            .and(start.request_url.as_deref())
             .and_then(normalize_page_url);
         let source_url = start.source_url.as_deref().and_then(normalize_page_url);
         let playback = PlaybackRecord {
@@ -432,7 +432,10 @@ impl TelemetryRecorder {
             tracker.finish(playback_id, end_reason)
         };
         if let Some(event) = event {
-            send_best_effort(&self.inner.worker, store::WorkerCommand::Finalize(event));
+            send_best_effort(
+                &self.inner.worker,
+                store::WorkerCommand::Finalize(Box::new(event)),
+            );
         }
     }
 
@@ -450,7 +453,10 @@ impl TelemetryRecorder {
                 .collect::<Vec<_>>()
         };
         for event in events {
-            send_best_effort(&self.inner.worker, store::WorkerCommand::Finalize(event));
+            send_best_effort(
+                &self.inner.worker,
+                store::WorkerCommand::Finalize(Box::new(event)),
+            );
         }
         let (tx, rx) = mpsc::channel();
         if send_best_effort(&self.inner.worker, store::WorkerCommand::Flush(tx)) {
@@ -723,7 +729,7 @@ mod tests {
             .values()
             .map(|entry| entry.listened_nanos["u"])
             .sum();
-        assert!(total >= 1_900_000_000 && total <= 2_100_000_000);
+        assert!((1_900_000_000..=2_100_000_000).contains(&total));
     }
 
     #[test]

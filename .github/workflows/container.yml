@@ -104,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           image="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
-          if [ -n "${PUBLISHED_DIGEST:-}" ]; then
+          if [ "$GITHUB_EVENT_NAME" = 'push' ] && [ -n "${PUBLISHED_DIGEST:-}" ]; then
             image="${{ env.IMAGE_NAME }}@${PUBLISHED_DIGEST}"
             docker pull "$image"
           fi
@@ -160,7 +160,7 @@ jobs:
         run: |
           set -euo pipefail
           image="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
-          if [ -n "${PUBLISHED_DIGEST:-}" ]; then
+          if [ "$GITHUB_EVENT_NAME" = 'push' ] && [ -n "${PUBLISHED_DIGEST:-}" ]; then
             image="${{ env.IMAGE_NAME }}@${PUBLISHED_DIGEST}"
           fi
           managed_output="$(docker run --rm \

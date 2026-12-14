@@ -1201,9 +1201,7 @@ where
         // looped track and hold the operation lock for the duration.
         let loop_skip = {
             let mut playback = session.playback.lock();
-            let Some(current) = playback.logical.current() else {
-                return None;
-            };
+            let current = playback.logical.current()?;
             if expected_request_id.is_some_and(|request_id| current.request_id != request_id) {
                 return None;
             }
