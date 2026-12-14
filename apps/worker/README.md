@@ -39,7 +39,7 @@ npm run dev:integrated
 
 ## Cloudflareへのデプロイ準備
 
-本番Worker名は `wotoha-web` です。ブラウザーのUI・API・OAuth callback・WebSocketを同じWorkerホストに置きます。公開URLは `https://wotoha-web.ncamoqi.workers.dev` です。Cloudflareが割り当てる標準URLは `https://<worker-name>.<account-subdomain>.workers.dev` です。
+本番Worker名は `wotoha-web` です。ブラウザーのUI・API・OAuth callback・WebSocketは `https://wotoha.ncamoq.com` に集約します。Cloudflareが割り当てる `https://wotoha-web.ncamoqi.workers.dev` は確認・復旧用に維持します。カスタムドメインは `wrangler.production.toml` でWorker Custom Domainとして管理します。
 
 Astroの静的出力 `../web/dist` をWorker Static Assetsとしてbundleします。通常の静的ファイルはアセット配信へ任せ、`/api/*` と `/internal/*` だけWorker scriptを先に通します。Astroは静的生成のためCloudflare adapterを使いません。productionビルドで `PUBLIC_WOTOHA_API_URL` は設定しません。同じoriginのAPI URLをブラウザーが使用します。
 
@@ -50,10 +50,11 @@ Astroの静的出力 `../web/dist` をWorker Static Assetsとしてbundleしま�
 - Account Settings > Read（Account IDなどの確認）
 - D1 > Edit（API権限名ではD1 Write）— D1一覧・作成・マイグレーション・データ投入
 - Workers Scripts > Edit（API権限名ではWorkers Scripts Write）— Worker作成・deploy・secrets・Durable Object binding・workers.dev subdomainの管理
+- Zone > Workers Routes > Write — 初回Custom Domain登録、またはCustom Domain設定を変更する場合
 
 新しいロール選択画面の場合は、D1 product > AdminとWorkers product > Adminを選んでください。未作成のD1/Workerを初回作成する権限が必要です。Workers Adminはアカウント内のWorkersを作成・編集・削除できる強い権限です。カスタムAPI Tokenの権限選択画面では、上記のD1 EditとWorkers Scripts Edit/Writeが該当します。作成後の通常デプロイ用Tokenは、対象Worker単位のEditorへ絞れます。
 
-この構成は `workers.dev` のみを使うため、Zoneの `Workers Routes Write`、DNS、Pages、Durable Objects専用の権限は不要です。WorkersのbindingとDurable Object migrationはWorker deployの権限に含まれます。Cloudflareの現行資料では、初回Worker作成にはWorkers AdminまたはWorkers Scripts Write、D1作成にはD1 Writeが必要です。([Workers権限](https://developers.cloudflare.com/workers/authorization/), [D1作成API](https://developers.cloudflare.com/api/d1/methods/create/), [Workers subdomain API](https://developers.cloudflare.com/api/workers/subdomains/methods/update/))
+Custom Domainを追加・変更する場合、Cloudflareの現行権限仕様では対象WorkerのEditorに加えてZoneの `Workers Routes Write` が必要です。Custom DomainのDNS recordと証明書はCloudflareが管理します。既存のCustom Domain設定を変更せずWorkerコードだけを更新する通常デプロイでは、対象WorkerのEditor権限で足ります。([Workers権限](https://developers.cloudflare.com/workers/authorization/workers/), [Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)) WorkersのbindingとDurable Object migrationはWorker deployの権限に含まれます。初回Worker作成にはWorkers AdminまたはWorkers Scripts Write、D1作成にはD1 Writeが必要です。
 
 `wrangler whoami` が成功しても、非対話のWrangler操作には `CLOUDFLARE_API_TOKEN` が必要です。Git管理外の `.cloudflare.env` を作業用に用意しています。ここへTokenを設定してください。権限例は `.cloudflare.env.example` を参照してください。Tokenをチャット、コマンド引数、ログへ貼らないでください。Node.js 22以降のWrangler環境で次のように読み込めます。
 
@@ -66,9 +67,9 @@ npx wrangler d1 list
 
 このTokenは初回構築に十分な権限を持ちます。Cloudflare設定の読み取り・書き込みが終わったら、長期利用Tokenは既存Worker単位のEditorへ下げるか、初回構築Tokenを失効させてください。API Token権限の説明は[Cloudflare API Token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)も参照してください。
 
-1. 対象Cloudflareアカウントは `ncamoqi.workers.dev`、Account IDと `wrangler.production.toml` の `account_id` は確認済みです。Worker URLは `https://wotoha-web.ncamoqi.workers.dev` です。
-2. `wotoha-production` D1をAPACに作成し、IDをWrangler設定へ反映済みです。D1 migration `0001`〜`0008` を適用済みです。ローカルD1を正本として、再生703件、聴取120件、Server Recap 7件、My Recap 22件、サーバー設定12件、お気に入り8件、guildプロフィール22件を移行しました。Discordセッションは移行していません。移行後のD1サイズは約0.79 MBで、再生行と聴取行の参照整合性を確認済みです。
-3. `WEB_ORIGIN` と `DISCORD_REDIRECT_URI` は本番URLで設定済みです。Discord Developer Portalで `https://wotoha-web.ncamoqi.workers.dev/api/auth/discord/callback` を使用するOAuth Applicationへ完全一致で登録してください。
+1. 対象Cloudflareアカウントは `ncamoqi.workers.dev`、Account IDと `wrangler.production.toml` の `account_id` は確認済みです。公開URLは `https://wotoha.ncamoq.com`、復旧用の `workers.dev` URLは `https://wotoha-web.ncamoqi.workers.dev` です。
+2. `wotoha-production` D1をAPACに作成し、IDをWrangler設定へ反映済みです。D1 migration `0001`〜`0008` を適用済みです。ローカルD1を正本として、再生753件、聴取516件、Server Recap 7件、My Recap 22件、サーバー設定12件、お気に入り9件、guildプロフィール23件を移行しました。Discordセッションは移行していません。再生行と聴取行の参照整合性を確認済みです。
+3. `WEB_ORIGIN` と `DISCORD_REDIRECT_URI` は `https://wotoha.ncamoq.com` に設定します。Discord Developer Portalで `https://wotoha.ncamoq.com/api/auth/discord/callback` を使用するOAuth Applicationへ完全一致で登録してください。
 4. `.secrets.production` はGit管理外のローカル設定ファイルです。`INTERNAL_BOT_TOKEN`、`DISCORD_CLIENT_SECRET`、`SESSION_ENCRYPTION_KEY`、`DISCORD_BOT_TOKEN` を設定します。`SESSION_ENCRYPTION_KEY` は32-byte base64urlです。OAuth Application IDは `wrangler.production.toml` に設定します。自動deployでは同じ値をGitHubの `production` Environment secretsにも設定します。
 
 Cloudflare上でD1を作成し、ローカルD1の永続データを移行済みです。`.github/workflows/web-deploy.yml` がWeb/WorkerのCI/CDを行います。Pull Requestと `main` の対象ファイルへのpushでWorkerのtypecheck・テスト・Web buildを実行し、CI成功後の `main` pushでは本番D1 migrationを適用してWorkerをdeployします。GitHub Actionsの `production` Environmentには次のSecretsが必要です。
@@ -100,7 +101,7 @@ curl -i -X POST http://127.0.0.1:8787/api/auth/dev \
 
 実OAuthを試す場合は Discord Developer Portal に `http://localhost:8787/api/auth/discord/callback` を登録し、`.dev.vars` に `DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`、32-byte base64url の `SESSION_ENCRYPTION_KEY` を設定します。OAuth scope は `identify guilds` のみです。`state` cookie、CSRF用トークン、HttpOnly/SameSite cookie、production時のSecure/`__Host-`属性を使います。アクセストークンは AES-GCM で暗号化し、refresh token は保存しません。セッションはアクセストークン期限を越えないため、期限後は再ログインが必要です。
 
-Top listenersはWebにログインした人だけでなく、再生履歴にリクエスト者として記録された全ユーザーを再生回数順に表示します。`.dev.vars` に専用開発Botの `DISCORD_BOT_TOKEN` を設定すると、Workerはランキング上位のプロフィールをDiscord APIから取得し、表示名とDiscord CDN画像URLを15分間D1にキャッシュします。ユーザーが対象guildから退出済みの場合や開発Botがguildにいない場合はDiscordのユーザー情報APIへフォールバックし、global name・username・アカウント画像を表示します。画像データは保存せず、ブラウザがDiscord CDNから直接読み込みます。本番ではCloudflare Worker secret `DISCORD_BOT_TOKEN` に本番Bot tokenを設定してください。APIが利用できない時はキャッシュ済みプロフィールまたはログインプロフィールを使います。
+Top listenersはWebにログインした人だけでなく、再生履歴にリクエスト者として記録された全ユーザーを再生回数順に表示します。Activityのルーム参加者とあわせ、`.dev.vars` に専用開発Botの `DISCORD_BOT_TOKEN` を設定すると、WorkerはDiscord APIからプロフィールを取得し、表示名とDiscord CDN画像URLを15分間D1にキャッシュします。Discord APIの短いレート制限応答は待機後に再試行します。ユーザーが対象guildから退出済みの場合や開発Botがguildにいない場合はDiscordのユーザー情報APIへフォールバックし、global name・username・アカウント画像を表示します。画像データは保存せず、ブラウザがDiscord CDNから直接読み込みます。本番ではCloudflare Worker secret `DISCORD_BOT_TOKEN` に本番Bot tokenを設定してください。APIが利用できない時はキャッシュ済みプロフィールまたはログインプロフィールを使います。
 
 OAuth認証情報がない場合はローカル専用認証でAPIを検証できます。DiscordそのものとのOAuth接続をローカルで確認した結果とは区別してください。Discord所属サーバー一覧はWorker isolate内で最大30秒キャッシュし、リクエストごとにDiscordへ問い合わせません。
 

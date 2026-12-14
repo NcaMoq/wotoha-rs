@@ -60,6 +60,7 @@ const RESTART_NOTIFICATION_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_RESTART_SNAPSHOTS: usize = 128;
 const PLAYER_PANEL_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_secs(30);
+const PRESENCE_UPDATE_INTERVAL: Duration = Duration::from_secs(10);
 const SILENT_PLAY_ACK: &str = "\u{200B}";
 const EMBED_FIELD_LIMIT: usize = 1024;
 const EMBED_TITLE_LIMIT: usize = 180;
@@ -83,8 +84,28 @@ fn version_activity(guild_count: usize) -> ActivityData {
     ActivityData::custom(format!("v{version} | in {guild_count} servers"))
 }
 
-fn update_version_activity(ctx: &Context) {
-    ctx.set_activity(Some(version_activity(ctx.cache.guilds().len())));
+fn activity_text(value: &str) -> String {
+    let filtered = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let normalized = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    normalized.chars().take(128).collect()
+}
+
+fn track_activity(snapshot: &wotoha_contracts::NowPlayingSnapshot) -> ActivityData {
+    let title = activity_text(&snapshot.metadata.title);
+    let artist = activity_text(&snapshot.metadata.author);
+    let track = match (title.is_empty(), artist.is_empty()) {
+        (true, true) => "再生中".to_owned(),
+        (true, false) => artist,
+        (false, true) => title,
+        (false, false) => format!("{title} — {artist}"),
+    };
+
+    let mut activity = ActivityData::playing(BOT_BASE_NICKNAME);
+    activity.state = Some(activity_text(&track));
+    activity
 }
 
 pub fn recommended_cache_settings() -> CacheSettings {
@@ -194,9 +215,74 @@ enum PlayerPanelUpdateResult {
 #[derive(Default)]
 struct StartupState {
     boot_tasks_done: AtomicBool,
+    presence_updates_started: AtomicBool,
 }
 
 impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
+    fn start_presence_updates(&self, ctx: Context) {
+        if self
+            .startup
+            .presence_updates_started
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PRESENCE_UPDATE_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut playback_started_at = HashMap::<GuildKey, (PlaybackId, Instant)>::new();
+            let mut last_activity = None;
+
+            loop {
+                ticker.tick().await;
+
+                let mut guilds = gateway
+                    .active_voice_channels
+                    .iter()
+                    .map(|entry| *entry.key())
+                    .collect::<Vec<_>>();
+                guilds.sort_unstable();
+                let active_guilds = guilds.iter().copied().collect::<HashSet<_>>();
+                playback_started_at.retain(|guild_id, _| active_guilds.contains(guild_id));
+
+                let mut activities = Vec::new();
+                for guild_id in &guilds {
+                    let Some(snapshot) = gateway.control.now_playing_snapshot(*guild_id).await
+                    else {
+                        playback_started_at.remove(guild_id);
+                        continue;
+                    };
+
+                    let started_at = match playback_started_at.get(guild_id) {
+                        Some((playback_id, started_at)) if *playback_id == snapshot.playback_id => {
+                            *started_at
+                        }
+                        _ => {
+                            let started_at = Instant::now();
+                            playback_started_at
+                                .insert(*guild_id, (snapshot.playback_id, started_at));
+                            started_at
+                        }
+                    };
+                    activities.push((started_at, *guild_id, track_activity(&snapshot)));
+                }
+
+                let desired_activity = activities
+                    .into_iter()
+                    .max_by_key(|(started_at, guild_id, _)| (*started_at, *guild_id))
+                    .map(|(_, _, activity)| activity)
+                    .unwrap_or_else(|| version_activity(ctx.cache.guilds().len()));
+
+                if last_activity.as_ref() != Some(&desired_activity) {
+                    ctx.set_activity(Some(desired_activity.clone()));
+                    last_activity = Some(desired_activity);
+                }
+            }
+        });
+    }
+
     pub fn new(control: ControlService<P>, runtime: R) -> Self {
         let (_, mode_nickname_updates) = broadcast::channel(1);
         Self::new_with_state_updates(control, runtime, mode_nickname_updates)
@@ -1520,7 +1606,7 @@ where
         operational_metrics().record_gateway_ready();
         operational_metrics().set_active_guilds(self.active_voice_channels.len());
         operational_metrics().set_active_voice_sessions(self.active_voice_channels.len());
-        update_version_activity(&ctx);
+        self.start_presence_updates(ctx.clone());
         self.start_mode_nickname_updates(&ctx).await;
         if self.startup.boot_tasks_done.swap(true, Ordering::AcqRel) {
             info!("Gateway ready received again; skipping boot-only tasks");
@@ -1561,17 +1647,14 @@ where
         }
     }
 
-    async fn guild_create(&self, ctx: Context, _guild: Guild, _is_new: Option<bool>) {
-        update_version_activity(&ctx);
-    }
+    async fn guild_create(&self, _ctx: Context, _guild: Guild, _is_new: Option<bool>) {}
 
     async fn guild_delete(
         &self,
-        ctx: Context,
+        _ctx: Context,
         _incomplete: UnavailableGuild,
         _full: Option<Guild>,
     ) {
-        update_version_activity(&ctx);
     }
 
     async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
@@ -1672,8 +1755,7 @@ where
         }
     }
 
-    async fn cache_ready(&self, ctx: Context, guilds: Vec<serenity::all::GuildId>) {
-        update_version_activity(&ctx);
+    async fn cache_ready(&self, _ctx: Context, guilds: Vec<serenity::all::GuildId>) {
         append_debug_log(format!("discord: cache_ready guild_count={}", guilds.len()));
         info!(guild_count = guilds.len(), "Cache is ready");
     }

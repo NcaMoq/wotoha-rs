@@ -1,0 +1,212 @@
+@property --marble-a {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #36506b;
+}
+@property --marble-b {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #53596a;
+}
+@property --marble-c {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #755d64;
+}
+
+.activity-document,
+.activity-document body {
+  min-height: 100%;
+  height: auto;
+  overflow: auto;
+  background: transparent;
+}
+
+.activity-app {
+  position: relative;
+  isolation: isolate;
+  min-height: 100svh;
+  padding: 20px clamp(16px, 4vw, 54px) 22px;
+  color: #fff;
+  background: transparent;
+  transition:
+    --marble-a 2s cubic-bezier(.22, 1, .36, 1),
+    --marble-b 2s cubic-bezier(.22, 1, .36, 1),
+    --marble-c 2s cubic-bezier(.22, 1, .36, 1);
+}
+.activity-app::before {
+  position: fixed;
+  z-index: -1;
+  inset: -14%;
+  background:
+    radial-gradient(ellipse at 18% 22%, var(--marble-a) 0%, transparent 46%),
+    radial-gradient(ellipse at 82% 18%, var(--marble-b) 0%, transparent 48%),
+    radial-gradient(ellipse at 64% 86%, var(--marble-c) 0%, transparent 48%),
+    conic-gradient(from 145deg at 52% 48%, var(--marble-a) 0deg, var(--marble-b) 130deg, var(--marble-c) 250deg, var(--marble-a) 360deg);
+  background-size: 125% 135%, 130% 120%, 120% 130%, 112% 112%;
+  background-position: 0% 0%, 100% 10%, 90% 100%, 50% 50%;
+  background-repeat: no-repeat;
+  content: "";
+  filter: blur(48px);
+  opacity: 1;
+  pointer-events: none;
+  animation: activity-marble-drift 26s ease-in-out infinite alternate;
+}
+.activity-app::after {
+  position: fixed;
+  z-index: -1;
+  inset: -18%;
+  background:
+    radial-gradient(ellipse at 28% 72%, var(--marble-b) 0%, transparent 42%),
+    radial-gradient(ellipse at 76% 32%, var(--marble-c) 0%, transparent 44%),
+    radial-gradient(ellipse at 52% 16%, var(--marble-a) 0%, transparent 40%);
+  background-size: 145% 125%, 130% 150%, 140% 120%;
+  background-position: 100% 0%, 0% 100%, 65% 35%;
+  background-repeat: no-repeat;
+  content: "";
+  filter: blur(72px);
+  opacity: .32;
+  pointer-events: none;
+  animation: activity-marble-flow 34s ease-in-out infinite alternate;
+}
+
+.activity-content { width: min(100%, 1080px); margin: 0 auto; }
+.activity-notice-region { left: 0; }
+.activity-room-context { display: flex; min-width: 0; align-items: center; gap: 9px; color: rgba(255, 255, 255, .78); }
+.activity-room-context > img,
+.activity-room-context .activity-guild-placeholder { width: 34px; height: 34px; flex: 0 0 auto; border-radius: 10px; object-fit: cover; }
+.activity-room-context .activity-guild-placeholder { display: grid; place-items: center; color: #fff; background: rgba(255, 255, 255, .18); }
+.activity-room-context strong { max-width: min(34vw, 240px); overflow: hidden; color: #fff; font-size: 13px; font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
+
+.activity-message-card { border: 1px solid rgba(255, 255, 255, .24); border-radius: 20px; background: rgba(255, 255, 255, .1); }
+.activity-main-card { min-width: 0; padding: clamp(18px, 2.7vw, 28px); }
+.activity-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 19px; }
+.activity-section-title { display: inline-flex; align-items: center; gap: 9px; color: rgba(255, 255, 255, .78); }
+.activity-section-title h2 { margin: 0; color: #fff; font-size: 13px; font-weight: 720; }
+.activity-current-track {
+  position: relative;
+  display: grid;
+  grid-template-columns: clamp(148px, 30vw, 300px) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(17px, 3vw, 27px);
+  margin-top: 20px;
+  border-radius: 20px;
+}
+@keyframes activity-marble-drift {
+  0% { background-position: 0% 0%, 100% 10%, 90% 100%, 50% 50%; transform: translate3d(-10%, -8%, 0) rotate(-9deg) scale(1.16); }
+  50% { background-position: 100% 85%, 0% 100%, 10% 0%, 54% 46%; transform: translate3d(9%, 6%, 0) rotate(8deg) scale(1.27); }
+  100% { background-position: 18% 100%, 100% 82%, 0% 18%, 46% 56%; transform: translate3d(-7%, 10%, 0) rotate(-6deg) scale(1.19); }
+}
+@keyframes activity-marble-flow {
+  0% { background-position: 100% 0%, 0% 100%, 65% 35%; transform: translate3d(9%, -7%, 0) rotate(8deg) scale(1.08); }
+  48% { background-position: 0% 100%, 100% 0%, 20% 80%; transform: translate3d(-8%, 7%, 0) rotate(-11deg) scale(1.2); }
+  100% { background-position: 78% 18%, 18% 82%, 100% 22%; transform: translate3d(6%, 10%, 0) rotate(6deg) scale(1.13); }
+}
+.activity-artwork { position: relative; display: grid; width: 100%; aspect-ratio: 1; overflow: hidden; place-items: center; border-radius: 15px; background: #e4e9ec; }
+.activity-artwork img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.activity-artwork-placeholder { display: grid; width: 100%; height: 100%; place-items: center; color: #fff; background: #a3b2b8; }
+.activity-artwork-progress { display: grid; width: 100%; grid-column: 1 / -1; gap: 7px; margin-top: 2px; }
+.activity-progress-track { width: 100%; height: 3px; overflow: hidden; border-radius: 999px; background: rgba(255, 255, 255, .28); }
+.activity-progress-fill { display: block; height: 100%; border-radius: inherit; background: rgba(255, 255, 255, .94); transition: width .04s linear; }
+.activity-progress-times { display: flex; width: 100%; justify-content: space-between; gap: 8px; color: rgba(255, 255, 255, .82); font-size: 11px; font-variant-numeric: tabular-nums; }
+.activity-artwork--compact { width: 44px; height: 44px; flex: 0 0 auto; border-radius: 11px; }
+.activity-track-copy { min-width: 0; }
+.activity-track-copy h3 { display: -webkit-box; margin: 9px 0 7px; overflow: hidden; color: #fff; font-size: clamp(20px, 2.4vw, 28px); font-weight: 730; line-height: 1.28; letter-spacing: -.03em; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.activity-track-copy > p { margin: 0; overflow: hidden; color: rgba(255, 255, 255, .78); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.activity-requester { display: flex; align-items: center; gap: 7px; margin-top: 14px; color: rgba(255, 255, 255, .78); font-size: 12px; font-weight: 600; }
+.activity-avatar { display: grid; width: 30px; height: 30px; flex: 0 0 auto; overflow: hidden; place-items: center; border-radius: 50%; color: #fff; font-size: 10px; font-weight: 750; background: rgba(255, 255, 255, .22); }
+.activity-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.activity-avatar--large { width: 40px; height: 40px; }
+.activity-requester .activity-avatar { width: 20px; height: 20px; border-width: 1px; font-size: 8px; }
+.activity-empty-current { display: flex; min-height: 188px; flex-direction: column; align-items: center; justify-content: center; gap: 12px; margin-top: 18px; padding: 20px; text-align: center; }
+.activity-empty-current p,
+.activity-empty-queue p { max-width: 320px; margin: 0; color: rgba(255, 255, 255, .78); font-size: 12px; line-height: 1.55; }
+.activity-members-row { display: flex; min-height: 40px; align-items: center; justify-content: space-between; gap: 16px; margin-top: 0; }
+.activity-member-list { display: flex; align-items: center; justify-content: flex-end; padding-left: 7px; }
+.activity-member-list .activity-avatar { width: 29px; height: 29px; margin-left: -7px; }
+.activity-member-overflow { display: grid; width: 29px; height: 29px; margin-left: -5px; place-items: center; border-radius: 50%; color: #fff; font-size: 9px; font-weight: 650; background: rgba(255, 255, 255, .2); }
+.activity-muted { color: rgba(255, 255, 255, .68); font-size: 11px; }
+
+.activity-add-row { display: flex; align-items: center; gap: 12px; margin-top: 16px; }
+.activity-add-form { display: grid; flex: 1 1 auto; min-width: 0; gap: 9px; margin: 0; }
+.activity-input-wrap { display: flex; height: 47px; align-items: center; padding: 4px 7px 4px 14px; border: 0; border-radius: 12px; background: rgba(255, 255, 255, .16); transition: background-color .16s ease; }
+.activity-input-wrap:focus-within { background: rgba(255, 255, 255, .16); box-shadow: none; }
+.activity-input-wrap input { width: 100%; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; color: #fff; font: inherit; font-size: 12px; background: transparent; }
+.activity-input-wrap input:autofill,
+.activity-input-wrap input:-webkit-autofill,
+.activity-input-wrap input:-webkit-autofill:hover,
+.activity-input-wrap input:-webkit-autofill:focus { -webkit-text-fill-color: #fff !important; caret-color: #fff; background: transparent !important; -webkit-box-shadow: none !important; box-shadow: none !important; transition: background-color 99999s ease-out 0s; }
+.activity-input-wrap input::placeholder { color: rgba(255, 255, 255, .72); }
+.activity-input-wrap input:focus-visible { outline: 0; }
+.activity-input-wrap button { display: grid; width: 35px; height: 35px; flex: 0 0 auto; place-items: center; border-radius: 0; color: #fff; background: transparent; transition: opacity .16s ease; }
+.activity-input-wrap button:hover:not(:disabled) { filter: brightness(.94); }
+.activity-input-wrap button:disabled { cursor: default; opacity: .42; }
+.activity-spinner { animation: activity-spin 1s linear infinite; }
+@keyframes activity-spin { to { transform: rotate(360deg); } }
+.activity-playback-controls { display: flex; flex: 0 0 auto; justify-content: flex-start; gap: 7px; margin: 0; }
+.activity-playback-controls button { display: inline-flex; min-height: 47px; align-items: center; justify-content: center; gap: 7px; padding: 0 11px; border: 0; border-radius: 12px; color: rgba(255, 255, 255, .86); font: inherit; font-size: 12px; font-weight: 650; background: rgba(255, 255, 255, .14); transition: background-color .18s ease, opacity .18s ease; }
+.activity-playback-controls button:hover:not(:disabled) { background: rgba(255, 255, 255, .23); }
+.activity-playback-controls button.is-active,
+.activity-playback-controls button.is-active:hover:not(:disabled) { color: #56636d; background: rgba(255, 255, 255, .78); box-shadow: none; }
+.activity-playback-controls button:disabled { cursor: default; opacity: .42; }
+
+.activity-queue-section { margin-top: 22px; padding-top: 21px; }
+.activity-queue-section .activity-card-heading { margin-bottom: 9px; }
+.activity-queue-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.activity-queue-item { display: grid; min-width: 0; grid-template-columns: 19px 44px minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 8px 2px; border-bottom: 1px solid rgba(255, 255, 255, .38); }
+.activity-queue-item:last-child { border-bottom: 0; }
+.activity-queue-index { color: rgba(255, 255, 255, .66); font-size: 10px; text-align: center; }
+.activity-queue-copy { display: grid; min-width: 0; gap: 3px; }
+.activity-queue-copy strong,
+.activity-queue-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-queue-copy strong { color: #fff; font-size: 11px; font-weight: 680; }
+.activity-queue-copy span { color: rgba(255, 255, 255, .76); font-size: 10px; }
+.activity-queue-duration { color: rgba(255, 255, 255, .78); font-size: 10px; font-variant-numeric: tabular-nums; }
+.activity-queue-item > .activity-avatar { width: 24px; height: 24px; border: 0; }
+.activity-empty-queue { display: flex; min-height: 90px; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+
+.activity-message-card { display: flex; align-items: center; gap: 16px; padding: 22px; }
+.activity-message-icon { display: grid; width: 46px; height: 46px; flex: 0 0 auto; place-items: center; border-radius: 15px; color: #fff; background: rgba(255, 255, 255, .18); }
+.activity-message-copy { flex: 1 1 auto; }
+.activity-message-copy h1 { margin: 0 0 5px; color: #fff; font-size: 17px; font-weight: 730; }
+.activity-message-copy p { margin: 0; color: rgba(255, 255, 255, .78); font-size: 12px; line-height: 1.55; }
+.activity-primary-link { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 8px; padding: 11px 14px; border-radius: 12px; color: #fff; font-size: 12px; font-weight: 700; text-decoration: none; background: #17b5e9; }
+.activity-skeleton { display: grid; gap: 17px; padding: 25px; }
+.activity-skeleton-current { display: grid; grid-template-columns: clamp(148px, 30vw, 300px) 1fr; align-items: center; gap: 24px; }
+.activity-skeleton-current > span { aspect-ratio: 1; border-radius: 15px; background: rgba(255, 255, 255, .18); }
+.activity-skeleton-current > div { display: grid; gap: 11px; }
+.activity-skeleton-current i,
+.activity-skeleton-add i,
+.activity-skeleton-queue i { display: block; height: 12px; border-radius: 999px; background: rgba(255, 255, 255, .2); animation: activity-pulse 1.8s ease-in-out infinite; }
+.activity-skeleton-current i:first-child { width: 82%; height: 18px; }
+.activity-skeleton-current i:last-child { width: 58%; }
+.activity-skeleton-add,
+.activity-skeleton-queue { display: grid; gap: 8px; padding-top: 17px; }
+.activity-skeleton-add i:first-child { width: 72px; height: 11px; }
+.activity-skeleton-add i:last-child { height: 45px; border-radius: 13px; }
+.activity-skeleton-queue { gap: 7px; }
+.activity-skeleton-queue i { height: 44px; border-radius: 11px; }
+@keyframes activity-pulse { 50% { opacity: .52; } }
+
+@media (max-width: 760px) {
+  .activity-app { padding: 14px 14px 20px; }
+  .activity-main-card { padding: 18px; }
+  .activity-skeleton { padding: 18px; }
+  .activity-skeleton-current { grid-template-columns: minmax(124px, 40%) 1fr; gap: 15px; }
+  .activity-add-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .activity-add-form { order: 0; width: 100%; }
+  .activity-playback-controls { order: 1; width: 100%; gap: 8px; }
+  .activity-playback-controls button { flex: 1 1 0; min-width: 0; padding: 0 6px; }
+}
+
+@media (max-width: 480px) {
+  .activity-room-context { max-width: 100%; }
+  .activity-current-track { grid-template-columns: minmax(120px, 42%) minmax(0, 1fr); gap: 15px; }
+  .activity-track-copy h3 { font-size: 18px; }
+  .activity-queue-item { grid-template-columns: 17px 40px minmax(0, 1fr) auto; gap: 8px; }
+  .activity-queue-item > .activity-avatar { display: none; }
+  .activity-artwork--compact { width: 40px; height: 40px; }
+  .activity-message-card { align-items: flex-start; flex-wrap: wrap; padding: 18px; }
+  .activity-message-copy { min-width: calc(100% - 65px); }
+  .activity-primary-link { margin-left: 62px; }
+}

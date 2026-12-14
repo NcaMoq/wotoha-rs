@@ -564,7 +564,8 @@ function safePageUrl(value: string | null): string | undefined {
 
 export function discordAvatarUrl(user: CurrentUser): string | undefined {
   if (!user.avatar) return undefined;
-  return `https://cdn.discordapp.com/avatars/${encodeURIComponent(user.id)}/${encodeURIComponent(user.avatar)}.png?size=64`;
+  const extension = user.avatar.startsWith("a_") ? "gif" : "png";
+  return `https://cdn.discordapp.com/avatars/${encodeURIComponent(user.id)}/${encodeURIComponent(user.avatar)}.${extension}?size=64`;
 }
 
 export function discordGuildIconUrl(guild: DiscordGuild): string | undefined {

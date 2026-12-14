@@ -290,6 +290,25 @@ function fitCanvasText(context: CanvasRenderingContext2D, value: string, maxWidt
   return fitted === value ? value : `${fitted}…`;
 }
 
+function artworkImageCandidates(source?: string): string[] {
+  if (!source) return [];
+  try {
+    const url = new URL(source);
+    if (!url.hostname.endsWith("sndcdn.com")) return [source];
+
+    const originalPath = url.pathname.replace(/-(?:large|small|t\d+x\d+)(?=\.[a-z\d]+$)/iu, "-original");
+    const highResolutionPath = url.pathname.replace(/-(?:large|small|t\d+x\d+)(?=\.[a-z\d]+$)/iu, "-t500x500");
+    const candidates = [
+      ...(originalPath !== url.pathname ? [`${url.origin}${originalPath}`] : []),
+      ...(highResolutionPath !== url.pathname ? [`${url.origin}${highResolutionPath}`] : []),
+      source,
+    ];
+    return [...new Set(candidates)];
+  } catch {
+    return [source];
+  }
+}
+
 function loadShareArtwork(url: string | null | undefined): Promise<HTMLImageElement | null> {
   if (!url) return Promise.resolve(null);
   let imageUrl: URL;
@@ -541,7 +560,15 @@ function shuffled<T>(items: T[]): T[] {
 
 function Artwork(props: { art: MusicTrack["art"]; label: string; imageUrl?: string; showFallbackNote?: boolean }) {
   const [failedImageUrl, setFailedImageUrl] = createSignal("");
+  const [imageIndex, setImageIndex] = createSignal(0);
+  const imageCandidates = createMemo(() => artworkImageCandidates(props.imageUrl));
   const imageFailed = () => Boolean(props.imageUrl && failedImageUrl() === props.imageUrl);
+
+  createEffect(() => {
+    props.imageUrl;
+    setImageIndex(0);
+    setFailedImageUrl("");
+  });
 
   return (
     <div
@@ -563,11 +590,14 @@ function Artwork(props: { art: MusicTrack["art"]; label: string; imageUrl?: stri
       >
         <img
           class="artwork__image"
-          src={props.imageUrl}
+          src={imageCandidates()[imageIndex()] ?? props.imageUrl}
           alt=""
           loading="lazy"
           decoding="async"
-          onError={() => setFailedImageUrl(props.imageUrl ?? "")}
+          onError={() => {
+            if (imageIndex() + 1 < imageCandidates().length) setImageIndex(imageIndex() + 1);
+            else setFailedImageUrl(props.imageUrl ?? "");
+          }}
         />
       </Show>
     </div>

@@ -145,7 +145,7 @@ BotからWorkerへのWebSocketはBot側から接続を開始するため、Bot�
 
 Cloudflareの公開先は `wrangler.production.toml` で管理する単一のWorkerです。
 ローカル開発は `wrangler.toml` とローカルD1を使い、本番D1とは分離します。
-Worker名は `wotoha-web`、公開URLは `https://wotoha-web.ncamoqi.workers.dev` です。
+Worker名は `wotoha-web`、公開URLは `https://wotoha.ncamoq.com` です。`https://wotoha-web.ncamoqi.workers.dev` は復旧用に維持します。
 
 ## 主な実装箇所
 

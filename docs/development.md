@@ -84,6 +84,14 @@ transition, error, and disconnect events use reserved bounded overflow slots
 with duplicate identity coalescing. Guild routing remains isolated and stale
 session/generation checks remain in the playback state machine.
 
+The Discord Bot activity shows `Playing 音葉` and the title/artist of the most
+recently detected track among connected guilds (the snapshot poll runs every
+10 seconds). It returns to the build-version status when no track is playing.
+Discord's Bot Gateway allows bots to set only
+activity name, state, type, and streaming URL; activity artwork, elapsed-time
+timestamps, and custom buttons require a separate Discord Social SDK/RPC client
+on a signed-in desktop or Android client ([Gateway activity limits](https://discord.com/developers/docs/events/gateway-events#activity-object)).
+
 ## Container parity
 
 Build locally without pushing to a registry:
