@@ -1,0 +1,178 @@
+name: Web and Worker
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - apps/web/**
+      - apps/worker/**
+      - crates/wotoha-telemetry/migrations/d1/**
+      - .github/workflows/web-deploy.yml
+  push:
+    branches:
+      - main
+    paths:
+      - apps/web/**
+      - apps/worker/**
+      - crates/wotoha-telemetry/migrations/d1/**
+      - .github/workflows/web-deploy.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-worker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.23.4
+          cache: npm
+          cache-dependency-path: |
+            apps/worker/package-lock.json
+            apps/web/package-lock.json
+
+      - name: Install Worker dependencies
+        run: npm ci
+        working-directory: apps/worker
+
+      - name: Install Web dependencies
+        run: npm ci
+        working-directory: apps/web
+
+      - name: Typecheck Worker
+        run: npm run typecheck
+        working-directory: apps/worker
+
+      - name: Build Web static assets
+        run: npm run build:web
+        working-directory: apps/worker
+
+      - name: Create local Worker test settings
+        run: cp .dev.vars.example .dev.vars
+        working-directory: apps/worker
+
+      - name: Apply local D1 migrations
+        run: npm run db:migrate:local
+        working-directory: apps/worker
+
+      - name: Run Worker integration tests
+        working-directory: apps/worker
+        shell: bash
+        env:
+          WOTOHA_TEST_BASE_URL: http://127.0.0.1:8787
+        run: |
+          set -euo pipefail
+          npx wrangler dev --local --config wrangler.toml > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          worker_pid=$!
+          cleanup() {
+            kill "$worker_pid" 2>/dev/null || true
+            wait "$worker_pid" 2>/dev/null || true
+            rm -f .dev.vars
+          }
+          trap cleanup EXIT
+
+          ready=false
+          for _ in $(seq 1 30); do
+            status="$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8787/api/me || true)"
+            if [[ "$status" == "401" ]]; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ "$ready" != "true" ]]; then
+            echo "Local Worker did not become ready. Recent log output:"
+            tail -n 60 "$RUNNER_TEMP/wrangler.log"
+            exit 1
+          fi
+
+          npm test
+
+  deploy-production:
+    needs: validate
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      deployments: write
+    environment:
+      name: production
+      url: https://wotoha-web.ncamoqi.workers.dev
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.23.4
+          cache: npm
+          cache-dependency-path: |
+            apps/worker/package-lock.json
+            apps/web/package-lock.json
+
+      - name: Install Worker dependencies
+        run: npm ci
+        working-directory: apps/worker
+
+      - name: Install Web dependencies
+        run: npm ci
+        working-directory: apps/web
+
+      - name: Preflight, migrate D1, and deploy Worker
+        working-directory: apps/worker
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          INTERNAL_BOT_TOKEN: ${{ secrets.INTERNAL_BOT_TOKEN }}
+          DISCORD_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_SECRET }}
+          SESSION_ENCRYPTION_KEY: ${{ secrets.SESSION_ENCRYPTION_KEY }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f .secrets.production' EXIT
+
+          for name in \
+            CLOUDFLARE_API_TOKEN \
+            INTERNAL_BOT_TOKEN \
+            DISCORD_CLIENT_SECRET \
+            SESSION_ENCRYPTION_KEY \
+            DISCORD_BOT_TOKEN; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing production GitHub Environment secret: ${name}"
+              exit 1
+            fi
+          done
+
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const names = [
+            'INTERNAL_BOT_TOKEN',
+            'DISCORD_CLIENT_SECRET',
+            'SESSION_ENCRYPTION_KEY',
+            'DISCORD_BOT_TOKEN',
+          ];
+          const body = `${names.map((name) => `${name}=${process.env[name]}`).join('\n')}\n`;
+          const fd = fs.openSync('.secrets.production', 'wx', 0o600);
+          fs.writeFileSync(fd, body, { encoding: 'utf8' });
+          fs.closeSync(fd);
+          NODE
+
+          npm run build:web
+          node scripts/deploy-preflight.mjs production --require-secrets
+          npm run preflight:production
+          npm run db:migrate:production
+          npm run deploy:production

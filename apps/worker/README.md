@@ -69,16 +69,17 @@ npx wrangler d1 list
 1. 対象Cloudflareアカウントは `ncamoqi.workers.dev`、Account IDと `wrangler.production.toml` の `account_id` は確認済みです。Worker URLは `https://wotoha-web.ncamoqi.workers.dev` です。
 2. `wotoha-production` D1をAPACに作成し、IDをWrangler設定へ反映済みです。D1 migration `0001`〜`0008` を適用済みです。ローカルD1を正本として、再生703件、聴取120件、Server Recap 7件、My Recap 22件、サーバー設定12件、お気に入り8件、guildプロフィール22件を移行しました。Discordセッションは移行していません。移行後のD1サイズは約0.79 MBで、再生行と聴取行の参照整合性を確認済みです。
 3. `WEB_ORIGIN` と `DISCORD_REDIRECT_URI` は本番URLで設定済みです。Discord Developer Portalで `https://wotoha-web.ncamoqi.workers.dev/api/auth/discord/callback` を使用するOAuth Applicationへ完全一致で登録してください。
-4. `.secrets.production` は未作成です。`INTERNAL_BOT_TOKEN`、`DISCORD_CLIENT_SECRET`、`SESSION_ENCRYPTION_KEY`、`DISCORD_BOT_TOKEN` を設定してください。`SESSION_ENCRYPTION_KEY` は32-byte base64urlです。OAuth Application IDも `wrangler.production.toml` に設定します。
+4. `.secrets.production` はGit管理外のローカル設定ファイルです。`INTERNAL_BOT_TOKEN`、`DISCORD_CLIENT_SECRET`、`SESSION_ENCRYPTION_KEY`、`DISCORD_BOT_TOKEN` を設定します。`SESSION_ENCRYPTION_KEY` は32-byte base64urlです。OAuth Application IDは `wrangler.production.toml` に設定します。自動deployでは同じ値をGitHubの `production` Environment secretsにも設定します。
 
-Cloudflare上でD1を作成し、ローカルD1の永続データを移行済みです。Workerのデプロイはまだ行っていません。本番OAuth callbackとSecretsを準備した後、次の順に進めます。
+Cloudflare上でD1を作成し、ローカルD1の永続データを移行済みです。`.github/workflows/web-deploy.yml` がWeb/WorkerのCI/CDを行います。Pull Requestと `main` の対象ファイルへのpushでWorkerのtypecheck・テスト・Web buildを実行し、CI成功後の `main` pushでは本番D1 migrationを適用してWorkerをdeployします。GitHub Actionsの `production` Environmentには次のSecretsが必要です。
 
-```sh
-cd apps/worker
-npm run preflight:production
-npm run db:migrate:production
-npm run deploy:production
-```
+- `CLOUDFLARE_API_TOKEN`
+- `INTERNAL_BOT_TOKEN`
+- `DISCORD_CLIENT_SECRET`
+- `SESSION_ENCRYPTION_KEY`
+- `DISCORD_BOT_TOKEN`
+
+自動deploy前に `DISCORD_CLIENT_ID` を `wrangler.production.toml` へ設定します。初回deploy前に `npm run preflight:production` を実行してWorker bundleを確認してください。手動再deployは `workflow_dispatch` から `main` に対して実行できます。
 
 ローカルでWeb、API、WebSocket、Bot操作を確認してから本番Workerへデプロイします。Rust Botには本番Worker URLと同じ `INTERNAL_BOT_TOKEN` を設定します。ローカルD1のコピーにはログインセッションを含めず、再生データとユーザー向け永続データだけを移行しました。ProductionのOutbox ACKは受信件数を照合してから有効にします。
 
