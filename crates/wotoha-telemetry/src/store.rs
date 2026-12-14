@@ -37,7 +37,7 @@ pub enum StoreError {
 
 pub(crate) enum WorkerCommand {
     Checkpoint(Vec<ActiveSnapshot>),
-    Finalize(PlaybackEvent),
+    Finalize(Box<PlaybackEvent>),
     Flush(mpsc::Sender<()>),
 }
 

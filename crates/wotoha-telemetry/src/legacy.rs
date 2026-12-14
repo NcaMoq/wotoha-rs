@@ -148,122 +148,118 @@ fn parse_timestamped_line(line: &str) -> (Option<i64>, String) {
 
 fn parse_message(message: &str, at_ms: i64, parsed: &mut Parsed) {
     let guild = capture_token(message, "guild_id");
-    if message.contains("/play received") || message.contains("received play command") {
-        if let (Some(guild), Some(user)) = (guild.clone(), capture_token(message, "user_id")) {
-            let request_url = capture_request_url(message);
-            if let Some(request) = parsed.requests.iter_mut().find(|request| {
-                request.guild == guild
-                    && request.user == user
-                    && (request.at_ms - at_ms).abs() <= 1_000
-            }) {
-                if !request.request_url_ambiguous {
-                    match (request.request_url.as_deref(), request_url.as_deref()) {
-                        (Some(existing), Some(incoming)) if existing != incoming => {
-                            request.request_url = None;
-                            request.request_url_ambiguous = true;
-                        }
-                        (None, Some(incoming)) => {
-                            request.request_url = Some(incoming.to_owned());
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                parsed.requests.push(Request {
-                    at_ms,
-                    guild,
-                    user,
-                    request_url,
-                    request_url_ambiguous: false,
-                });
-            }
-        }
-    }
-
-    if message.contains("control.play ok") {
-        if let (Some(key), Some(_provider)) = (
-            capture_token(message, "key").or_else(|| capture_token(message, "canonical_key")),
-            capture_token(message, "provider").or_else(|| capture_token(message, "provider_id")),
-        ) {
-            let mut candidates = parsed
-                .requests
-                .iter()
-                .enumerate()
-                .filter(|(_, request)| {
-                    (at_ms - request.at_ms).abs() <= 30_000
-                        && guild.as_ref().is_none_or(|guild| guild == &request.guild)
-                })
-                .map(|(index, request)| (index, (at_ms - request.at_ms).abs()))
-                .collect::<Vec<_>>();
-            candidates.sort_by_key(|(_, distance)| *distance);
-            let paired_user = candidates.first().and_then(|(index, distance)| {
-                let clearly_nearest = candidates.get(1).is_none_or(|(_, next_distance)| {
-                    next_distance.saturating_sub(*distance) >= 1_000
-                });
-                (*distance <= 10_000 && (candidates.len() == 1 || clearly_nearest))
-                    .then_some(*index)
-            });
-            let paired = paired_user.map(|index| parsed.requests.remove(index));
-            let request_url = paired.as_ref().and_then(|request| {
-                (!request.request_url_ambiguous)
-                    .then(|| request.request_url.clone())
-                    .flatten()
-            });
-            let success_guild = guild
-                .clone()
-                .or_else(|| paired.as_ref().map(|request| request.guild.clone()));
-            if let Some(guild) = success_guild {
-                parsed.enqueues.push(Enqueue {
-                    at_ms,
-                    guild,
-                    key,
-                    user: paired.map(|request| request.user),
-                    request_url,
-                    title: capture_value(message, "title"),
-                    artist: capture_value(message, "artist"),
-                });
-            }
-        }
-    }
-
-    if message.contains("runtime accepted track")
-        || message.contains("voice: runtime.play_track ok")
-        || message.contains("runtime: play_track start")
+    if (message.contains("/play received") || message.contains("received play command"))
+        && let (Some(guild), Some(user)) = (guild.clone(), capture_token(message, "user_id"))
     {
-        if let (Some(guild), Some(runtime_id), Some(provider), Some(key)) = (
-            guild.clone(),
-            capture_token(message, "playback_id"),
-            capture_token(message, "provider_id").or_else(|| capture_token(message, "provider")),
-            capture_token(message, "canonical_key").or_else(|| capture_token(message, "key")),
-        ) {
-            parsed.starts.push(Start {
+        let request_url = capture_request_url(message);
+        if let Some(request) = parsed.requests.iter_mut().find(|request| {
+            request.guild == guild && request.user == user && (request.at_ms - at_ms).abs() <= 1_000
+        }) {
+            if !request.request_url_ambiguous {
+                match (request.request_url.as_deref(), request_url.as_deref()) {
+                    (Some(existing), Some(incoming)) if existing != incoming => {
+                        request.request_url = None;
+                        request.request_url_ambiguous = true;
+                    }
+                    (None, Some(incoming)) => {
+                        request.request_url = Some(incoming.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            parsed.requests.push(Request {
                 at_ms,
                 guild,
-                runtime_id,
-                provider,
+                user,
+                request_url,
+                request_url_ambiguous: false,
+            });
+        }
+    }
+
+    if message.contains("control.play ok")
+        && let (Some(key), Some(_provider)) = (
+            capture_token(message, "key").or_else(|| capture_token(message, "canonical_key")),
+            capture_token(message, "provider").or_else(|| capture_token(message, "provider_id")),
+        )
+    {
+        let mut candidates = parsed
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| {
+                (at_ms - request.at_ms).abs() <= 30_000
+                    && guild.as_ref().is_none_or(|guild| guild == &request.guild)
+            })
+            .map(|(index, request)| (index, (at_ms - request.at_ms).abs()))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(_, distance)| *distance);
+        let paired_user = candidates.first().and_then(|(index, distance)| {
+            let clearly_nearest = candidates
+                .get(1)
+                .is_none_or(|(_, next_distance)| next_distance.saturating_sub(*distance) >= 1_000);
+            (*distance <= 10_000 && (candidates.len() == 1 || clearly_nearest)).then_some(*index)
+        });
+        let paired = paired_user.map(|index| parsed.requests.remove(index));
+        let request_url = paired.as_ref().and_then(|request| {
+            (!request.request_url_ambiguous)
+                .then(|| request.request_url.clone())
+                .flatten()
+        });
+        let success_guild = guild
+            .clone()
+            .or_else(|| paired.as_ref().map(|request| request.guild.clone()));
+        if let Some(guild) = success_guild {
+            parsed.enqueues.push(Enqueue {
+                at_ms,
+                guild,
                 key,
+                user: paired.map(|request| request.user),
+                request_url,
                 title: capture_value(message, "title"),
                 artist: capture_value(message, "artist"),
             });
         }
     }
 
-    if message.contains("runtime reported track end") || message.contains("runtime: track end") {
-        if let (Some(guild), Some(runtime_id)) = (guild, capture_token(message, "playback_id")) {
-            let reason = if message.contains("reason=Completed") {
-                "completed"
-            } else if message.contains("reason=Stopped") {
-                "stopped"
-            } else {
-                "unknown"
-            };
-            parsed.ends.push(End {
-                at_ms,
-                guild,
-                runtime_id,
-                reason: reason.to_owned(),
-            });
-        }
+    if (message.contains("runtime accepted track")
+        || message.contains("voice: runtime.play_track ok")
+        || message.contains("runtime: play_track start"))
+        && let (Some(guild), Some(runtime_id), Some(provider), Some(key)) = (
+            guild.clone(),
+            capture_token(message, "playback_id"),
+            capture_token(message, "provider_id").or_else(|| capture_token(message, "provider")),
+            capture_token(message, "canonical_key").or_else(|| capture_token(message, "key")),
+        )
+    {
+        parsed.starts.push(Start {
+            at_ms,
+            guild,
+            runtime_id,
+            provider,
+            key,
+            title: capture_value(message, "title"),
+            artist: capture_value(message, "artist"),
+        });
+    }
+
+    if (message.contains("runtime reported track end") || message.contains("runtime: track end"))
+        && let (Some(guild), Some(runtime_id)) = (guild, capture_token(message, "playback_id"))
+    {
+        let reason = if message.contains("reason=Completed") {
+            "completed"
+        } else if message.contains("reason=Stopped") {
+            "stopped"
+        } else {
+            "unknown"
+        };
+        parsed.ends.push(End {
+            at_ms,
+            guild,
+            runtime_id,
+            reason: reason.to_owned(),
+        });
     }
 }
 
@@ -284,9 +280,9 @@ fn capture_value(message: &str, name: &str) -> Option<String> {
     let marker = format!("{name}=");
     let start = message.find(&marker)? + marker.len();
     let value = &message[start..];
-    let value = if value.starts_with('"') {
-        let end = value[1..].find('"')? + 1;
-        value.get(1..end)?.to_owned()
+    let value = if let Some(quoted) = value.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        quoted[..end].to_owned()
     } else {
         value
             .split(" now_playing=")

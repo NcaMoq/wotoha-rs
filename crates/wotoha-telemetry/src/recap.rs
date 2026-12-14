@@ -276,10 +276,12 @@ pub fn generate_user_recap(
          GROUP BY CASE WHEN p.isrc IS NOT NULL AND p.isrc != '' THEN 'isrc:' || UPPER(p.isrc) \
                        WHEN p.source_id IS NOT NULL AND p.source_id != '' THEN p.source || ':' || p.source_id \
                        ELSE 'playback:' || p.playback_id END ORDER BY COUNT(*) DESC, SUM(l.listened_ms) DESC LIMIT ?5",
-        guild_id,
-        user_id,
-        start,
-        end,
+        UserQueryScope {
+            guild_id,
+            user_id,
+            start_ms: start,
+            end_ms: end,
+        },
         |row| {
             Ok(
                 json!({"title": row.get::<_, Option<String>>(0)?, "artist": row.get::<_, Option<String>>(1)?, "artwork_url": row.get::<_, Option<String>>(2)?, "source_url": row.get::<_, Option<String>>(3)?, "source": row.get::<_, Option<String>>(4)?, "source_id": row.get::<_, Option<String>>(5)?, "isrc": row.get::<_, Option<String>>(6)?, "playback_count": row.get::<_, i64>(7)?, "listened_ms": row.get::<_, i64>(8)?}),
@@ -293,10 +295,12 @@ pub fn generate_user_recap(
          JOIN playback_history p USING(playback_id) WHERE p.guild_id=?1 AND l.user_id=?2 \
          AND p.started_at_ms>=?3 AND p.started_at_ms<?4 AND p.artist IS NOT NULL AND p.artist != '' \
          GROUP BY p.artist COLLATE NOCASE ORDER BY COUNT(*) DESC, SUM(l.listened_ms) DESC LIMIT ?5",
-        guild_id,
-        user_id,
-        start,
-        end,
+        UserQueryScope {
+            guild_id,
+            user_id,
+            start_ms: start,
+            end_ms: end,
+        },
         |row| {
             Ok(
                 json!({"artist": row.get::<_, String>(0)?, "playback_count": row.get::<_, i64>(1)?, "listened_ms": row.get::<_, i64>(2)?}),
@@ -313,10 +317,12 @@ pub fn generate_user_recap(
          GROUP BY CASE WHEN isrc IS NOT NULL AND isrc != '' THEN 'isrc:' || UPPER(isrc) \
                        WHEN source_id IS NOT NULL AND source_id != '' THEN source || ':' || source_id ELSE 'playback:' || playback_id END \
          ORDER BY COUNT(*) DESC, SUM(played_ms) DESC LIMIT ?5",
-        guild_id,
-        user_id,
-        start,
-        end,
+        UserQueryScope {
+            guild_id,
+            user_id,
+            start_ms: start,
+            end_ms: end,
+        },
         |row| {
             Ok(
                 json!({"title": row.get::<_, Option<String>>(0)?, "artist": row.get::<_, Option<String>>(1)?, "artwork_url": row.get::<_, Option<String>>(2)?, "source_url": row.get::<_, Option<String>>(3)?, "source": row.get::<_, Option<String>>(4)?, "source_id": row.get::<_, Option<String>>(5)?, "isrc": row.get::<_, Option<String>>(6)?, "request_count": row.get::<_, i64>(7)?, "played_ms": row.get::<_, i64>(8)?}),
@@ -330,10 +336,12 @@ pub fn generate_user_recap(
          FROM listening_history l JOIN playback_history p USING(playback_id) \
          WHERE p.guild_id=?1 AND l.user_id=?2 AND p.started_at_ms>=?3 AND p.started_at_ms<?4 \
          GROUP BY 1 ORDER BY 1",
-        guild_id,
-        user_id,
-        start,
-        end,
+        UserQueryScope {
+            guild_id,
+            user_id,
+            start_ms: start,
+            end_ms: end,
+        },
         |row| {
             Ok(
                 json!({"month": row.get::<_, Option<String>>(0)?, "playback_count": row.get::<_, i64>(1)?, "listened_ms": row.get::<_, i64>(2)?}),
@@ -399,13 +407,17 @@ where
     }
 }
 
+struct UserQueryScope<'a> {
+    guild_id: &'a str,
+    user_id: &'a str,
+    start_ms: i64,
+    end_ms: i64,
+}
+
 fn query_user_rows<F>(
     connection: &Connection,
     sql: &str,
-    guild_id: &str,
-    user_id: &str,
-    start: i64,
-    end: i64,
+    scope: UserQueryScope<'_>,
     map: F,
     limit: Option<i64>,
 ) -> Result<Vec<Value>, StoreError>
@@ -414,8 +426,20 @@ where
 {
     let mut statement = connection.prepare(sql)?;
     let rows = match limit {
-        Some(limit) => statement.query_map(params![guild_id, user_id, start, end, limit], map)?,
-        None => statement.query_map(params![guild_id, user_id, start, end], map)?,
+        Some(limit) => statement.query_map(
+            params![
+                scope.guild_id,
+                scope.user_id,
+                scope.start_ms,
+                scope.end_ms,
+                limit
+            ],
+            map,
+        )?,
+        None => statement.query_map(
+            params![scope.guild_id, scope.user_id, scope.start_ms, scope.end_ms],
+            map,
+        )?,
     };
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(StoreError::from)
