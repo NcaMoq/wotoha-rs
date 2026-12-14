@@ -18,6 +18,12 @@ on:
       - crates/wotoha-telemetry/migrations/d1/**
       - .github/workflows/web-deploy.yml
   workflow_dispatch:
+    inputs:
+      import_local_d1:
+        description: Merge the one-time local D1 snapshot before deploying
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -131,7 +137,7 @@ jobs:
         run: npm ci
         working-directory: apps/web
 
-      - name: Preflight, migrate D1, and deploy Worker
+      - name: Preflight and migrate production D1
         working-directory: apps/worker
         shell: bash
         env:
@@ -143,7 +149,6 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          trap 'rm -f .secrets.production' EXIT
 
           for name in \
             CLOUDFLARE_API_TOKEN \
@@ -174,4 +179,54 @@ jobs:
           node scripts/deploy-preflight.mjs production --require-secrets
           npm run preflight:production
           npm run db:migrate:production
-          npx wrangler deploy --config wrangler.production.toml --secrets-file .secrets.production
+
+      - name: Merge local D1 snapshot
+        if: github.event_name == 'workflow_dispatch' && inputs.import_local_d1
+        working-directory: apps/worker
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          LOCAL_D1_DATA_1: ${{ secrets.LOCAL_D1_DATA_1 }}
+          LOCAL_D1_DATA_2: ${{ secrets.LOCAL_D1_DATA_2 }}
+          LOCAL_D1_DATA_3: ${{ secrets.LOCAL_D1_DATA_3 }}
+          LOCAL_D1_DATA_4: ${{ secrets.LOCAL_D1_DATA_4 }}
+          LOCAL_D1_DATA_5: ${{ secrets.LOCAL_D1_DATA_5 }}
+          LOCAL_D1_DATA_6: ${{ secrets.LOCAL_D1_DATA_6 }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          local_d1_parts=(
+            "$LOCAL_D1_DATA_1"
+            "$LOCAL_D1_DATA_2"
+            "$LOCAL_D1_DATA_3"
+            "$LOCAL_D1_DATA_4"
+            "$LOCAL_D1_DATA_5"
+            "$LOCAL_D1_DATA_6"
+          )
+          for part in "${local_d1_parts[@]}"; do
+            if [[ -z "$part" ]]; then
+              echo "::error::Local D1 import is incomplete: expected all six LOCAL_D1_DATA secrets."
+              exit 1
+            fi
+          done
+
+          compressed="$RUNNER_TEMP/local-d1-import.sql.gz"
+          sql_file="$RUNNER_TEMP/local-d1-import.sql"
+          trap 'rm -f "$compressed" "$sql_file"' EXIT
+          printf '%s' "${local_d1_parts[*]}" | tr -d ' ' | base64 --decode > "$compressed"
+          gzip --test "$compressed"
+          gzip --decompress --stdout "$compressed" > "$sql_file"
+          unset local_d1_parts LOCAL_D1_DATA_1 LOCAL_D1_DATA_2 LOCAL_D1_DATA_3 LOCAL_D1_DATA_4 LOCAL_D1_DATA_5 LOCAL_D1_DATA_6
+          npx wrangler d1 execute wotoha-production --remote --config wrangler.production.toml --file "$sql_file"
+
+      - name: Deploy Worker
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx wrangler deploy --config wrangler.production.toml --secrets-file .secrets.production
+
+      - name: Remove temporary deployment secrets
+        if: always()
+        working-directory: apps/worker
+        run: rm -f .secrets.production
