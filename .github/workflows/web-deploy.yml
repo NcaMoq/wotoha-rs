@@ -176,8 +176,8 @@ jobs:
           fs.closeSync(fd);
           NODE
 
-          node scripts/deploy-preflight.mjs production --require-secrets
           npm run preflight:production
+          node scripts/deploy-preflight.mjs production --require-secrets
           npm run db:migrate:production
 
       - name: Merge local D1 snapshot
