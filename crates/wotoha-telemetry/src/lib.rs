@@ -729,7 +729,7 @@ mod tests {
             .values()
             .map(|entry| entry.listened_nanos["u"])
             .sum();
-        assert!(total >= 1_900_000_000 && total <= 2_100_000_000);
+        assert!((1_900_000_000..=2_100_000_000).contains(&total));
     }
 
     #[test]
