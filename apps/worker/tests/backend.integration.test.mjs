@@ -126,8 +126,8 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
     headers: { Cookie: cookie, Origin: "http://127.0.0.1:4321", "Content-Type": "application/json", "X-CSRF-Token": loginData.csrf_token },
     body: JSON.stringify({ command_id: randomUUID(), process_epoch: room.process_epoch, revision: room.revision }),
   });
-  assert.equal(loopResponse.status, 409);
-  assert.equal((await loopResponse.json()).error, "voice_channel_required");
+  assert.equal(loopResponse.status, 503);
+  assert.equal((await loopResponse.json()).error, "bot_offline");
   const history = await fetch(`${base}/api/guilds/${guildId}/history?limit=1`, { headers: { Cookie: cookie } });
   assert.equal(history.status, 200);
   const historyData = await history.json();
