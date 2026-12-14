@@ -14,7 +14,7 @@ npm run dev
 
 Open `http://localhost:4321`. In local dev and preview, Astro proxies `/api` (including WebSockets) to `http://127.0.0.1:8787`; LAN clients therefore only need to reach the web port. Set `WOTOHA_LOCAL_API_TARGET` to change Astro's server-side proxy target. The production build is bundled as Workers Static Assets and served by the same Worker as the API. Leave `PUBLIC_WOTOHA_API_URL` unset for production so the browser uses the current origin; never put secrets in this public build variable.
 
-The proxy target can point to `https://wotoha.ncamoq.com`, but that alone does not enable a signed-in local UI: production OAuth callbacks return to the production hostname and the session cookie belongs to that hostname. Use the production site for authenticated work until a local callback flow and its Discord redirect allowlist are configured.
+To point local pages such as `/activity/` at the production Worker, put `WOTOHA_LOCAL_API_TARGET=https://wotoha.ncamoq.com` in the ignored `apps/web/.env.local` and restart Astro. API and WebSocket requests are proxied server-side. This does not enable a signed-in local UI: production OAuth callbacks return to `wotoha.ncamoq.com` and its secure session cookie is bound to that hostname. Use the deployed site for authenticated controls until a separate local callback flow is configured.
 
 The Discord sign-in button starts OAuth at `/api/auth/discord`. The callback returns to the configured `WEB_ORIGIN`; use the same hostname for the frontend and OAuth flow so the browser retains the session cookie. In local development, both `localhost` and `127.0.0.1` frontend origins are accepted by the Worker.
 
