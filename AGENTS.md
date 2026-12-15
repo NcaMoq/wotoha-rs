@@ -61,6 +61,13 @@ subproject README; update user-facing documentation when behavior changes.
   overwrite changes outside the requested scope.
 - Do not commit, push, deploy, or alter production resources unless the user
   explicitly requests that action.
+- Deploy the production Worker only through the GitHub Actions workflow
+  [`.github/workflows/web-deploy.yml`](.github/workflows/web-deploy.yml) on
+  `main`. Never run a local `wrangler deploy` against production. For a
+  redeploy without source changes, use `workflow_dispatch` on `main` with
+  `import_local_d1=false`, then verify the `validate` and `deploy-production`
+  jobs succeeded. Enable local D1 snapshot import only when explicitly
+  requested.
 - Preserve the established Web UI when a task asks for backend or data changes;
   change layout only when requested.
 - Update the relevant README, API contract, migration notes, or examples when a
