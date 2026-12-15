@@ -166,8 +166,11 @@ function artworkCandidates(source?: string): string[] {
 
     if ((url.hostname === "i.ytimg.com" || url.hostname === "img.youtube.com") && /\/(?:vi|vi_webp)\/[^/]+\/[^/]+$/u.test(url.pathname)) {
       const basePath = url.pathname.replace(/\/[^/]+$/u, "");
-      candidates.push(`${url.origin}${basePath}/maxresdefault.jpg`);
-      candidates.push(`${url.origin}${basePath}/sddefault.jpg`);
+      const usesWebp = /\/vi_webp\//u.test(url.pathname) || /\.webp$/iu.test(url.pathname);
+      const extension = usesWebp ? "webp" : "jpg";
+      if (usesWebp) candidates.push(source);
+      candidates.push(`${url.origin}${basePath}/maxresdefault.${extension}`);
+      candidates.push(`${url.origin}${basePath}/sddefault.${extension}`);
     }
 
     if (url.hostname.endsWith("sndcdn.com")) {
