@@ -1017,7 +1017,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     };
     if (path === `/api/guilds/${guildId}/room-profiles` && request.method === "GET") {
       const requestedIds = url.searchParams.getAll("user_id");
-      if (requestedIds.length > 100 || requestedIds.some((userId) => !/^\d{1,20}$/u.test(userId))) {
+      if (requestedIds.length > 99 || requestedIds.some((userId) => !/^\d{1,20}$/u.test(userId))) {
         throw new HttpError(400, "invalid_user_ids");
       }
       const room = await roomRequest(env, guildId, "snapshot");
@@ -1032,7 +1032,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       const enriched = await attachRecapProfiles(env, guildId, {
         top_listeners: userIds.map((user_id) => ({ user_id })),
         top_requesters: [],
-      }, false) as { top_listeners?: Array<Record<string, unknown>> };
+      }) as { top_listeners?: Array<Record<string, unknown>> };
       return json({ profiles: enriched.top_listeners ?? [] });
     }
     if (path === `/api/guilds/${guildId}` && request.method === "GET") {

@@ -105,11 +105,9 @@ const DECOMPRESSION_MULTIPLIER: usize = 3;
 
 impl WsClient {
     pub(crate) async fn connect(url: Url) -> Result<Self> {
-        let config = WebSocketConfig {
-            max_message_size: None,
-            max_frame_size: None,
-            ..Default::default()
-        };
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = None;
+        config.max_frame_size = None;
         let (stream, _) = connect_async_with_config(url, Some(config), false).await?;
 
         Ok(Self(stream))
@@ -142,7 +140,7 @@ impl WsClient {
                     why
                 })?
             },
-            Message::Text(payload) => from_str(&payload).map_err(|why| {
+            Message::Text(payload) => from_str(payload.as_str()).map_err(|why| {
                 warn!("Err deserializing text: {why:?}; text: {payload}");
 
                 why
@@ -157,7 +155,7 @@ impl WsClient {
     }
 
     pub(crate) async fn send_json(&mut self, value: &impl serde::Serialize) -> Result<()> {
-        let message = to_string(value).map(Message::Text)?;
+        let message = to_string(value).map(|text| Message::Text(text.into()))?;
 
         self.0.send(message).await?;
         Ok(())
@@ -178,7 +176,7 @@ impl WsClient {
 
     /// Delegate to `WebSocketStream::close`
     #[cfg(feature = "client")]
-    pub(crate) async fn close(&mut self, msg: Option<CloseFrame<'_>>) -> Result<()> {
+    pub(crate) async fn close(&mut self, msg: Option<CloseFrame>) -> Result<()> {
         self.0.close(msg).await?;
         Ok(())
     }

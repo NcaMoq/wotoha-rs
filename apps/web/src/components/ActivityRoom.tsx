@@ -336,6 +336,7 @@ export default function ActivityRoom() {
   let subscribedGuildId = "";
   let loadGeneration = 0;
   let profileGeneration = 0;
+  let profileQueryKey = "";
 
   createEffect(() => {
     if (!notice() && !error()) return;
@@ -658,7 +659,10 @@ export default function ActivityRoom() {
     const currentGuildId = guildId();
     const room = snapshot();
     const requesterIds = [room?.current?.requester_id, ...(room?.queue.map((item) => item.requester_id) ?? [])];
-    const ids = [...new Set([...voiceMembers(), ...requesterIds].filter((id): id is string => Boolean(id)))].slice(0, 32);
+    const ids = [...new Set([...voiceMembers(), ...requesterIds].filter((id): id is string => Boolean(id)))].sort().slice(0, 32);
+    const queryKey = `${currentGuildId ?? ""}:${ids.join(",")}`;
+    if (queryKey === profileQueryKey) return;
+    profileQueryKey = queryKey;
     const generation = ++profileGeneration;
     let retryTimer: number | undefined;
     onCleanup(() => { if (retryTimer !== undefined) window.clearTimeout(retryTimer); });
@@ -690,7 +694,13 @@ export default function ActivityRoom() {
             .catch(() => undefined);
         }, 2_000);
       })
-      .catch(() => { if (generation === profileGeneration) setProfiles([]); });
+      .catch(() => {
+        if (generation !== profileGeneration) return;
+        setProfiles([]);
+        retryTimer = window.setTimeout(() => {
+          if (generation === profileGeneration) profileQueryKey = "";
+        }, 60_000);
+      });
   });
 
   const selectedGuildIcon = createMemo(() => selectedGuild() ? discordGuildIconUrl(selectedGuild()!) : undefined);
