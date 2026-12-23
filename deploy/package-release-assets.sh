@@ -114,7 +114,7 @@ install -m 0644 \
   "$ROOT/deploy/yt-dlp-public.key" \
   "$ROOT/deploy/third-party-versions.env" \
   "$legacy/deploy/"
-install -m 0644 "$ROOT/docs/ubuntu-deploy.md" "$ROOT/docs/youtube-extraction.md" "$legacy/docs/"
+install -m 0644 "$ROOT/docs/youtube-extraction.md" "$legacy/docs/"
 
 write_internal_checksums() {
   local package="$1"

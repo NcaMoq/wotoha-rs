@@ -181,7 +181,6 @@ Copy-Item (Join-Path $repoRoot 'deploy\yt-dlp-update.service') (Join-Path $packa
 Copy-Item (Join-Path $repoRoot 'deploy\yt-dlp-update.timer') (Join-Path $packageRoot 'deploy\yt-dlp-update.timer')
 Copy-Item (Join-Path $repoRoot 'deploy\yt-dlp-public.key') (Join-Path $packageRoot 'deploy\yt-dlp-public.key')
 Copy-Item (Join-Path $repoRoot 'deploy\third-party-versions.env') (Join-Path $packageRoot 'deploy\third-party-versions.env')
-Copy-Item (Join-Path $repoRoot 'docs\ubuntu-deploy.md') (Join-Path $packageRoot 'docs\ubuntu-deploy.md')
 Copy-Item (Join-Path $repoRoot 'docs\youtube-extraction.md') (Join-Path $packageRoot 'docs\youtube-extraction.md')
 Copy-Item (Join-Path $repoRoot 'LICENSE') (Join-Path $packageRoot 'LICENSE')
 Copy-Item (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') (Join-Path $packageRoot 'THIRD_PARTY_NOTICES.md')
