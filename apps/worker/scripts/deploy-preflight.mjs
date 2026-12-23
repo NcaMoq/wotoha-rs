@@ -41,6 +41,9 @@ if (!existsSync(configPath)) {
   if (name !== expected.name) issues.push(`Worker name must be ${expected.name}.`);
   if (!accountId || !/^[0-9a-f]{32}$/iu.test(accountId)) issues.push("Set account_id to the 32-character Cloudflare account ID.");
   if (database !== expected.database) issues.push(`D1 database_name must be ${expected.database}.`);
+  if (!/\[\[routes\]\]\s*pattern\s*=\s*"wotoha\.ncamoq\.com"\s*custom_domain\s*=\s*true/u.test(config)) {
+    issues.push("Configure wotoha.ncamoq.com as a Worker custom domain.");
+  }
   if (!databaseId || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(databaseId) || /^0{8}(?:-0{4}){3}-0{12}$/u.test(databaseId)) {
     issues.push("Replace database_id with the real D1 UUID.");
   }
