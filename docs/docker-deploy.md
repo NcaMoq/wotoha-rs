@@ -1,8 +1,10 @@
 # Bot Docker deployment
 
-This is the production runbook for the Linux/amd64 Discord Bot. The currently running Bot is production. Do not use its Discord token, data directory, or volume for development.
-
-GitHub Actions builds and publishes a digest-addressed image to GHCR after checks pass. Publishing the image does not restart the production host. Host rollout is a separate operation.
+The production Bot runs as a Docker Compose service. The container workflow is
+the only release path: pushes to `main` and `v*` tags publish a digest-addressed
+image to GHCR. Publishing an image does not update the host. The currently
+running Bot is production; do not reuse its token or data directory for
+development.
 
 ## First setup
 
@@ -14,43 +16,67 @@ cp runtime.env.example runtime.env
 chmod 0600 runtime.env
 ~~~
 
-Set DISCORD_TOKEN in runtime.env. Set WOTOHA_IMAGE_REF to the full GHCR digest published by the container workflow. Initialize the persistent data directory and run the offline check:
+Set `DISCORD_TOKEN` in `runtime.env` and `WOTOHA_IMAGE_REF` in `.env` to a
+published GHCR image digest. Initialize the persistent data directory and run
+the offline check:
 
 ~~~sh
 export WOTOHA_IMAGE_REF=ghcr.io/ncamoq/wotoha-rs@sha256:<image-digest>
-sudo bash deploy/prepare-docker-data.sh "\${WOTOHA_DATA_DIR:-./data}" ./runtime.env
+sudo bash deploy/prepare-docker-data.sh "${WOTOHA_DATA_DIR:-./data}" ./runtime.env
 
 docker run --rm --read-only --tmpfs /tmp:rw,exec,mode=1777 \
-  --mount "type=bind,source=\${WOTOHA_DATA_DIR:-./data},destination=/wotoha" \
+  --mount "type=bind,source=${WOTOHA_DATA_DIR:-./data},destination=/wotoha" \
   --cap-drop=ALL --security-opt=no-new-privileges:true \
-  "\${WOTOHA_IMAGE_REF}" --self-check
+  "${WOTOHA_IMAGE_REF}" --self-check
 ~~~
 
-Start or update the service:
+Start the service:
 
 ~~~sh
-docker compose pull
-docker compose up -d
+docker compose pull wotoha
+docker compose up -d --no-deps wotoha
 docker compose logs --since=5m wotoha
 ~~~
 
-Keep runtime.env out of Git. The service has no published inbound port; Discord and media connections are outbound.
+Keep `runtime.env` out of Git. The service publishes no inbound ports; Discord
+and media connections are outbound.
 
 ## Data and security
 
-The host data directory is mounted at /wotoha and is the persistent boundary for Bot data, telemetry, reconnect state, cache, and optional tool overrides. Keep it across image upgrades. The container runs as UID 10001 with a read-only root filesystem, dropped capabilities, and no-new-privileges.
+The host data directory is mounted at `/wotoha` and stores Bot data, telemetry,
+reconnect state, cache, and optional tool overrides. Keep it across image
+upgrades. The container runs as UID 10001 with a read-only root filesystem,
+dropped capabilities, and no-new-privileges. The Compose service sends logs to
+Docker's `json-file` driver and configures rotation with `max-size: 10m` and
+`max-file: "5"`. The Bot writes logs to stdout/stderr by default.
 
-Set Docker log rotation on the host. Logs use stdout/stderr by default. The image does not update its application binary.
+## Update and rollback
 
-For the optional verified yt-dlp override, see [YouTube extraction](youtube-extraction.md). Do not put signed media URLs or provider credentials in the data directory manually.
+After the container workflow publishes a digest, record the current digest for
+rollback and set `WOTOHA_IMAGE_REF` in `.env` to the new digest. To apply it to
+the host immediately:
 
-## Upgrade and rollback
+~~~sh
+docker compose pull wotoha
+docker compose up -d --no-deps wotoha
+docker compose ps wotoha
+docker compose logs --since=5m wotoha
+~~~
 
-1. Confirm the new image digest was published by the successful container workflow.
-2. Update WOTOHA_IMAGE_REF in .env to the new digest.
-3. Run docker compose pull and docker compose up -d.
-4. Check container startup logs, Discord Gateway connection, and expected guild presence.
+To roll back, restore the previous digest in `.env` and run the same commands.
+Keep the data directory unchanged.
 
-To roll back, restore the previous digest in .env and repeat the pull/up commands. Keep the data directory unchanged.
+The image contains pinned yt-dlp and Deno executables. There is no yt-dlp
+updater sidecar in the current Compose configuration. Updating yt-dlp means
+updating its pins, publishing a new image through GitHub Actions, then applying
+that image digest as above. The Bot image is immutable after it starts.
 
-The Rust Bot's supported runtime is Docker Compose. Do not start a separate native or systemd Bot process.
+There is no updater sidecar to stop. Stop the Bot service only when stopping
+the Bot itself:
+
+~~~sh
+docker compose stop wotoha
+~~~
+
+See [YouTube extraction](youtube-extraction.md) for executable selection and
+the yt-dlp update path.

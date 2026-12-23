@@ -899,7 +899,6 @@ pub fn resolve_ytdlp_path() -> Result<PathBuf, YtDlpError> {
         Path::new("/wotoha/tools/yt-dlp"),
         Path::new("/wotoha/tools/yt-dlp.sha256"),
         Path::new("/app/tools/yt-dlp-fallback"),
-        Path::new("/opt/wotoha/bin/yt-dlp"),
     )
 }
 
@@ -912,7 +911,6 @@ fn resolve_ytdlp_path_with_candidates(
     managed: &Path,
     managed_digest: &Path,
     fallback: &Path,
-    legacy: &Path,
 ) -> Result<PathBuf, YtDlpError> {
     let path = if let Some(path) = explicit {
         path
@@ -925,19 +923,17 @@ fn resolve_ytdlp_path_with_candidates(
                     "wotoha: ignoring invalid managed yt-dlp override at {} ({error}); continuing with fallback resolution",
                     managed.display()
                 );
-                [fallback, legacy]
-                    .into_iter()
-                    .find(|candidate| candidate.is_file())
+                fallback
+                    .is_file()
+                    .then(|| fallback.to_path_buf())
                     .ok_or(YtDlpError::NotConfigured)?
-                    .to_path_buf()
             }
         }
     } else {
-        [fallback, legacy]
-            .into_iter()
-            .find(|candidate| candidate.is_file())
+        fallback
+            .is_file()
+            .then(|| fallback.to_path_buf())
             .ok_or(YtDlpError::NotConfigured)?
-            .to_path_buf()
     };
     if !path.is_absolute() {
         return Err(YtDlpError::RelativePath(path.display().to_string()));
@@ -992,12 +988,8 @@ fn deno_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_file())
         .or_else(|| {
-            [
-                PathBuf::from("/app/tools/deno"),
-                PathBuf::from("/opt/wotoha/bin/deno"),
-            ]
-            .into_iter()
-            .find(|path| path.is_file())
+            let path = PathBuf::from("/app/tools/deno");
+            path.is_file().then_some(path)
         })
 }
 fn extraction_timeout() -> Duration {
@@ -1344,11 +1336,9 @@ mod tests {
         let managed = directory.join("managed");
         let digest = directory.join("managed.sha256");
         let fallback = directory.join("fallback");
-        let legacy = directory.join("legacy");
         std::fs::write(&managed, b"managed").unwrap();
         write_digest(&managed, &digest);
         std::fs::write(&fallback, b"fallback").unwrap();
-        std::fs::write(&legacy, b"legacy").unwrap();
 
         assert_eq!(
             resolve_ytdlp_path_with_candidates(
@@ -1356,7 +1346,6 @@ mod tests {
                 &managed,
                 &digest,
                 &fallback,
-                &legacy,
             )
             .unwrap(),
             directory.join("administrator")
@@ -1367,7 +1356,6 @@ mod tests {
                 &managed,
                 &digest,
                 &fallback,
-                &legacy,
             ),
             Err(YtDlpError::RelativePath(_))
         ));
@@ -1375,46 +1363,39 @@ mod tests {
     }
 
     #[test]
-    fn valid_managed_override_beats_image_and_legacy_fallbacks() {
+    fn valid_managed_override_beats_image_fallback() {
         let directory = resolution_directory("managed");
         let managed = directory.join("managed");
         let digest = directory.join("managed.sha256");
         let fallback = directory.join("fallback");
-        let legacy = directory.join("legacy");
         std::fs::write(&managed, b"managed").unwrap();
         write_digest(&managed, &digest);
         std::fs::write(&fallback, b"fallback").unwrap();
-        std::fs::write(&legacy, b"legacy").unwrap();
 
         assert_eq!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback, &legacy)
-                .unwrap(),
+            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
             managed
         );
         let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
-    fn no_managed_override_uses_image_fallback_before_legacy() {
+    fn no_managed_override_requires_image_fallback() {
         let directory = resolution_directory("fallback");
         let managed = directory.join("missing-managed");
         let digest = directory.join("missing-managed.sha256");
         let fallback = directory.join("fallback");
-        let legacy = directory.join("legacy");
         std::fs::write(&fallback, b"fallback").unwrap();
-        std::fs::write(&legacy, b"legacy").unwrap();
 
         assert_eq!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback, &legacy)
-                .unwrap(),
+            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
             fallback
         );
         let _ = std::fs::remove_file(&fallback);
-        assert_eq!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback, &legacy)
-                .unwrap(),
-            legacy
-        );
+        assert!(matches!(
+            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback),
+            Err(YtDlpError::NotConfigured)
+        ));
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -1424,7 +1405,6 @@ mod tests {
         let managed = directory.join("managed");
         let digest = directory.join("managed.sha256");
         let fallback = directory.join("fallback");
-        let legacy = directory.join("legacy");
         std::fs::write(&managed, b"managed").unwrap();
         std::fs::write(
             &digest,
@@ -1432,11 +1412,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&fallback, b"fallback").unwrap();
-        std::fs::write(&legacy, b"legacy").unwrap();
 
         assert_eq!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback, &legacy)
-                .unwrap(),
+            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
             fallback
         );
         let _ = std::fs::remove_dir_all(directory);
@@ -1448,13 +1426,11 @@ mod tests {
         let managed = directory.join("managed");
         let digest = directory.join("managed.sha256");
         let fallback = directory.join("fallback");
-        let legacy = directory.join("legacy");
         std::fs::write(&fallback, b"fallback").unwrap();
 
         for _ in 0..8 {
             assert_eq!(
-                resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback, &legacy)
-                    .unwrap(),
+                resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
                 fallback
             );
         }
