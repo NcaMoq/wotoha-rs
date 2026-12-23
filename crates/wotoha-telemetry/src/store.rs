@@ -300,9 +300,14 @@ pub fn outbox_count(database_path: impl AsRef<Path>) -> Result<u64, StoreError> 
     let connection = open_database(database_path.as_ref())?;
     connection
         .query_row("SELECT COUNT(*) FROM telemetry_outbox", [], |row| {
-            row.get(0)
+            read_nonnegative_count(row, 0)
         })
         .map_err(StoreError::from)
+}
+
+fn read_nonnegative_count(row: &rusqlite::Row<'_>, column_index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(column_index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column_index, value))
 }
 
 pub fn outbox_batch(
@@ -412,7 +417,13 @@ pub fn target_delivery_counts(
               WHERE s.delivery_state IS NULL OR s.delivery_state='pending'), \
            (SELECT COUNT(*) FROM telemetry_sync_status WHERE target=?1 AND delivery_state='dead_letter')",
         params![target],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| {
+            Ok((
+                read_nonnegative_count(row, 0)?,
+                read_nonnegative_count(row, 1)?,
+                read_nonnegative_count(row, 2)?,
+            ))
+        },
     ).map_err(StoreError::from)
 }
 
