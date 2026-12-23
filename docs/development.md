@@ -1,138 +1,102 @@
 # Development environment
 
-This document describes the reproducible local development environment for
-the Wotoha workspace. It is based on the repository requirements at the
-current `main` baseline and does
-not change production behavior.
+Use this guide for local Rust, Worker, Web, and optional development Bot work. Local Worker bindings and D1 are separate from production. The currently running Bot is the production Bot and must not be used for local work.
 
-## Required toolchain
+## Toolchain
 
 - Linux x86_64 is the tested host platform.
-- Rust is pinned by [`rust-toolchain.toml`](../rust-toolchain.toml) to
-  `1.95.0`, with `rustfmt`, `clippy`, and the
-  `x86_64-unknown-linux-musl` target.
-- A C compiler and linker are required. GCC/build-essential is sufficient;
-  Clang is not required by this repository.
-- `cmake` and `pkg-config` are required by the `libopus_sys` native build
-  path. The Docker builder installs these explicitly.
-- `ninja-build` is required for the repository's release packaging path, which
-  selects the Ninja CMake generator. It is not needed by the normal CI job.
-- Python 3 is required for the CI workspace-license metadata check.
-- Docker Engine, Buildx, and Compose are required only for container parity
-  checks.
+- Rust is pinned by rust-toolchain.toml to 1.95.0 with rustfmt, clippy, and the x86_64-unknown-linux-musl target.
+- Node.js 22.23.4 matches the Worker/Web CI workflow.
+- A C compiler and linker, cmake, and pkg-config are required by native build dependencies.
+- Python 3 is used by repository CI checks.
+- Docker Engine, Buildx, and Compose are needed only for container parity and Bot host work.
 
-The application uses Rustls rather than an OpenSSL-linked reqwest backend,
-Symphonia for audio decoding, and RTEN with embedded model assets. No separate
-FFmpeg, ALSA, PulseAudio, OpenSSL development package, or system ONNX Runtime
-installation is required for the workspace build.
+The application uses Rustls for reqwest, Symphonia for audio decoding, and embedded RTEN model assets. A system FFmpeg or system ONNX Runtime is not required for the workspace build.
 
-## Ubuntu/Debian setup
+## Rust workspace
 
-Install the host packages after confirming that the package manager and sudo
-policy are available:
-
-```sh
-sudo apt-get update
-sudo apt-get install --no-install-recommends \
-  build-essential cmake pkg-config ninja-build python3 git curl wget \
-  unzip tar jq ca-certificates
-```
-
-Install or activate the pinned Rust toolchain:
-
-```sh
-export PATH="$HOME/.cargo/bin:$PATH"
-rustup toolchain install 1.95.0 \
-  --profile minimal \
-  --component clippy,rustfmt \
-  --target x86_64-unknown-linux-musl
-```
-
-The repository's `rust-toolchain.toml` selects this toolchain automatically
-when commands are run from the repository.
-
-## Workspace verification
-
-Run the same checks as CI, plus the analysis-lab help/build check:
-
-```sh
-cargo metadata --locked --no-deps
+~~~sh
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+~~~
 
-for script in deploy/*.sh deploy/tests/*.sh; do
-    bash -n "$script"
-done
-bash deploy/tests/run.sh
-cargo run --locked -p wotoha-analysis-lab -- --help
-```
+For the same full checks used by the container workflow, inspect .github/workflows/container.yml. Analysis-lab outputs, test audio, external observations, and corpora belong outside Git.
 
-The analysis lab provides research commands including `research-pass` and
-`research-tempo-advisor`. Research outputs and corpus data belong outside the
-repository; do not commit them or `.wotoha-analysis/`.
+## Local Worker and D1
 
-Runtime observability is aggregate-only: the application keeps atomic counters
-and bounded `count/sum/max` latency accumulators for lifecycle, media, analysis,
-playback, cache, and shutdown events. It does not use URLs, user IDs, or guild
-IDs as metric labels. A snapshot is emitted at application shutdown.
+Install dependencies and start the integrated local backend:
 
-Runtime lifecycle delivery uses a bounded ingress and bounded per-guild
-mailboxes. Replaceable telemetry may be rejected under pressure; completion,
-transition, error, and disconnect events use reserved bounded overflow slots
-with duplicate identity coalescing. Guild routing remains isolated and stale
-session/generation checks remain in the playback state machine.
+~~~sh
+cd apps/worker
+npm ci
+npm --prefix ../web ci
+cp .dev.vars.example .dev.vars
+npm run dev
+~~~
 
-The Discord Bot activity shows `Playing 音葉` and the title/artist of the most
-recently detected track among connected guilds (the snapshot poll runs every
-10 seconds). It returns to the build-version status when no track is playing.
-Discord's Bot Gateway allows bots to set only
-activity name, state, type, and streaming URL; activity artwork, elapsed-time
-timestamps, and custom buttons require a separate Discord Social SDK/RPC client
-on a signed-in desktop or Android client ([Gateway activity limits](https://discord.com/developers/docs/events/gateway-events#activity-object)).
+The Worker applies migrations to local D1 and serves the integrated static Web build at http://127.0.0.1:8787. Local D1 and Durable Object state are held below ignored Wrangler state. The local development auth values in .dev.vars.example are for local use only.
+
+To run the hot-reload Web server, keep the Worker running and use another terminal:
+
+~~~sh
+cd apps/web
+npm run dev
+~~~
+
+Open http://localhost:4321. Its API and WebSocket proxy defaults to the local Worker. Do not set WOTOHA_LOCAL_API_TARGET to the production origin during normal development.
+
+## Dedicated development Bot
+
+The active Bot on the Linux host is production. Never stop, replace, or reuse its token/data directory as part of development. A local Bot must use a separate Discord Application/Bot invited only to a test guild.
+
+Configure the local OAuth/bridge values in ignored apps/worker/.dev.vars and put the dedicated token in ignored apps/worker/.local-bot.env. The runner checks the local Worker and rejects the ambient production Discord token:
+
+~~~sh
+cd apps/worker
+npm run bot:local -- --check
+npm run bot:local
+~~~
+
+It connects only to http://127.0.0.1:8787, uses sync target local-dev, leaves Outbox acknowledgement off, and isolates Bot data below apps/worker/.wrangler/local-bot-data.
+
+For a separate Linux development container, follow apps/worker/compose.dev-bot.yaml and use a dedicated data volume. Never use the production Bot token for simultaneous Bot instances.
+
+## Worker checks
+
+~~~sh
+cd apps/worker
+npm run typecheck
+npm test
+npm run db:migrate:local
+npm run preflight:production
+~~~
+
+The production preflight performs a build and Wrangler dry-run. It does not deploy or modify remote Cloudflare resources. Production deployment and remote migrations go through GitHub Actions, not a local development command.
 
 ## Container parity
 
-Build locally without pushing to a registry:
+Build a local Linux/amd64 image without publishing:
 
-```sh
-docker buildx build \
-  --platform linux/amd64 \
-  --load \
+~~~sh
+docker buildx build --platform linux/amd64 --load \
   --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
   --build-arg IMAGE_VERSION=local \
   --tag wotoha-local:dev .
-```
+~~~
 
-The container workflow's smoke checks should be run against the local tag:
+Run the offline check with isolated writable data:
 
-```sh
-docker run --rm --entrypoint id wotoha-local:dev -u
-docker run --rm \
-  --read-only \
-  --tmpfs /tmp:rw,exec,mode=1777 \
+~~~sh
+docker run --rm --read-only --tmpfs /tmp:rw,exec,mode=1777 \
   --mount type=tmpfs,destination=/wotoha,tmpfs-mode=0777 \
-  --cap-drop=ALL \
-  --security-opt=no-new-privileges:true \
+  --cap-drop=ALL --security-opt=no-new-privileges:true \
   wotoha-local:dev --self-check
-```
+~~~
 
-The expected container user is UID `10001`. The image must not require a
-writable root filesystem and must keep application data under `/wotoha`.
+The production image runs as UID 10001, uses a read-only root filesystem, and stores persistent data below /wotoha.
 
-## Namespace and bubblewrap note
+## Secret and data hygiene
 
-Wotoha does not depend on bubblewrap. It does not invoke `bwrap`, create a
-network namespace, or require `CAP_NET_ADMIN`. If a development runner emits
-an error such as `bwrap: loopback: Failed RTM_NEWADDR: Operation not
-permitted`, diagnose that runner's namespace policy separately. Do not solve
-it by enabling privileged containers, disabling seccomp/AppArmor, or adding
-host capabilities.
-
-## Research and data hygiene
-
-Analysis-lab commands are deterministic research tooling, not production
-runtime changes. Keep generated fixtures, WAVs, reports, and temporary Cargo
-build directories outside the Git worktree. External analyzer observations are
-inputs for comparison only; they are not Wotoha ground truth.
+Keep .dev.vars, .local-bot.env, Worker state, SQLite databases, exports, and credentials out of Git. Do not copy production D1 or Bot data into development as normal setup. Never print secret values or put them in command-line arguments. See docs/deployment.md for the environment boundary and docs/docker-deploy.md for production Bot operations.

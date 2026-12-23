@@ -5,6 +5,12 @@ analysis accuracy. It is implemented in the `wotoha-analysis-lab` crate and
 does not run in playback, AutoMix planning, transition rendering, or the
 production analysis-cache hot path.
 
+**NeneEngine** is the name of the clean-room analysis engine under development.
+The lab contains its research candidates and evaluation tools; it is not yet a
+production analyzer. Existing comparison backends are referred to collectively
+as the **External Engine**. Backend identifiers remain in CLI examples where
+they are required to run a specific comparison.
+
 ## Clean-room boundary
 
 Team A may inspect external DJ software and provide versioned, neutral
