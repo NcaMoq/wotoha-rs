@@ -30,11 +30,11 @@ When documentation conflicts with implementation, verify the implementation and 
 - apps/worker: TypeScript Cloudflare Worker, OAuth/API, Static Assets, and GuildRoom Durable Object.
 - apps/web: Astro + SolidJS frontend.
 
-The Rust Bot owns live playback and voice state. Bot-side SQLite stores telemetry and supports outbox retry and Recap generation. Worker D1 serves durable web data, including Likes. Durable Objects relay live room state and commands; they do not own audio playback state.
+The Rust Bot owns live playback and voice state and runs in Docker Compose for both development and production. Bot-side SQLite stores telemetry and supports outbox retry and Recap generation. Worker D1 serves durable web data, including Likes. Durable Objects relay live room state and commands; they do not own audio playback state.
 
 ## Environment and production safety
 
-- Development uses local Wrangler, local D1, and local Durable Object state. A development Bot may run only with a separate Discord Application and token.
+- Development uses local Wrangler, local D1, and local Durable Object state. Run a development Bot only through Docker Compose with a separate Discord Application and token.
 - Production uses the deployed Worker and production D1. The currently running Discord Bot is the production Bot.
 - Never use the production Bot token or production data for local development. Keep Bot data directories, bridge tokens, OAuth credentials, and D1 state separate.
 - Local Wrangler commands must use local bindings. Do not use remote bindings during development.

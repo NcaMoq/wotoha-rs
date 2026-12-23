@@ -40,18 +40,24 @@ To test Discord OAuth locally, configure the dedicated development Discord Appli
 
 Register the callback URI exactly in the development Discord Application. Use a separate application and Bot from production. The session key must be a random 32-byte value encoded as base64url. Never put secret values in Git, issue comments, logs, or browser code.
 
-## Dedicated development Bot
+## Development Bot (Docker)
 
-The currently running Discord Bot is the production Bot. Never use its token for local development or start a second process with that token.
+The currently running Discord Bot is production. Never reuse its token or data for development. Run the development Bot only in the Compose service, with a separate test Bot and bridge token.
 
-The optional local runner reads .local-bot.env for LOCAL_DISCORD_BOT_TOKEN and .dev.vars for the local bridge and OAuth credentials. Configure the dedicated development Bot in a test guild, then run:
+Build the image from the repository root, configure `.dev.vars` for the local Worker, and set the same development-only `INTERNAL_BOT_TOKEN` in `.dev.vars` and `.local-bot.env`. Set `LOCAL_DISCORD_BOT_TOKEN` in `.local-bot.env`:
 
 ~~~sh
-npm run bot:local -- --check
-npm run bot:local
+docker buildx build --platform linux/amd64 --load \
+  --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg IMAGE_VERSION=development \
+  --tag wotoha-rs:development .
+
+cd apps/worker
+cp .local-bot.env.example .local-bot.env
+docker compose --env-file .local-bot.env -f compose.dev-bot.yaml up -d
 ~~~
 
-The runner rejects the ambient production Bot token, connects only to the local Worker at 127.0.0.1:8787, uses a local-dev sync target, keeps Outbox acknowledgement disabled, and isolates Bot data below .wrangler/local-bot-data.
+The service connects only to the local Worker at `127.0.0.1:8787`, uses a dedicated Docker volume, and keeps Outbox acknowledgement disabled.
 
 ## Commands
 

@@ -53,4 +53,4 @@ For the optional verified yt-dlp override, see [YouTube extraction](youtube-extr
 
 To roll back, restore the previous digest in .env and repeat the pull/up commands. Keep the data directory unchanged.
 
-Do not run the old native systemd service alongside the container. For migration from a legacy install, see [ubuntu-deploy.md](ubuntu-deploy.md).
+The Rust Bot's supported runtime is Docker Compose. Do not start a separate native or systemd Bot process.

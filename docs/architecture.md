@@ -11,7 +11,7 @@ flowchart LR
     Worker["Cloudflare Worker\nStatic Web, OAuth, API"]
     Room["GuildRoom Durable Object\nLive room relay"]
     ProdD1[("Production D1")]
-    ProdBot["Production Rust Bot\nLinux host"]
+    ProdBot["Production Rust Bot\nDocker Compose on Linux"]
     ProdSQLite[("Bot SQLite\ntelemetry and Outbox")]
     Browser -->|"same-origin HTTP and WebSocket"| Worker
     Worker -->|"room binding"| Room
@@ -26,7 +26,7 @@ flowchart LR
     DevWorker["Local Wrangler Worker"]
     DevRoom["Local Durable Object state"]
     DevD1[("Local D1")]
-    DevBot["Optional development Bot"]
+    DevBot["Development Rust Bot\nDocker Compose"]
     DevSQLite[("Isolated Bot data")]
     DevBrowser -->|"localhost"| DevWorker
     DevWorker --> DevRoom
@@ -43,7 +43,7 @@ flowchart LR
   DevBot <-->|"metadata and audio"| Media
 ~~~
 
-Production and development use separate Worker configuration, D1, Durable Object state, bridge credentials, and Bot data directories. The currently running Discord Bot is the production Bot. If a development Bot is started, it must use a dedicated Discord Application and token.
+Production and development use separate Worker configuration, D1, Durable Object state, bridge credentials, and Bot data volumes. The Rust Bot runs in Docker Compose in both environments. The currently running Discord Bot is production; a development Bot must use a dedicated Discord Application and token.
 
 ## State and data ownership
 

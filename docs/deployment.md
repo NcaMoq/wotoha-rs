@@ -11,8 +11,8 @@ Use two environments for now. A shared remote staging environment is not require
 | Web backend | Local Wrangler Worker | Cloudflare Worker wotoha-web |
 | D1 | Local Wrangler D1 named wotoha-local | Cloudflare D1 named wotoha-production |
 | Durable Object | Local Wrangler state | Production Worker namespace |
-| Discord Bot | Optional; if run, use a dedicated development Discord Application and Bot | The currently running production Bot |
-| Bot data | Separate ignored local data directory or development volume | Existing production data directory |
+| Discord Bot | Docker Compose with a dedicated development Discord Application and Bot | Docker Compose with the production Bot |
+| Bot data | Separate ignored Docker volume | Existing production data directory |
 | Credentials | Local .dev.vars and .local-bot.env | GitHub production Environment and production Bot host |
 | Public origin | Localhost or developer LAN | https://wotoha.ncamoq.com |
 
@@ -34,7 +34,7 @@ Do not describe a one-time database import as the ongoing source of truth. The o
 
 1. Start the local Worker and local D1 by following apps/worker/README.md.
 2. Run the Web dev server if UI hot reload is needed.
-3. Start the dedicated development Bot only after local Worker is ready and its separate token is configured.
+3. Start the dedicated development Bot in Docker Compose only after local Worker is ready and its separate token is configured.
 4. Verify playback, Worker API, D1 writes, and Bot-to-Worker sync using development resources only.
 5. Keep production Bot process, token, data volume, and production D1 untouched.
 

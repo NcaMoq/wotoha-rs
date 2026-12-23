@@ -9,7 +9,7 @@ The resolver checks these paths in order:
 1. Absolute path from WOTOHA_YTDLP_PATH, if explicitly configured.
 2. /wotoha/tools/yt-dlp when its SHA-256 sidecar verifies.
 3. The immutable image fallback at /app/tools/yt-dlp-fallback.
-4. The legacy native path when present during migration.
+4. The compatibility fallback at /opt/wotoha/bin/yt-dlp when present.
 
 A missing or invalid managed sidecar rejects that override and uses the image fallback. The container image does not update itself.
 

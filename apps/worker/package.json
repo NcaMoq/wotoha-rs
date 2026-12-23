@@ -12,7 +12,6 @@
     "preflight:production": "npm run build:web && node scripts/deploy-preflight.mjs production && wrangler deploy --dry-run --config wrangler.production.toml",
     "deploy:production": "npm run build:web && node scripts/deploy-preflight.mjs production --require-secrets && wrangler deploy --config wrangler.production.toml --secrets-file .secrets.production",
     "recap:publish": "node scripts/publish-recap.mjs",
-    "bot:local": "node scripts/run-local-bot.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs"
   },
