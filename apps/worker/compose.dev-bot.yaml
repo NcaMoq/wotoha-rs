@@ -25,6 +25,7 @@ services:
     environment:
       DISCORD_TOKEN: ${LOCAL_DISCORD_BOT_TOKEN:?set LOCAL_DISCORD_BOT_TOKEN in .local-bot.env}
       WOTOHA_DATA_DIR: /data
+      WOTOHA_TELEMETRY_ENABLED: "true"
       WOTOHA_LOG_DIR: /data/logs
       WOTOHA_RECONNECT_STATE_FILE: /data/reconnect.json
       WOTOHA_CLOUDFLARE_URL: http://127.0.0.1:8787

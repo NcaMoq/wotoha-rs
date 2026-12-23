@@ -17,8 +17,8 @@ flowchart LR
     Worker -->|"room binding"| Room
     Worker -->|"durable web data"| ProdD1
     ProdBot <-->|"outbound WebSocket bridge"| Room
-    ProdBot -->|"telemetry batch and Recap"| Worker
-    ProdBot -->|"local durable events"| ProdSQLite
+    ProdBot -.->|"telemetry when WOTOHA_TELEMETRY_ENABLED=true"| ProdSQLite
+    ProdBot -.->|"telemetry sync when bridge is enabled"| Worker
   end
 
   subgraph Development["Development"]
@@ -32,7 +32,8 @@ flowchart LR
     DevWorker --> DevRoom
     DevWorker --> DevD1
     DevBot <-->|"localhost bridge"| DevRoom
-    DevBot --> DevSQLite
+    DevBot -.->|"telemetry enabled in development Compose"| DevSQLite
+    DevBot -.->|"telemetry sync"| DevWorker
   end
 
   Discord["Discord Gateway, OAuth, and Voice"]
@@ -50,7 +51,7 @@ Production and development use separate Worker configuration, D1, Durable Object
 | Data | Authority or durable location | Purpose |
 | --- | --- | --- |
 | Current playback, queue, and voice occupancy | Rust Bot memory | Live playback control |
-| Playback events, retry state, and Recap input | Bot-side SQLite | Telemetry collection, Outbox retry, on-prem Recap generation |
+| Playback and per-listener records, retry state, and Recap input | Bot-side SQLite when telemetry is enabled | Telemetry collection, Outbox retry, on-prem Recap generation |
 | Synced history, Recap documents, Likes, guild settings, and Worker records | D1 for that environment | Web API persistence and retrieval |
 | Live room snapshot and command relay | GuildRoom Durable Object | Browser state updates and Bot command routing |
 | Web interface | Astro static build served by Worker Static Assets | Same-origin production UI and API |
@@ -69,8 +70,10 @@ Browser WebSockets receive room state. Playback commands use the HTTP API. Exter
 
 ## Telemetry and Recap path
 
-1. Rust playback lifecycle events are collected outside the audio processing loop and persisted in Bot-side SQLite.
-2. The Bot sync worker sends bounded batches to the environment's Worker endpoint.
+Playback telemetry is disabled by default. Set `WOTOHA_TELEMETRY_ENABLED=true` in the Bot environment to record playback and per-listener data. Valid Cloudflare bridge settings also sync telemetry; the live room bridge works independently. The development Compose file enables telemetry for its isolated Bot. See [Privacy](../PRIVACY.md) for what the Bot processes and records.
+
+1. When enabled, Rust playback lifecycle events are collected outside the audio processing loop and persisted in Bot-side SQLite.
+2. When Cloudflare bridge settings are also valid, the Bot sync worker sends bounded batches to the environment's Worker endpoint. The live guild state and remote command bridge works independently of telemetry.
 3. The Worker idempotently records playback and listening data in that environment's D1.
 4. The on-prem Recap process generates Recap data from Bot-side SQLite and publishes the result through the Worker API.
 

@@ -31,57 +31,109 @@ use wotoha_telemetry::{
 
 const CLOUDFLARE_USER_AGENT: &str = concat!("wotoha-rs/", env!("CARGO_PKG_VERSION"));
 
+#[derive(Clone)]
+struct BridgeConfig {
+    endpoint: String,
+    token: String,
+}
+
+struct SyncConfig {
+    database: std::path::PathBuf,
+    endpoint: String,
+    token: String,
+    target: String,
+    acknowledge: bool,
+}
+
+enum BridgeSetup {
+    NotConfigured,
+    InvalidConfiguration,
+    Configured {
+        bridge: BridgeConfig,
+        sync: Option<SyncConfig>,
+    },
+}
+
 pub fn spawn_if_configured<P: PlaybackService, R: VoiceGatewayRuntime>(
     control: ControlService<P>,
     gateway: DiscordGateway<P, R>,
     cache: Arc<Cache>,
     state_updates: broadcast::Receiver<GuildKey>,
+    telemetry_enabled: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let endpoint = std::env::var("WOTOHA_CLOUDFLARE_URL").ok();
     let token = std::env::var("WOTOHA_CLOUDFLARE_BOT_TOKEN").ok();
-    match (endpoint, token) {
-        (Some(endpoint), Some(token)) if !endpoint.trim().is_empty() && token.len() >= 32 => {
+    let database = std::env::var_os("WOTOHA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/wotoha"))
+        .join("telemetry.sqlite3");
+    let target = std::env::var("WOTOHA_CLOUDFLARE_SYNC_TARGET")
+        .unwrap_or_else(|_| "cloudflare-primary".to_owned());
+    let acknowledge = std::env::var("WOTOHA_CLOUDFLARE_ACK_OUTBOX")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    match bridge_setup(
+        telemetry_enabled,
+        endpoint,
+        token,
+        database,
+        target,
+        acknowledge,
+    ) {
+        BridgeSetup::Configured { bridge, sync } => {
             info!("Cloudflare backend bridge enabled");
             Some(tokio::spawn(async move {
-                let database = std::env::var_os("WOTOHA_DATA_DIR")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from("/wotoha"))
-                    .join("telemetry.sqlite3");
-                let target = std::env::var("WOTOHA_CLOUDFLARE_SYNC_TARGET")
-                    .unwrap_or_else(|_| "cloudflare-primary".to_owned());
-                let acknowledge = std::env::var("WOTOHA_CLOUDFLARE_ACK_OUTBOX")
-                    .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
-                tokio::join!(
-                    run(
-                        control,
-                        gateway,
-                        cache,
-                        endpoint.clone(),
-                        token.clone(),
-                        state_updates
-                    ),
-                    run_sync(database, endpoint, token, target, acknowledge),
+                let live_bridge = run(
+                    control,
+                    gateway,
+                    cache,
+                    bridge.endpoint.clone(),
+                    bridge.token.clone(),
+                    state_updates,
                 );
+                if let Some(sync) = sync {
+                    tokio::join!(live_bridge, run_sync(sync));
+                } else {
+                    live_bridge.await;
+                }
             }))
         }
-        (None, None) => {
+        BridgeSetup::NotConfigured => {
             info!("Cloudflare backend bridge disabled; endpoint is not configured");
             None
         }
-        _ => {
+        BridgeSetup::InvalidConfiguration => {
             warn!("Cloudflare backend bridge disabled; endpoint or token configuration is invalid");
             None
         }
     }
 }
 
-async fn run_sync(
+fn bridge_setup(
+    telemetry_enabled: bool,
+    endpoint: Option<String>,
+    token: Option<String>,
     database: std::path::PathBuf,
-    endpoint: String,
-    token: String,
     target: String,
     acknowledge: bool,
-) {
+) -> BridgeSetup {
+    match (endpoint, token) {
+        (Some(endpoint), Some(token)) if !endpoint.trim().is_empty() && token.len() >= 32 => {
+            let bridge = BridgeConfig { endpoint, token };
+            let sync = telemetry_enabled.then(|| SyncConfig {
+                database,
+                endpoint: bridge.endpoint.clone(),
+                token: bridge.token.clone(),
+                target,
+                acknowledge,
+            });
+            BridgeSetup::Configured { bridge, sync }
+        }
+        (None, None) => BridgeSetup::NotConfigured,
+        _ => BridgeSetup::InvalidConfiguration,
+    }
+}
+
+async fn run_sync(config: SyncConfig) {
     let client = match reqwest::Client::builder()
         .user_agent(CLOUDFLARE_USER_AGENT)
         .timeout(Duration::from_secs(30))
@@ -95,11 +147,11 @@ async fn run_sync(
     };
     let url = format!(
         "{}/internal/telemetry/batch",
-        endpoint.trim_end_matches('/')
+        config.endpoint.trim_end_matches('/')
     );
     loop {
-        let path = database.clone();
-        let sync_target = target.clone();
+        let path = config.database.clone();
+        let sync_target = config.target.clone();
         let now = unix_ms_now();
         let pending = match tokio::task::spawn_blocking(move || {
             outbox_batch_for_target(path, &sync_target, 25, now)
@@ -120,11 +172,11 @@ async fn run_sync(
         let blocked = send_outbox_batches(
             &client,
             &url,
-            &token,
-            &database,
-            &target,
+            &config.token,
+            &config.database,
+            &config.target,
             pending,
-            acknowledge,
+            config.acknowledge,
         )
         .await;
         if blocked {
@@ -633,4 +685,62 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     socket.send(Message::Text(value.to_string().into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BridgeSetup, bridge_setup};
+
+    #[test]
+    fn telemetry_disabled_skips_sync_even_with_cloudflare_configured() {
+        let setup = bridge_setup(
+            false,
+            Some("http://127.0.0.1:8787".to_owned()),
+            Some("x".repeat(32)),
+            "telemetry.sqlite3".into(),
+            "local-dev".to_owned(),
+            false,
+        );
+
+        assert!(matches!(setup, BridgeSetup::Configured { sync: None, .. }));
+    }
+
+    #[test]
+    fn telemetry_enabled_without_cloudflare_configuration_skips_sync() {
+        let setup = bridge_setup(
+            true,
+            None,
+            None,
+            "telemetry.sqlite3".into(),
+            "local-dev".to_owned(),
+            false,
+        );
+
+        assert!(matches!(setup, BridgeSetup::NotConfigured));
+    }
+
+    #[test]
+    fn telemetry_enabled_with_cloudflare_configuration_starts_sync() {
+        let setup = bridge_setup(
+            true,
+            Some("http://127.0.0.1:8787".to_owned()),
+            Some("x".repeat(32)),
+            "telemetry.sqlite3".into(),
+            "local-dev".to_owned(),
+            true,
+        );
+
+        let BridgeSetup::Configured {
+            bridge,
+            sync: Some(sync),
+        } = setup
+        else {
+            panic!("valid enabled bridge setup should include telemetry sync");
+        };
+
+        assert_eq!(sync.endpoint, "http://127.0.0.1:8787");
+        assert_eq!(bridge.endpoint, "http://127.0.0.1:8787");
+        assert_eq!(sync.target, "local-dev");
+        assert!(sync.acknowledge);
+    }
 }

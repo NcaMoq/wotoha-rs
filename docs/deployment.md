@@ -20,10 +20,12 @@ Development never reads or writes production D1. Do not copy production data int
 
 The production Worker and production Bot use the production bridge credential. The development Bot uses its own Bot token and a different bridge credential, connects only to local Worker, and writes to its own data directory. Never run both processes with the same Discord Bot token.
 
+Bot playback telemetry is off by default. Set `WOTOHA_TELEMETRY_ENABLED=true` in the Bot's runtime environment to record playback and per-listener data. Cloudflare sync also requires valid bridge settings; the live room bridge remains available when telemetry is disabled. The development Bot Compose file enables telemetry for its isolated data volume. See [Privacy](../PRIVACY.md) for the data description.
+
 ## Data ownership
 
 - The Bot's in-memory session is authoritative for current playback, voice occupancy, and queue state.
-- Bot-side SQLite records playback telemetry, maintains retryable Outbox data, and supplies input for on-prem Recap generation.
+- When `WOTOHA_TELEMETRY_ENABLED=true`, Bot-side SQLite records playback and per-listener data, maintains retryable Outbox data, and supplies input for on-prem Recap generation. Telemetry is off by default; enabling it is an operator choice.
 - Production D1 is the web-facing store for synced playback/listening history, published Recaps, Likes, guild settings, and Worker-owned records.
 - Local D1 is isolated from production. Existing local data may include migrated history, so preserve it unless its contents have been reviewed and cleanup is explicitly requested. Use synthetic data for new tests.
 - D1 schema history is shared source code under crates/wotoha-telemetry/migrations/d1. Each environment applies those migrations to its own database.

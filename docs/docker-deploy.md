@@ -43,12 +43,18 @@ and media connections are outbound.
 
 ## Data and security
 
-The host data directory is mounted at `/wotoha` and stores Bot data, telemetry,
-reconnect state, cache, and optional tool overrides. Keep it across image
-upgrades. The container runs as UID 10001 with a read-only root filesystem,
+The host data directory is mounted at `/wotoha` and stores Bot data, optional
+telemetry, reconnect state, cache, and optional tool overrides. Keep it across
+image upgrades. The container runs as UID 10001 with a read-only root filesystem,
 dropped capabilities, and no-new-privileges. The Compose service sends logs to
 Docker's `json-file` driver and configures rotation with `max-size: 10m` and
 `max-file: "5"`. The Bot writes logs to stdout/stderr by default.
+
+Playback telemetry is off by default. To collect it, set
+`WOTOHA_TELEMETRY_ENABLED=true` in `runtime.env`; the Bot then creates or opens
+`telemetry.sqlite3` and records playback and per-listener data. Valid Cloudflare
+bridge settings also enable syncing those records to the configured Worker D1.
+See [Privacy](../PRIVACY.md) for the data description and limitations.
 
 ## Update and rollback
 

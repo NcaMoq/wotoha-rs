@@ -17,6 +17,7 @@ const DEFAULT_MAX_QUEUE_LEN: usize = 512;
 const DEFAULT_MAX_PENDING_ENQUEUES: usize = 64;
 const DEFAULT_AUTOMIX_ENABLED: bool = true;
 const DEFAULT_AUTOMIX_V2_SHADOW_ENABLED: bool = false;
+const DEFAULT_TELEMETRY_ENABLED: bool = false;
 const DEFAULT_AUTOMIX_CROSSFADE_SECONDS: f32 = 8.0;
 const DEFAULT_AUTOMIX_MAX_TEMPO_ADJUSTMENT: f32 = 0.06;
 const DEFAULT_AUTOMIX_MIN_BEAT_CONFIDENCE: f32 = 0.70;
@@ -30,6 +31,7 @@ const MAX_PLAYBACK_VOLUME: f32 = 2.0;
 #[derive(Clone, Debug)]
 pub struct BotConfig {
     pub discord_token: String,
+    pub telemetry_enabled: bool,
     pub logging: LogConfig,
     pub playback: PlaybackConfig,
 }
@@ -132,6 +134,8 @@ impl BotConfig {
 
     fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let discord_token = read_required_string(&get, "DISCORD_TOKEN")?;
+        let telemetry_enabled =
+            read_optional_bool(&get, "WOTOHA_TELEMETRY_ENABLED", DEFAULT_TELEMETRY_ENABLED)?;
         let log_dir = read_optional_string(&get, "WOTOHA_LOG_DIR", DEFAULT_LOG_DIR)?;
         let log_file = validate_log_file_name(read_optional_string(
             &get,
@@ -271,6 +275,7 @@ impl BotConfig {
 
         Ok(Self {
             discord_token,
+            telemetry_enabled,
             logging: LogConfig {
                 directory: PathBuf::from(log_dir),
                 file_name: log_file,
@@ -481,6 +486,7 @@ mod tests {
         let config = load_from(&[("DISCORD_TOKEN", "token")]).unwrap();
 
         assert_eq!(config.discord_token, "token");
+        assert!(!config.telemetry_enabled);
         assert_eq!(
             config.logging.directory,
             std::path::PathBuf::from("/wotoha/logs")
@@ -513,6 +519,7 @@ mod tests {
     fn reads_operational_environment_values() {
         let config = load_from(&[
             ("DISCORD_TOKEN", " token "),
+            ("WOTOHA_TELEMETRY_ENABLED", "true"),
             ("WOTOHA_LOG_DIR", "/var/log/wotoha"),
             ("WOTOHA_LOG_FILE", "runtime.log"),
             ("WOTOHA_LOG_FILE_ENABLED", "false"),
@@ -538,6 +545,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.discord_token, "token");
+        assert!(config.telemetry_enabled);
         assert_eq!(
             config.logging.directory,
             std::path::PathBuf::from("/var/log/wotoha")
@@ -561,6 +569,34 @@ mod tests {
         assert_eq!(config.playback.automix_planner_mode, AutoMixPlannerMode::V2);
         assert_eq!(config.playback.automix_beatmatch.min_beats, 8);
         assert_eq!(config.playback.automix_beatmatch.preferred_beats, 16);
+    }
+
+    #[test]
+    fn telemetry_can_be_explicitly_disabled() {
+        let config = load_from(&[
+            ("DISCORD_TOKEN", "token"),
+            ("WOTOHA_TELEMETRY_ENABLED", "false"),
+        ])
+        .unwrap();
+
+        assert!(!config.telemetry_enabled);
+    }
+
+    #[test]
+    fn rejects_invalid_telemetry_enabled_value() {
+        let error = load_from(&[
+            ("DISCORD_TOKEN", "token"),
+            ("WOTOHA_TELEMETRY_ENABLED", "sometimes"),
+        ])
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            ConfigError::InvalidBool {
+                name: "WOTOHA_TELEMETRY_ENABLED",
+                value
+            } if value == "sometimes"
+        ));
     }
 
     #[test]
