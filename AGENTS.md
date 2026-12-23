@@ -30,7 +30,7 @@ When documentation conflicts with implementation, verify the implementation and 
 - apps/worker: TypeScript Cloudflare Worker, OAuth/API, Static Assets, and GuildRoom Durable Object.
 - apps/web: Astro + SolidJS frontend.
 
-The Rust Bot owns live playback and voice state and runs in Docker Compose for both development and production. Bot-side SQLite stores telemetry and supports outbox retry and Recap generation. Worker D1 serves durable web data, including Likes. Durable Objects relay live room state and commands; they do not own audio playback state.
+The Rust Bot owns live playback and voice state and runs in Docker Compose for both development and production. Bot-side SQLite telemetry is off by default and is enabled with `WOTOHA_TELEMETRY_ENABLED=true`; when enabled it supports Outbox retry and Recap generation. Worker D1 serves durable web data, including Likes. Durable Objects relay live room state and commands; they do not own audio playback state.
 
 ## Environment and production safety
 

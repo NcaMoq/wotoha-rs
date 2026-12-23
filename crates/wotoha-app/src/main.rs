@@ -117,6 +117,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log_file = %config.logging.file_name,
         log_file_enabled = config.logging.file_enabled,
         log_ansi = config.logging.ansi,
+        telemetry_enabled = config.telemetry_enabled,
         default_volume = config.playback.default_volume,
         loudness_normalization_enabled = config.playback.loudness.enabled,
         loudness_target_lufs = config.playback.loudness.target_lufs,
@@ -134,16 +135,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/wotoha"))
         .join("telemetry.sqlite3");
-    let telemetry = match TelemetryRecorder::open(&telemetry_path) {
-        Ok(recorder) => {
-            info!(path = %telemetry_path.display(), "playback telemetry enabled");
-            Some(recorder)
-        }
-        Err(error) => {
-            tracing::warn!(path = %telemetry_path.display(), error = %error, "playback telemetry unavailable; continuing without telemetry");
-            None
-        }
-    };
+    let telemetry = open_telemetry(config.telemetry_enabled, &telemetry_path);
     let resolver_warmup = resolver.clone();
     let warmup_task = tokio::spawn(async move {
         append_debug_log("main: media provider warmup starting");
@@ -192,6 +184,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         handler.clone(),
         client.cache.clone(),
         state_updates,
+        config.telemetry_enabled,
     );
     let http = client.http.clone();
     let shard_manager = client.shard_manager.clone();
@@ -259,6 +252,24 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     drop(_log_guard);
     append_debug_log("main: client exited");
     Ok(())
+}
+
+fn open_telemetry(enabled: bool, path: &std::path::Path) -> Option<TelemetryRecorder> {
+    if !enabled {
+        info!("playback telemetry disabled");
+        return None;
+    }
+
+    match TelemetryRecorder::open(path) {
+        Ok(recorder) => {
+            info!(path = %path.display(), "playback telemetry enabled");
+            Some(recorder)
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error, "playback telemetry unavailable; continuing without telemetry");
+            None
+        }
+    }
 }
 
 const MAX_RUNTIME_LOG_BYTES: u64 = 10 * 1024 * 1024;
@@ -1101,6 +1112,7 @@ mod tests {
         automix::{AutoMixConfig, EqTransition, EqTransitionRole},
         config::{AutoMixPlannerMode, LoudnessConfig, PlaybackConfig},
     };
+    use wotoha_telemetry::{PlaybackStart, outbox_count};
 
     #[derive(Clone, Default)]
     struct MockPlayback {
@@ -1435,5 +1447,64 @@ mod tests {
 
         assert_eq!(*equalizer_transitions.lock().unwrap(), vec![transition]);
         assert_eq!(*cancelled_equalizers.lock().unwrap(), vec![transition.id]);
+    }
+
+    fn telemetry_test_directory() -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "wotoha-app-telemetry-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn disabled_telemetry_does_not_create_or_change_the_database() {
+        let directory = telemetry_test_directory();
+        let database = directory.join("telemetry.sqlite3");
+
+        assert!(super::open_telemetry(false, &database).is_none());
+        assert!(!database.exists());
+
+        let existing = b"existing telemetry data";
+        std::fs::write(&database, existing).unwrap();
+        assert!(super::open_telemetry(false, &database).is_none());
+        assert_eq!(std::fs::read(&database).unwrap(), existing);
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn enabled_telemetry_records_an_event() {
+        let directory = telemetry_test_directory();
+        let database = directory.join("telemetry.sqlite3");
+        let recorder = super::open_telemetry(true, &database).unwrap();
+        let playback_id = recorder.start(
+            PlaybackStart {
+                guild_id: "18446744073709551615".to_owned(),
+                source: "youtube".to_owned(),
+                source_id: Some("video-id".to_owned()),
+                request_source: None,
+                request_source_id: None,
+                request_url: None,
+                source_url: Some("https://www.youtube.com/watch?v=video-id".to_owned()),
+                title: Some("Test track".to_owned()),
+                artist: Some("Test artist".to_owned()),
+                artwork_url: None,
+                duration_ms: Some(100),
+                isrc: None,
+                requested_by: None,
+                enqueue_type: "manual".to_owned(),
+            },
+            Default::default(),
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        recorder.finish(&playback_id, "completed");
+        recorder.interrupt_all();
+        drop(recorder);
+
+        assert_eq!(outbox_count(&database).unwrap(), 1);
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
