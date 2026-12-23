@@ -1,11 +1,12 @@
-# Cloudflare production Worker. The account, workers.dev origin, and D1
-# database are provisioned. Set the production Discord application values.
+# Cloudflare production Worker. The custom domain, workers.dev fallback, and
+# D1 database are provisioned. Set the production Discord application values.
 name = "wotoha-web"
 main = "src/index.ts"
 account_id = "1443dbbf0f75d039fb8c92c3a6a70f8a"
 compatibility_date = "2026-12-09"
 compatibility_flags = ["web_socket_auto_reply_to_close"]
 workers_dev = true
+keep_vars = false
 
 [[routes]]
 pattern = "wotoha.ncamoq.com"

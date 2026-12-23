@@ -39,7 +39,7 @@ npm run dev:integrated
 
 ## Cloudflareへのデプロイ準備
 
-本番Worker名は `wotoha-web` です。ブラウザーのUI・API・OAuth callback・WebSocketは `https://wotoha.ncamoq.com` に集約します。Cloudflareが割り当てる `https://wotoha-web.ncamoqi.workers.dev` は確認・復旧用に維持します。カスタムドメインは `wrangler.production.toml` でWorker Custom Domainとして管理します。
+本番Worker名は `wotoha-web` です。ブラウザーのUI・API・OAuth callback・WebSocketは `https://wotoha.ncamoq.com` に集約します。Cloudflareが割り当てる `https://wotoha-web.ncamoqi.workers.dev` は確認・復旧用に維持し、ログイン開始時はcanonical domainへ転送します。OAuth state cookieとcallbackは同じhostを使います。カスタムドメインは `wrangler.production.toml` でWorker Custom Domainとして管理します。
 
 Astroの静的出力 `../web/dist` をWorker Static Assetsとしてbundleします。通常の静的ファイルはアセット配信へ任せ、`/api/*` と `/internal/*` だけWorker scriptを先に通します。Astroは静的生成のためCloudflare adapterを使いません。productionビルドで `PUBLIC_WOTOHA_API_URL` は設定しません。同じoriginのAPI URLをブラウザーが使用します。
 
@@ -69,7 +69,7 @@ npx wrangler d1 list
 
 1. 対象Cloudflareアカウントは `ncamoqi.workers.dev`、Account IDと `wrangler.production.toml` の `account_id` は確認済みです。公開URLは `https://wotoha.ncamoq.com`、復旧用の `workers.dev` URLは `https://wotoha-web.ncamoqi.workers.dev` です。
 2. `wotoha-production` D1をAPACに作成し、IDをWrangler設定へ反映済みです。D1 migration `0001`〜`0008` を適用済みです。ローカルD1を正本として、再生753件、聴取516件、Server Recap 7件、My Recap 22件、サーバー設定12件、お気に入り9件、guildプロフィール23件を移行しました。Discordセッションは移行していません。再生行と聴取行の参照整合性を確認済みです。
-3. `WEB_ORIGIN` と `DISCORD_REDIRECT_URI` は `https://wotoha.ncamoq.com` に設定します。Discord Developer Portalで `https://wotoha.ncamoq.com/api/auth/discord/callback` を使用するOAuth Applicationへ完全一致で登録してください。
+3. `WEB_ORIGIN` と `DISCORD_REDIRECT_URI` は `https://wotoha.ncamoq.com` に設定します。Discord Developer Portalで `https://wotoha.ncamoq.com/api/auth/discord/callback` を使用するOAuth Applicationへ完全一致で登録してください。WorkerはOAuth開始時のrequest hostからcallback URIを作るため、state cookieとDiscord callbackのhostが一致します。
 4. `.secrets.production` はGit管理外のローカル設定ファイルです。`INTERNAL_BOT_TOKEN`、`DISCORD_CLIENT_SECRET`、`SESSION_ENCRYPTION_KEY`、`DISCORD_BOT_TOKEN` を設定します。`SESSION_ENCRYPTION_KEY` は32-byte base64urlです。OAuth Application IDは `wrangler.production.toml` に設定します。自動deployでは同じ値をGitHubの `production` Environment secretsにも設定します。
 
 Cloudflare上でD1を作成し、ローカルD1の永続データを移行済みです。`.github/workflows/web-deploy.yml` がWeb/WorkerのCI/CDを行います。Pull Requestと `main` の対象ファイルへのpushでWorkerのtypecheck・テスト・Web buildを実行し、CI成功後の `main` pushでは本番D1 migrationを適用してWorkerをdeployします。GitHub Actionsの `production` Environmentには次のSecretsが必要です。

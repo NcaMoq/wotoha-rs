@@ -226,6 +226,53 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: npx wrangler deploy --config wrangler.production.toml --secrets-file .secrets.production
 
+      - name: Verify production OAuth callback origin
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          const canonicalOrigin = 'https://wotoha.ncamoq.com';
+          const fallbackOrigin = 'https://wotoha-web.ncamoqi.workers.dev';
+
+          async function inspectOAuthStart(origin) {
+            const response = await fetch(`${origin}/api/auth/discord`, {
+              redirect: 'manual',
+              cache: 'no-store',
+            });
+            const location = response.headers.get('location');
+            if (response.status !== 302 || !location) {
+              throw new Error(`Unexpected OAuth start response from ${origin}: HTTP ${response.status}`);
+            }
+            return new URL(location);
+          }
+
+          let verified = false;
+          let lastIssue = 'OAuth callback origin did not match the canonical host.';
+          for (let attempt = 0; attempt < 12; attempt += 1) {
+            try {
+              const authorization = await inspectOAuthStart(canonicalOrigin);
+              const callback = authorization.searchParams.get('redirect_uri');
+              const expectedCallback = `${canonicalOrigin}/api/auth/discord/callback`;
+              if (authorization.origin !== 'https://discord.com' || callback !== expectedCallback) {
+                throw new Error(`OAuth callback mismatch: ${callback ?? 'missing'}`);
+              }
+
+              const fallback = await inspectOAuthStart(fallbackOrigin);
+              if (`${fallback.origin}${fallback.pathname}` !== `${canonicalOrigin}/api/auth/discord`) {
+                throw new Error('The workers.dev sign-in URL did not redirect to the canonical domain.');
+              }
+
+              verified = true;
+              break;
+            } catch (error) {
+              lastIssue = error instanceof Error ? error.message : 'OAuth smoke check failed.';
+              if (attempt < 11) await new Promise((resolve) => setTimeout(resolve, 5000));
+            }
+          }
+
+          if (!verified) throw new Error(lastIssue);
+          console.log('Production OAuth callback and fallback origins verified.');
+          NODE
+
       - name: Remove temporary deployment secrets
         if: always()
         working-directory: apps/worker

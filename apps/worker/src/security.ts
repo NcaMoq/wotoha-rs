@@ -2,6 +2,11 @@ import type { Env, Session } from "./types";
 
 export const SESSION_COOKIE = "wotoha_session";
 export const OAUTH_STATE_COOKIE = "wotoha_oauth_state";
+const PRODUCTION_WEB_ORIGIN = "https://wotoha.ncamoq.com";
+const PRODUCTION_ALLOWED_ORIGINS = new Set([
+  PRODUCTION_WEB_ORIGIN,
+  "https://wotoha-web.ncamoqi.workers.dev",
+]);
 const DISCORD_API = "https://discord.com/api/v10";
 const DISCORD_TOKEN_URL = "https://discord.com/api/v10/oauth2/token";
 const SESSION_TTL_DEFAULT_SECONDS = 7 * 24 * 60 * 60;
@@ -55,6 +60,14 @@ export function isLocalDevelopment(env: Env): boolean {
 
 export function isAllowedWebOrigin(origin: string | null, env: Env, requestUrl: string): boolean {
   if (!origin) return false;
+  if (env.ENVIRONMENT === "production") {
+    try {
+      const requestOrigin = new URL(requestUrl).origin;
+      return origin === requestOrigin && PRODUCTION_ALLOWED_ORIGINS.has(requestOrigin);
+    } catch {
+      return false;
+    }
+  }
   const configured = env.WEB_ORIGIN ?? new URL(requestUrl).origin;
   if (origin === configured) return true;
   if (env.ENVIRONMENT !== "local") return false;
@@ -284,9 +297,10 @@ function oauthRedirectUri(request: Request, env: Env): string {
     const lanRedirect = new URL(env.DISCORD_LAN_REDIRECT_URI);
     if (new URL(request.url).hostname === lanRedirect.hostname) return lanRedirect.toString();
   }
-  if (env.DISCORD_REDIRECT_URI) return env.DISCORD_REDIRECT_URI;
   if (env.ENVIRONMENT === "local") return new URL("/api/auth/discord/callback", request.url).toString();
-  throw new HttpError(503, "oauth_not_configured");
+  const requestOrigin = new URL(request.url).origin;
+  if (!PRODUCTION_ALLOWED_ORIGINS.has(requestOrigin)) throw new HttpError(503, "oauth_not_configured");
+  return new URL("/api/auth/discord/callback", requestOrigin).toString();
 }
 
 function oauthWebOrigin(request: Request, env: Env): string {
@@ -300,11 +314,25 @@ function oauthWebOrigin(request: Request, env: Env): string {
       });
     if (matchingOrigin) return new URL(matchingOrigin).origin;
   }
+  if (env.ENVIRONMENT === "production") {
+    const requestOrigin = new URL(request.url).origin;
+    if (PRODUCTION_ALLOWED_ORIGINS.has(requestOrigin)) return requestOrigin;
+    throw new HttpError(503, "oauth_not_configured");
+  }
   return env.WEB_ORIGIN ?? new URL(request.url).origin;
 }
 
 export async function beginDiscordOAuth(request: Request, env: Env): Promise<Response> {
   if (!env.DISCORD_CLIENT_ID) throw new HttpError(503, "oauth_not_configured");
+  if (env.ENVIRONMENT === "production" && new URL(request.url).origin !== PRODUCTION_WEB_ORIGIN) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: new URL("/api/auth/discord", PRODUCTION_WEB_ORIGIN).toString(),
+        "Cache-Control": "no-store",
+      },
+    });
+  }
   const state = randomToken(24);
   const authorize = new URL("https://discord.com/oauth2/authorize");
   authorize.searchParams.set("client_id", env.DISCORD_CLIENT_ID);
