@@ -4,6 +4,7 @@ import {
   clearSessionCookie,
   completeDiscordOAuth,
   constantTimeSecretEqual,
+  createActivitySessionToken,
   createDevelopmentSession,
   discordGuildsForSession,
   invalidateGuildMembershipCache,
@@ -13,6 +14,7 @@ import {
   randomToken,
   requireSession,
   resolveSession,
+  resolveActivitySession,
   setSessionCookie,
   verifyCsrf,
 } from "./security";
@@ -22,7 +24,30 @@ export { GuildRoom };
 
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
 const MAX_BODY_BYTES = 1_000_000;
+const MAX_ACTIVITY_ARTWORK_BYTES = 5 * 1024 * 1024;
 const DISCORD_PROFILE_TTL_MS = 15 * 60 * 1000;
+const DISCORD_API = "https://discord.com/api/v10";
+const ACTIVITY_ARTWORK_HOSTS = new Set([
+  "i.ytimg.com",
+  "img.youtube.com",
+  "pbs.twimg.com",
+  "cdn.discordapp.com",
+  "media.discordapp.net",
+  "nicovideo.cdn.nimg.jp",
+  "tn.smilevideo.jp",
+  "i.vimeocdn.com",
+  "static-cdn.jtvnw.net",
+  "i.scdn.co",
+]);
+const ACTIVITY_ARTWORK_HOST_SUFFIXES = ["sndcdn.com", "bcbits.com"];
+const ACTIVITY_ARTWORK_CONTENT_TYPES = new Set([
+  "image/avif",
+  "image/bmp",
+  "image/gif",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
 
 interface GuildMemberProfile {
   user_id: string;
@@ -55,6 +80,70 @@ function json(value: unknown, status = 200, headers?: HeadersInit): Response {
   const responseHeaders = new Headers(JSON_HEADERS);
   if (headers) new Headers(headers).forEach((value, key) => responseHeaders.set(key, value));
   return new Response(JSON.stringify(value), { status, headers: responseHeaders });
+}
+
+function parseActivityArtworkUrl(value: string): URL | null {
+  if (!value || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    const allowedHost = ACTIVITY_ARTWORK_HOSTS.has(host) || ACTIVITY_ARTWORK_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+    if (!allowedHost || url.protocol !== "https:" || url.port || url.username || url.password) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+async function activityArtwork(request: Request): Promise<Response> {
+  if (request.method !== "GET") return new Response(null, { status: 405, headers: { Allow: "GET" } });
+  const source = new URL(request.url).searchParams.get("url");
+  const target = source ? parseActivityArtworkUrl(source) : null;
+  if (!target) return new Response(null, { status: 400 });
+
+  try {
+    const upstream = await fetch(target, {
+      headers: { Accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!upstream.ok || upstream.status >= 300) return new Response(null, { status: 404 });
+    const contentType = upstream.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    if (!ACTIVITY_ARTWORK_CONTENT_TYPES.has(contentType)) return new Response(null, { status: 415 });
+    const declaredLength = Number(upstream.headers.get("Content-Length"));
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_ACTIVITY_ARTWORK_BYTES) return new Response(null, { status: 413 });
+    if (!upstream.body) return new Response(null, { status: 404 });
+
+    const reader = upstream.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_ACTIVITY_ARTWORK_BYTES) {
+        await reader.cancel();
+        return new Response(null, { status: 413 });
+      }
+      chunks.push(value);
+    }
+
+    const body = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new Response(body, {
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control": "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  } catch {
+    return new Response(null, { status: 502 });
+  }
 }
 
 function discordAvatarUrl(guildId: string, userId: string, guildAvatar: string | null, userAvatar: string | null, discriminator: string | null): string {
@@ -242,6 +331,119 @@ function errorResponse(error: unknown): Response {
   if (error instanceof HttpError) return json({ error: { code: error.code } }, error.status);
   console.error("request failed", error instanceof Error ? error.name : "unknown");
   return json({ error: { code: "internal_error" } }, 500);
+}
+
+async function createActivitySession(request: Request, env: Env): Promise<Response> {
+  if (!env.DISCORD_CLIENT_ID || !env.DISCORD_CLIENT_SECRET || !env.DISCORD_BOT_TOKEN || !env.SESSION_ENCRYPTION_KEY) {
+    throw new HttpError(503, "activity_auth_not_configured");
+  }
+  if (!request.headers.get("Content-Type")?.toLowerCase().startsWith("application/json")) {
+    throw new HttpError(415, "content_type_required");
+  }
+  const payload = await readJson(request);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new HttpError(400, "invalid_activity_auth");
+  const body = payload as Record<string, unknown>;
+  const code = body.code;
+  const guildId = body.guild_id;
+  const channelId = body.channel_id;
+  const instanceId = body.instance_id;
+  if (
+    typeof code !== "string" || code.length < 1 || code.length > 2048 ||
+    typeof guildId !== "string" || !/^\d{1,20}$/u.test(guildId) ||
+    typeof channelId !== "string" || !/^\d{1,20}$/u.test(channelId) ||
+    typeof instanceId !== "string" || instanceId.length < 1 || instanceId.length > 256 ||
+    !/^[\w-]+$/u.test(instanceId)
+  ) throw new HttpError(400, "invalid_activity_context");
+
+  const tokenResponse = await fetch(`${DISCORD_API}/oauth2/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: env.DISCORD_CLIENT_ID,
+      client_secret: env.DISCORD_CLIENT_SECRET,
+      grant_type: "authorization_code",
+      code,
+    }),
+  });
+  if (!tokenResponse.ok) throw new HttpError(401, "activity_authorization_failed");
+  const tokenBody = await tokenResponse.json<{
+    access_token?: unknown;
+    token_type?: unknown;
+    scope?: unknown;
+  }>();
+  if (
+    typeof tokenBody.access_token !== "string" || tokenBody.access_token.length > 4096 ||
+    typeof tokenBody.scope !== "string" || !tokenBody.scope.split(" ").includes("identify")
+  ) throw new HttpError(502, "activity_authorization_invalid");
+
+  const userResponse = await fetch(`${DISCORD_API}/users/@me`, {
+    headers: { Authorization: `Bearer ${tokenBody.access_token}` },
+  });
+  if (!userResponse.ok) throw new HttpError(502, "activity_identity_unavailable");
+  const user = await userResponse.json<DiscordUserResponse & { global_name?: unknown }>();
+  if (
+    typeof user.id !== "string" || !/^\d{1,20}$/u.test(user.id) ||
+    typeof user.username !== "string" || user.username.length < 1 || user.username.length > 128 ||
+    (user.avatar !== null && user.avatar !== undefined && typeof user.avatar !== "string")
+  ) throw new HttpError(502, "activity_identity_invalid");
+
+  const instanceResponse = await fetch(
+    `${DISCORD_API}/applications/${encodeURIComponent(env.DISCORD_CLIENT_ID)}/activity-instances/${encodeURIComponent(instanceId)}`,
+    { headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` } },
+  );
+  if (instanceResponse.status === 404) throw new HttpError(403, "activity_instance_not_found");
+  if (!instanceResponse.ok) throw new HttpError(502, "activity_instance_unavailable");
+  const instance = await instanceResponse.json<{
+    application_id?: unknown;
+    instance_id?: unknown;
+    location?: { kind?: unknown; guild_id?: unknown; channel_id?: unknown };
+    users?: unknown;
+  }>();
+  if (
+    instance.application_id !== env.DISCORD_CLIENT_ID || instance.instance_id !== instanceId ||
+    instance.location?.kind !== "gc" || instance.location.guild_id !== guildId ||
+    instance.location.channel_id !== channelId || !Array.isArray(instance.users) ||
+    !instance.users.includes(user.id)
+  ) throw new HttpError(403, "activity_instance_forbidden");
+
+  const installedGuild = await env.DB.prepare(
+    "SELECT guild_id FROM guild_settings WHERE guild_id = ?1 AND bot_installed = 1",
+  ).bind(guildId).first<{ guild_id: string }>();
+  if (!installedGuild) throw new HttpError(404, "guild_not_found");
+
+  let guild = { id: guildId, name: "サーバー", icon: null as string | null };
+  try {
+    const guildResponse = await fetch(`${DISCORD_API}/guilds/${guildId}`, {
+      headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` },
+    });
+    if (guildResponse.ok) {
+      const details = await guildResponse.json<{ id?: unknown; name?: unknown; icon?: unknown }>();
+      if (details.id === guildId && typeof details.name === "string") {
+        guild = { id: guildId, name: details.name.slice(0, 128), icon: typeof details.icon === "string" ? details.icon : null };
+      }
+    }
+  } catch {
+    // The Activity can still open with a generic guild label if Discord's guild endpoint is transiently unavailable.
+  }
+
+  const username = typeof user.global_name === "string" && user.global_name.length > 0
+    ? user.global_name.slice(0, 128)
+    : user.username;
+  const avatar = typeof user.avatar === "string" ? user.avatar : null;
+  const session = await createActivitySessionToken(env, {
+    userId: user.id,
+    username,
+    avatar,
+    guildId,
+    channelId,
+    instanceId,
+  });
+  return json({
+    activity_token: session.token,
+    expires_at_ms: session.expiresAtMs,
+    user: { id: user.id, username, avatar },
+    guild,
+  });
 }
 
 async function readJson(request: Request): Promise<unknown> {
@@ -607,6 +809,14 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const path = url.pathname;
   if (request.method === "OPTIONS") return new Response(null, { status: 204 });
 
+  if (path === "/api/artwork") return activityArtwork(request);
+
+  if (path === "/api/activity/config" && request.method === "GET") {
+    if (!env.DISCORD_CLIENT_ID) throw new HttpError(503, "activity_auth_not_configured");
+    return json({ client_id: env.DISCORD_CLIENT_ID });
+  }
+  if (path === "/api/activity/session" && request.method === "POST") return createActivitySession(request, env);
+
   if (path === "/api/auth/discord" && request.method === "GET") return beginDiscordOAuth(request, env);
   if (path === "/api/auth/discord/callback" && request.method === "GET") return completeDiscordOAuth(request, env);
   if (path === "/api/auth/dev" && request.method === "POST") {
@@ -764,7 +974,47 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
   if (path.startsWith("/api/guilds/")) {
     const guildId = guildIdFrom(path);
-    const { session, isManager } = await requireGuildAccess(request, env, guildId);
+    const activitySession = await resolveActivitySession(request, env);
+    let session: Awaited<ReturnType<typeof resolveSession>>;
+    let isManager: boolean;
+    if (activitySession) {
+      if (activitySession.guildId !== guildId) throw new HttpError(403, "activity_guild_forbidden");
+      const activityReadPaths = new Set([
+        `/api/guilds/${guildId}`,
+        `/api/guilds/${guildId}/playback`,
+        `/api/guilds/${guildId}/queue`,
+        `/api/guilds/${guildId}/room-profiles`,
+      ]);
+      const activityWritePaths = new Set([
+        `/api/guilds/${guildId}/queue`,
+        `/api/guilds/${guildId}/playback/skip`,
+        `/api/guilds/${guildId}/playback/loop`,
+        `/api/guilds/${guildId}/playback/shuffle`,
+      ]);
+      const activityOperationAllowed = request.method === "GET"
+        ? activityReadPaths.has(path)
+        : request.method === "POST" && activityWritePaths.has(path);
+      if (!activityOperationAllowed) {
+        throw new HttpError(403, "activity_operation_forbidden");
+      }
+      const installed = await env.DB.prepare(
+        "SELECT guild_id FROM guild_settings WHERE guild_id = ?1 AND bot_installed = 1",
+      ).bind(guildId).first<{ guild_id: string }>();
+      if (!installed) throw new HttpError(404, "guild_not_found");
+      session = null;
+      isManager = false;
+    } else {
+      const access = await requireGuildAccess(request, env, guildId);
+      session = access.session;
+      isManager = access.isManager;
+    }
+    const actorUserId = activitySession?.userId ?? session?.userId;
+    if (!actorUserId) throw new HttpError(401, "unauthorized");
+    const verifyGuildCsrf = async () => {
+      if (activitySession) return;
+      if (!session) throw new HttpError(401, "unauthorized");
+      await verifyCsrf(request, env, session);
+    };
     if (path === `/api/guilds/${guildId}/room-profiles` && request.method === "GET") {
       const requestedIds = url.searchParams.getAll("user_id");
       if (requestedIds.length > 100 || requestedIds.some((userId) => !/^\d{1,20}$/u.test(userId))) {
@@ -800,30 +1050,30 @@ async function handle(request: Request, env: Env): Promise<Response> {
       return json({ queue: (value as { queue?: unknown }).queue ?? [], queue_count: (value as { queue_count?: unknown }).queue_count ?? 0, state: (value as { state?: unknown }).state ?? "offline" });
     }
     if (path === `/api/guilds/${guildId}/queue` && request.method === "POST") {
-      await verifyCsrf(request, env, session);
+      await verifyGuildCsrf();
       const body = await readJson(request) as { url?: unknown; command_id?: unknown; process_epoch?: unknown; revision?: unknown };
       if (typeof body.url !== "string" || body.url.length < 1 || body.url.length > 2048 || !/^https?:\/\//iu.test(body.url)) throw new HttpError(400, "invalid_url");
-      return sendRoomCommand(env, guildId, { type: "enqueue", command_id: body.command_id, user_id: session.userId, url: body.url, process_epoch: body.process_epoch, revision: body.revision });
+      return sendRoomCommand(env, guildId, { type: "enqueue", command_id: body.command_id, user_id: actorUserId, url: body.url, process_epoch: body.process_epoch, revision: body.revision });
     }
     if (path === `/api/guilds/${guildId}/playback/skip` && request.method === "POST") {
-      await verifyCsrf(request, env, session);
+      await verifyGuildCsrf();
       const body = await readJson(request) as Record<string, unknown>;
-      return sendRoomCommand(env, guildId, { type: "skip", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+      return sendRoomCommand(env, guildId, { type: "skip", command_id: body.command_id, user_id: actorUserId, process_epoch: body.process_epoch, revision: body.revision });
     }
     if (path === `/api/guilds/${guildId}/playback/stop` && request.method === "POST") {
-      await verifyCsrf(request, env, session);
+      await verifyGuildCsrf();
       const body = await readJson(request) as Record<string, unknown>;
-      return sendRoomCommand(env, guildId, { type: "stop", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+      return sendRoomCommand(env, guildId, { type: "stop", command_id: body.command_id, user_id: actorUserId, process_epoch: body.process_epoch, revision: body.revision });
     }
     if (path === `/api/guilds/${guildId}/playback/loop` && request.method === "POST") {
-      await verifyCsrf(request, env, session);
+      await verifyGuildCsrf();
       const body = await readJson(request) as Record<string, unknown>;
-      return sendRoomCommand(env, guildId, { type: "toggle_loop", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+      return sendRoomCommand(env, guildId, { type: "toggle_loop", command_id: body.command_id, user_id: actorUserId, process_epoch: body.process_epoch, revision: body.revision });
     }
     if (path === `/api/guilds/${guildId}/playback/shuffle` && request.method === "POST") {
-      await verifyCsrf(request, env, session);
+      await verifyGuildCsrf();
       const body = await readJson(request) as Record<string, unknown>;
-      return sendRoomCommand(env, guildId, { type: "toggle_shuffle", command_id: body.command_id, user_id: session.userId, process_epoch: body.process_epoch, revision: body.revision });
+      return sendRoomCommand(env, guildId, { type: "toggle_shuffle", command_id: body.command_id, user_id: actorUserId, process_epoch: body.process_epoch, revision: body.revision });
     }
     if (path === `/api/guilds/${guildId}/history` && request.method === "GET") {
       const limitRaw = Number(url.searchParams.get("limit") ?? 50);
@@ -965,7 +1215,7 @@ export default {
     if (isAllowedWebOrigin(origin, env, request.url)) {
       headers.set("Access-Control-Allow-Origin", origin!);
       headers.set("Access-Control-Allow-Credentials", "true");
-      headers.set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token");
+      headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token");
       headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
       headers.append("Vary", "Origin");
     }

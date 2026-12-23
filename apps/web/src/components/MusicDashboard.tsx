@@ -255,12 +255,12 @@ function favoriteMatches(track: MusicTrack, favorite: FavoriteRecord) {
 function errorMessage(error: unknown) {
   if (!(error instanceof ApiError)) return "Couldn't connect to Wotoha.";
   switch (error.code) {
-    case "bot_offline": return "Bot is offline.";
+    case "bot_offline": return "音葉に接続できません。";
     case "voice_channel_required": return "VCに参加してからURLを追加してください。";
-    case "bot_in_another_voice": return "音楽Botは別のVCで再生中です。";
-    case "voice_join_failed": return "BotがVCに参加できませんでした。チャンネルの権限を確認してください。";
+    case "bot_in_another_voice": return "音葉は別のVCで再生中です。";
+    case "voice_join_failed": return "音葉がVCに参加できませんでした。チャンネルの権限を確認してください。";
     case "stale_revision": return "Room changed. Try again.";
-    case "command_uncertain": return "No response from bot.";
+    case "command_uncertain": return "追加結果を確認できませんでした。キューを確認してください。";
     case "no_track_playing": return "Nothing is playing.";
     case "source_url_unavailable": return "Source URL unavailable.";
     case "room_state_unavailable": return "Room is unavailable.";
@@ -697,7 +697,7 @@ function TrackArtworkCard(props: {
           onClick={() => void addTrack()}
           aria-label={addedToQueue() ? `${props.track.title} added to queue` : `Add ${props.track.title} by ${props.track.artist} to queue`}
           aria-pressed={addedToQueue()}
-          title={error() || (!sourceUrl() ? "No reusable source URL is available" : props.canQueue === false ? "Bot is not connected to this server" : undefined)}
+          title={error() || (!sourceUrl() ? "No reusable source URL is available" : props.canQueue === false ? "音葉はこのサーバーに接続していません" : undefined)}
         >
           <Show when={addedToQueue()} fallback={queueing() ? <span aria-hidden="true">…</span> : <Plus size={15} />}>
             <Check size={17} />
@@ -1444,7 +1444,7 @@ export default function MusicDashboard(props: { initialSection?: Section }) {
       return 0;
     });
     if (candidateGuilds.length === 0) {
-      setHomeQueueUrlError("音楽Botを利用できるサーバーがありません。");
+      setHomeQueueUrlError("音葉を利用できるサーバーがありません。");
       return;
     }
     if (rawUrl.length > 2048) {
@@ -1496,11 +1496,11 @@ export default function MusicDashboard(props: { initialSection?: Section }) {
               continue;
             }
             if (error.code === "bot_in_another_voice") {
-              setHomeQueueUrlError("音楽Botは別のVCで再生中です。");
+              setHomeQueueUrlError("音葉は別のVCで再生中です。");
               return;
             }
             if (error.code === "voice_join_failed") {
-              setHomeQueueUrlError("BotがVCに参加できませんでした。チャンネルの権限を確認してください。");
+              setHomeQueueUrlError("音葉がVCに参加できませんでした。チャンネルの権限を確認してください。");
               return;
             }
             if (error.code === "command_uncertain") {
@@ -1949,7 +1949,7 @@ export default function MusicDashboard(props: { initialSection?: Section }) {
           </div>
           <div class="server-list-items">
             <Show when={servers().length > 0} fallback={
-              <Show when={loading()} fallback={<div class="library-empty">No bot-enabled servers are available.</div>}>
+              <Show when={loading()} fallback={<div class="library-empty">音葉が利用できるサーバーがありません。</div>}>
                 <div class="server-list-loading" role="status" aria-label="サーバーを読み込み中">
                   <For each={[0, 1, 2, 3]}>{() => (
                     <div class="server-item-skeleton" aria-hidden="true">
@@ -2018,7 +2018,7 @@ export default function MusicDashboard(props: { initialSection?: Section }) {
               <div class="home-replay-copy">
                 <h1 class="home-replay-title" id="home-replay-title">{homeRecap() ? <>{new Date(homeRecap()!.period_start_ms).getUTCFullYear()}<br /><span>Replay</span></> : <>Music<br /><span>Room</span></>}</h1>
                 <Show when={!homeRecap()}>
-                  <p>Connect a bot-enabled Discord server to get started.</p>
+                  <p>音葉をサーバーに追加して始めましょう。</p>
                 </Show>
               </div>
               <button
@@ -2327,7 +2327,7 @@ export default function MusicDashboard(props: { initialSection?: Section }) {
         </div>
         <div class="player-track">
           <Artwork art={selectedTrack().art} label={selectedTrack().album} imageUrl={selectedTrack().artworkUrl} />
-          <div class="player-track-copy"><strong>{selectedTrack().title}</strong><span>{homeConnected() ? selectedTrack().artist : homeServer() ? "Bot disconnected" : selectedTrack().artist}</span></div>
+          <div class="player-track-copy"><strong>{selectedTrack().title}</strong><span>{homeConnected() ? selectedTrack().artist : homeServer() ? "未接続" : selectedTrack().artist}</span></div>
           <div class="progress-row">
             <div class="progress-track" role="progressbar" aria-label="Playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={progress()} aria-valuetext={`${Math.round(progress())}% played`}>
               <span class="progress-fill" style={{ width: `${progress()}%` }} />

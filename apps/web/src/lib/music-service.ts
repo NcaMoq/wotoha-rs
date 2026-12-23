@@ -109,6 +109,19 @@ export interface RoomUserProfile {
   avatar_url?: string | null;
 }
 
+export interface ActivityAuthContext {
+  guild_id: string;
+  channel_id: string;
+  instance_id: string;
+}
+
+export interface ActivityAuthSession {
+  activity_token: string;
+  expires_at_ms: number;
+  user: CurrentUser;
+  guild: DiscordGuild;
+}
+
 export interface RecapTrack {
   title: string | null;
   artist: string | null;
@@ -261,12 +274,31 @@ export async function getCurrentUser(): Promise<{ user: CurrentUser; csrfToken: 
   return { user: result.user, csrfToken: result.csrf_token };
 }
 
+export async function getActivityClientId(): Promise<string> {
+  const result = await request<{ client_id: string }>("/api/activity/config");
+  return result.client_id;
+}
+
+export async function createActivityAuthSession(code: string, context: ActivityAuthContext): Promise<ActivityAuthSession> {
+  return request<ActivityAuthSession>("/api/activity/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, ...context }),
+  });
+}
+
 export async function getGuilds(): Promise<DiscordGuild[]> {
   return (await request<{ guilds: DiscordGuild[] }>("/api/guilds")).guilds;
 }
 
 export async function getRoomSnapshot(guildId: string): Promise<MusicRoomSnapshot> {
   return request<MusicRoomSnapshot>(`/api/guilds/${encodeURIComponent(guildId)}`);
+}
+
+export async function getActivityRoomSnapshot(guildId: string, token: string): Promise<MusicRoomSnapshot> {
+  return request<MusicRoomSnapshot>(`/api/guilds/${encodeURIComponent(guildId)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
 }
 
 export async function getRoomProfiles(guildId: string, userIds: string[]): Promise<RoomUserProfile[]> {
@@ -276,6 +308,18 @@ export async function getRoomProfiles(guildId: string, userIds: string[]): Promi
   for (const userId of uniqueIds) query.append("user_id", userId);
   const result = await request<{ profiles: RoomUserProfile[] }>(
     `/api/guilds/${encodeURIComponent(guildId)}/room-profiles?${query.toString()}`,
+  );
+  return result.profiles;
+}
+
+export async function getActivityRoomProfiles(guildId: string, userIds: string[], token: string): Promise<RoomUserProfile[]> {
+  const query = new URLSearchParams();
+  const uniqueIds = [...new Set(userIds)].slice(0, 100);
+  if (uniqueIds.length === 0) return [];
+  for (const userId of uniqueIds) query.append("user_id", userId);
+  const result = await request<{ profiles: RoomUserProfile[] }>(
+    `/api/guilds/${encodeURIComponent(guildId)}/room-profiles?${query.toString()}`,
+    { headers: { Authorization: `Bearer ${token}` } },
   );
   return result.profiles;
 }
@@ -408,6 +452,42 @@ export const toggleLoop = (guildId: string, csrfToken: string, snapshot: MusicRo
 
 export const toggleShuffle = (guildId: string, csrfToken: string, snapshot: MusicRoomSnapshot) =>
   command("/api/guilds/:guildId/playback/shuffle", guildId, csrfToken, snapshot);
+
+async function activityCommand<T = unknown>(
+  path: string,
+  guildId: string,
+  token: string,
+  snapshot: MusicRoomSnapshot,
+  extra: Record<string, unknown> = {},
+): Promise<RoomCommandResult<T>> {
+  if (!snapshot.process_epoch || !Number.isSafeInteger(snapshot.revision)) {
+    throw new ApiError(409, "room_state_unavailable");
+  }
+  return request<RoomCommandResult<T>>(path.replace(":guildId", encodeURIComponent(guildId)), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      command_id: createCommandId(),
+      process_epoch: snapshot.process_epoch,
+      revision: snapshot.revision,
+      ...extra,
+    }),
+  });
+}
+
+export async function enqueueActivityTrack(guildId: string, token: string, snapshot: MusicRoomSnapshot, track: MusicTrack): Promise<void> {
+  if (!track.sourceUrl) return Promise.reject(new ApiError(400, "source_url_unavailable"));
+  await activityCommand("/api/guilds/:guildId/queue", guildId, token, snapshot, { url: track.sourceUrl });
+}
+
+export const skipActivityTrack = (guildId: string, token: string, snapshot: MusicRoomSnapshot) =>
+  activityCommand("/api/guilds/:guildId/playback/skip", guildId, token, snapshot);
+
+export const toggleActivityLoop = (guildId: string, token: string, snapshot: MusicRoomSnapshot) =>
+  activityCommand<{ enabled: boolean }>("/api/guilds/:guildId/playback/loop", guildId, token, snapshot);
+
+export const toggleActivityShuffle = (guildId: string, token: string, snapshot: MusicRoomSnapshot) =>
+  activityCommand("/api/guilds/:guildId/playback/shuffle", guildId, token, snapshot);
 
 export async function logout(csrfToken: string): Promise<void> {
   await request("/api/auth/logout", {

@@ -58,7 +58,7 @@ const QUEUE_PREVIEW_LIMIT: usize = 10;
 const MAX_RESTART_NOTIFICATIONS: usize = 64;
 const RESTART_NOTIFICATION_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_RESTART_SNAPSHOTS: usize = 128;
-const PLAYER_PANEL_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+const PLAYER_PANEL_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_secs(30);
 const PRESENCE_UPDATE_INTERVAL: Duration = Duration::from_secs(10);
 const SILENT_PLAY_ACK: &str = "\u{200B}";
@@ -148,6 +148,62 @@ struct PlayerPanelState {
     playback_id: Option<PlaybackId>,
     requester: UserKey,
     last_payload: Arc<tokio::sync::Mutex<String>>,
+}
+
+struct PlayerCardSendTiming {
+    guild_id: u64,
+    request_id: u64,
+    card_kind: &'static str,
+    started: Instant,
+    completed: bool,
+}
+
+impl PlayerCardSendTiming {
+    fn start(guild_id: GuildKey, request_id: TrackRequestId, card_kind: &'static str) -> Self {
+        info!(
+            guild_id = guild_id.get(),
+            request_id = request_id.get(),
+            card_kind,
+            phase = "discord_send_started",
+            "publishing player card"
+        );
+        Self {
+            guild_id: guild_id.get(),
+            request_id: request_id.get(),
+            card_kind,
+            started: Instant::now(),
+            completed: false,
+        }
+    }
+
+    fn finish(mut self, outcome: &'static str) -> u64 {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        self.completed = true;
+        info!(
+            guild_id = self.guild_id,
+            request_id = self.request_id,
+            card_kind = self.card_kind,
+            outcome,
+            discord_send_ms = elapsed_ms,
+            "player card Discord request finished"
+        );
+        elapsed_ms
+    }
+}
+
+impl Drop for PlayerCardSendTiming {
+    fn drop(&mut self) {
+        if !self.completed {
+            warn!(
+                guild_id = self.guild_id,
+                request_id = self.request_id,
+                card_kind = self.card_kind,
+                outcome = "cancelled",
+                discord_send_ms = self.started.elapsed().as_millis() as u64,
+                "player card Discord request was cancelled while pending"
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -551,14 +607,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         request: &TrackRequest,
         requested_by: UserKey,
     ) -> serenity::Result<()> {
-        let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        let existing_panels = self
-            .player_panels
-            .get(&guild_key)
-            .map(|panel| panel.value().clone());
-        let should_start_updates = existing_panels.is_none();
-        let mut panels = existing_panels.unwrap_or_else(GuildPlayerPanels::new);
         let snapshot = self
             .control
             .now_playing_snapshot(guild_key)
@@ -573,15 +621,36 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             Some(requested_by),
         );
         let last_payload = serde_json::to_string(&components).unwrap_or_default();
-        let message = command
+        let send_timing = PlayerCardSendTiming::start(guild_key, request.request_id, "current");
+        let message_result = command
             .create_followup(&ctx.http, player_panel_followup(components))
-            .await?;
+            .await;
+        let discord_send_ms = send_timing.finish(if message_result.is_ok() {
+            "success"
+        } else {
+            "error"
+        });
+        let message = match message_result {
+            Ok(message) => message,
+            Err(error) => {
+                let safe_error = sanitize_log_message(&error.to_string());
+                warn!(
+                    guild_id = guild_key.get(),
+                    request_id = request.request_id.get(),
+                    discord_send_ms,
+                    error = safe_error.as_str(),
+                    "Discord rejected or failed to send player card"
+                );
+                return Err(error);
+            }
+        };
         info!(
             guild_id = guild_key.get(),
             provider_id = request.provider_id.as_ref(),
             request_id = request.request_id.get(),
             message_id = message.id.get(),
-            "published player card"
+            discord_send_ms,
+            "Discord accepted player card"
         );
         let request_panel = PlayerPanelState {
             channel_id: message.channel_id,
@@ -591,9 +660,36 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             requester: requested_by,
             last_payload: Arc::new(tokio::sync::Mutex::new(last_payload)),
         };
+
+        // Never hold the guild-wide panel lock while waiting for Discord.
+        // A slow webhook response must not block other cards or the updater.
+        info!(
+            guild_id = guild_key.get(),
+            request_id = request.request_id.get(),
+            phase = "registry_lock_wait_started",
+            "registering player card"
+        );
+        let panel_lock_started = Instant::now();
+        let panel_lock = self.player_panel_lock(guild_key);
+        let _panel_guard = panel_lock.lock().await;
+        let panel_lock_wait_ms = panel_lock_started.elapsed().as_millis() as u64;
+        let existing_panels = self
+            .player_panels
+            .get(&guild_key)
+            .map(|panel| panel.value().clone());
+        let should_start_updates = existing_panels.is_none();
+        let mut panels = existing_panels.unwrap_or_else(GuildPlayerPanels::new);
         register_player_panel(&mut panels, request_panel);
         let update_generation = panels.update_generation.clone();
         self.player_panels.insert(guild_key, panels);
+        drop(_panel_guard);
+        info!(
+            guild_id = guild_key.get(),
+            request_id = request.request_id.get(),
+            discord_send_ms,
+            panel_lock_wait_ms,
+            "registered player card"
+        );
         if should_start_updates {
             self.start_player_panel_updates(ctx.clone(), guild_key, update_generation);
         }
@@ -608,14 +704,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         request: &TrackRequest,
         requested_by: UserKey,
     ) -> serenity::Result<()> {
-        let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        let existing_panels = self
-            .player_panels
-            .get(&guild_key)
-            .map(|panels| panels.value().clone());
-        let should_start_updates = existing_panels.is_none();
-        let mut panels = existing_panels.unwrap_or_else(GuildPlayerPanels::new);
         let snapshot = self
             .control
             .now_playing_snapshot(guild_key)
@@ -628,16 +716,55 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             Some(requested_by),
         );
         let last_payload = serde_json::to_string(&components).unwrap_or_default();
-        let message = command
+        let send_timing = PlayerCardSendTiming::start(guild_key, request.request_id, "queued");
+        let message_result = command
             .create_followup(&ctx.http, player_panel_followup(components))
-            .await?;
+            .await;
+        let discord_send_ms = send_timing.finish(if message_result.is_ok() {
+            "success"
+        } else {
+            "error"
+        });
+        let message = match message_result {
+            Ok(message) => message,
+            Err(error) => {
+                let safe_error = sanitize_log_message(&error.to_string());
+                warn!(
+                    guild_id = guild_key.get(),
+                    request_id = request.request_id.get(),
+                    discord_send_ms,
+                    error = safe_error.as_str(),
+                    "Discord rejected or failed to send queued track card"
+                );
+                return Err(error);
+            }
+        };
         info!(
             guild_id = guild_key.get(),
             provider_id = request.provider_id.as_ref(),
             request_id = request.request_id.get(),
             message_id = message.id.get(),
-            "published queued track card"
+            discord_send_ms,
+            "Discord accepted queued track card"
         );
+
+        // Serialize only the in-memory registry update, never the HTTP call.
+        info!(
+            guild_id = guild_key.get(),
+            request_id = request.request_id.get(),
+            phase = "registry_lock_wait_started",
+            "registering queued track card"
+        );
+        let panel_lock_started = Instant::now();
+        let panel_lock = self.player_panel_lock(guild_key);
+        let _panel_guard = panel_lock.lock().await;
+        let panel_lock_wait_ms = panel_lock_started.elapsed().as_millis() as u64;
+        let existing_panels = self
+            .player_panels
+            .get(&guild_key)
+            .map(|panels| panels.value().clone());
+        let should_start_updates = existing_panels.is_none();
+        let mut panels = existing_panels.unwrap_or_else(GuildPlayerPanels::new);
         register_player_panel(
             &mut panels,
             PlayerPanelState {
@@ -651,6 +778,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         );
         let update_generation = panels.update_generation.clone();
         self.player_panels.insert(guild_key, panels);
+        drop(_panel_guard);
+        info!(
+            guild_id = guild_key.get(),
+            request_id = request.request_id.get(),
+            discord_send_ms,
+            panel_lock_wait_ms,
+            "registered queued track card"
+        );
         if should_start_updates {
             self.start_player_panel_updates(ctx.clone(), guild_key, update_generation);
         }
@@ -777,11 +912,21 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         guild_key: GuildKey,
     ) -> PlayerPanelUpdateResult {
         let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        let panels = self
-            .player_panels
-            .get(&guild_key)
-            .map(|panel| panel.value().clone());
+        let panels = {
+            let lock_started = Instant::now();
+            let _panel_guard = panel_lock.lock().await;
+            let waited = lock_started.elapsed();
+            if waited >= Duration::from_millis(100) {
+                warn!(
+                    guild_id = guild_key.get(),
+                    panel_lock_wait_ms = waited.as_millis() as u64,
+                    "player panel updater waited for guild registry lock"
+                );
+            }
+            self.player_panels
+                .get(&guild_key)
+                .map(|panel| panel.value().clone())
+        };
         let Some(snapshot) = self.control.now_playing_snapshot(guild_key).await else {
             self.player_panel_skip_pending.remove(&guild_key);
             return PlayerPanelUpdateResult::NoPlayback;
@@ -811,13 +956,21 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             }
             live_request_ids.extend(queue.upcoming().iter().map(|track| track.request_id));
         }
-        if let Some(mut current) = self.player_panels.get_mut(&guild_key)
-            && Arc::ptr_eq(&current.update_generation, &panels.update_generation)
         {
-            retain_live_player_panels(&mut current, &live_request_ids);
+            let _panel_guard = panel_lock.lock().await;
+            if let Some(mut current) = self.player_panels.get_mut(&guild_key)
+                && Arc::ptr_eq(&current.update_generation, &panels.update_generation)
+            {
+                retain_live_player_panels(&mut current, &live_request_ids);
+            }
         }
 
-        let Some(panel) = player_panel_for_request(&panels, snapshot.request_id) else {
+        let panel = self
+            .player_panels
+            .get(&guild_key)
+            .filter(|current| Arc::ptr_eq(&current.update_generation, &panels.update_generation))
+            .and_then(|current| player_panel_for_request(&current, snapshot.request_id));
+        let Some(panel) = panel else {
             return PlayerPanelUpdateResult::Unchanged;
         };
         if panel.request_id != snapshot.request_id {

@@ -1,6 +1,6 @@
 ---
 import MusicDashboard from "../components/MusicDashboard";
-import "../styles/global.css";
+import globalStylesheet from "../styles/global.css?url";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/noto-sans-jp";
 
@@ -27,6 +27,7 @@ const { initialSection } = Astro.props;
     <meta name="twitter:image" content="/wotoha-icon.webp" />
     <link rel="icon" type="image/webp" href="/wotoha-icontransp.webp" sizes="256x256" />
     <link rel="apple-touch-icon" href="/wotoha-icon.webp" />
+    <link rel="stylesheet" href={globalStylesheet} />
     <title>音葉</title>
     <script is:inline>
       document.documentElement.dataset.theme = "light";

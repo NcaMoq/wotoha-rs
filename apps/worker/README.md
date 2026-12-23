@@ -101,6 +101,20 @@ curl -i -X POST http://127.0.0.1:8787/api/auth/dev \
 
 実OAuthを試す場合は Discord Developer Portal に `http://localhost:8787/api/auth/discord/callback` を登録し、`.dev.vars` に `DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`、32-byte base64url の `SESSION_ENCRYPTION_KEY` を設定します。OAuth scope は `identify guilds` のみです。`state` cookie、CSRF用トークン、HttpOnly/SameSite cookie、production時のSecure/`__Host-`属性を使います。アクセストークンは AES-GCM で暗号化し、refresh token は保存しません。セッションはアクセストークン期限を越えないため、期限後は再ログインが必要です。
 
+### Discord Activity
+
+`/activity/` はDiscord内で起動した場合に Embedded App SDK を使い、起動元のguild/channelへ直接接続します。Activity内ではWotohaのログイン画面を使いません。Discord `identify` scopeで本人を確定し、既存の許可があれば `prompt=none` で認証します。初回だけDiscordの許可画面が出る場合があります。本人IDを安全に記録するにはDiscordが認めたID情報が必要なので、初回許可なしを保証することはできません。
+
+設定:
+
+- Developer PortalのActivityを有効にし、OAuth2 RedirectsにDiscord公式手順どおり `https://127.0.0.1` を登録します。これはActivityのSDK内認証が使うplaceholderで、Workerの通常OAuth callbackとは別です。
+- `.dev.vars` またはCloudflare Worker secretsに、同じDiscord Applicationの `DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`、`DISCORD_BOT_TOKEN`、既存の32-byte base64url `SESSION_ENCRYPTION_KEY` を設定します。Application IDはWorkerの `DISCORD_CLIENT_ID` とDeveloper PortalのActivityで一致させます。
+- Activity URL Mappingは本番Web originを向けます。Activity page自体は `/activity/` です。
+- Activityのアートワーク画像はDiscordの外部通信制限に合わせ、許可した音楽サービスの画像CDNから `/api/artwork` 経由でWorkerが取得します。転送はラスター画像のみ、最大5 MiBです。外部画像ホストごとのDeveloper Portal URL Mappingは不要です。
+
+WorkerはDiscordから受け取った一時認証コードをサーバー側で交換し、Activityの実行instance・guild・channel・参加ユーザーをBot tokenで照合します。その後、ユーザーIDとguild IDを含むAES-GCM暗号化bearerを6時間発行します。トークンはブラウザメモリ上だけで使い、Discord access tokenやActivity tokenを保存・ログ出力しません。Activity tokenで読める情報と操作は起動guild内のルーム状態・キュー・プロフィール、およびキュー追加/skip/loop/shuffleに限定されます。操作時にはBot側でもそのDiscordユーザーがBotと同じVCにいることを再確認し、履歴・Replay・停止操作には使えません。
+
+Discord SDKは有効な許可がなければ自身の許可UIを開きます。ユーザーが許可を取り消した場合はActivityを開き直して再試行できます。
 Top listenersはWebにログインした人だけでなく、再生履歴にリクエスト者として記録された全ユーザーを再生回数順に表示します。Activityのルーム参加者とあわせ、`.dev.vars` に専用開発Botの `DISCORD_BOT_TOKEN` を設定すると、WorkerはDiscord APIからプロフィールを取得し、表示名とDiscord CDN画像URLを15分間D1にキャッシュします。Discord APIの短いレート制限応答は待機後に再試行します。ユーザーが対象guildから退出済みの場合や開発Botがguildにいない場合はDiscordのユーザー情報APIへフォールバックし、global name・username・アカウント画像を表示します。画像データは保存せず、ブラウザがDiscord CDNから直接読み込みます。本番ではCloudflare Worker secret `DISCORD_BOT_TOKEN` に本番Bot tokenを設定してください。APIが利用できない時はキャッシュ済みプロフィールまたはログインプロフィールを使います。
 
 OAuth認証情報がない場合はローカル専用認証でAPIを検証できます。DiscordそのものとのOAuth接続をローカルで確認した結果とは区別してください。Discord所属サーバー一覧はWorker isolate内で最大30秒キャッシュし、リクエストごとにDiscordへ問い合わせません。
@@ -122,6 +136,8 @@ WOTOHA_DATA_DIR=<リポジトリ>/data
 Botが別マシンなら `wrangler dev --local --ip 0.0.0.0` を使い、Bot側URLをそのマシンの到達可能なアドレスへ設定します。信頼できないネットワークではHTTPを直接公開せず、認証付きの開発用TLSトンネルを使ってください。Bot接続はオンプレから開始し、オンプレ側の公開ポートは要求しません。
 
 同一マシンの実Bot接続には、開発Bot tokenを `.local-bot.env` の `LOCAL_DISCORD_BOT_TOKEN` に設定し、`npm run bot:local -- --check`、起動時は `npm run bot:local` を実行します。このrunnerはその専用開発tokenだけを `DISCORD_TOKEN` に渡し、本番tokenへのfallbackをしません。Workers接続先をlocalhostに固定し、同期先は `local-dev`、Outbox ACKは常に無効、Bot用データ・ログ・再接続状態は `.wrangler/local-bot-data` 以下へ分離します。開発Botのtokenが現在のプロセス環境に設定された `DISCORD_TOKEN` と一致する場合は起動を拒否します。テストguild以外へ開発Botを招待しないでください。
+
+開発用Composeを本番Workerへのブリッジ検証に使う場合は、`.local-bot.env` に加えて `.secrets.production` も `--env-file` で指定してください。Composeは `INTERNAL_BOT_TOKEN` をブリッジ認証に使うため、ローカル用の値のまま本番Workerへ接続すると401になり、Activity操作とテレメトリー同期の両方が失敗します。本番秘密ファイルは最後に指定し、値をログやコマンド引数へ出さないでください。
 
 ### 1つのBot tokenを使うLinux開発コンテナ
 
@@ -159,6 +175,9 @@ Botは起動時にGatewayから受け取った全guildへ初回snapshotを送信
 | POST | `/api/me/favorites` | 楽曲をLikesへ保存、CSRF必須 |
 | DELETE | `/api/me/favorites/{favorite_key}` | 自分のLikesから削除、CSRF必須 |
 | GET | `/api/guilds` | Bot利用可能guildとの共通部分 |
+| GET | `/api/activity/config` | Discord内Activity用の公開Application ID |
+| POST | `/api/activity/session` | Activity認証コードをguild限定の短期トークンに交換 |
+| GET | `/api/artwork?url=...` | Activity用の許可済み画像CDNから画像を中継 |
 | GET | `/api/guilds/{guild_id}` | 状態snapshot |
 | GET | `/api/guilds/{guild_id}/room-profiles?user_id=...` | 現在のVC参加者・再生リクエスターに限ったプロフィール画像と表示名 |
 | GET | `/api/guilds/{guild_id}/playback` | 現在曲・接続状態 |

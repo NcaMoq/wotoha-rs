@@ -1,4 +1,4 @@
-import type { Env, Session } from "./types";
+import type { ActivitySession, Env, Session } from "./types";
 
 export const SESSION_COOKIE = "wotoha_session";
 export const OAUTH_STATE_COOKIE = "wotoha_oauth_state";
@@ -290,6 +290,61 @@ export async function decryptAccessToken(
   } catch {
     throw new HttpError(401, "reauthentication_required");
   }
+}
+
+const ACTIVITY_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+
+export async function createActivitySessionToken(
+  env: Env,
+  session: Omit<ActivitySession, "expiresAtMs">,
+): Promise<{ token: string; expiresAtMs: number }> {
+  if (!env.SESSION_ENCRYPTION_KEY) throw new HttpError(503, "activity_auth_not_configured");
+  const now = nowMs();
+  const expiresAtMs = now + ACTIVITY_SESSION_TTL_MS;
+  const encrypted = await encryptAccessToken(JSON.stringify({ ...session, issuedAtMs: now, expiresAtMs }), env.SESSION_ENCRYPTION_KEY);
+  return { token: `${encrypted.iv}.${encrypted.ciphertext}`, expiresAtMs };
+}
+
+export async function resolveActivitySession(request: Request, env: Env): Promise<ActivitySession | null> {
+  const authorization = request.headers.get("Authorization");
+  if (!authorization) return null;
+  const match = authorization.match(/^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/u);
+  if (!match || match[1]!.length > 4096 || !env.SESSION_ENCRYPTION_KEY) {
+    throw new HttpError(401, "activity_session_invalid");
+  }
+  const [iv, ciphertext] = match[1]!.split(".");
+  if (!iv || !ciphertext) throw new HttpError(401, "activity_session_invalid");
+  let plaintext: string;
+  try {
+    plaintext = await decryptAccessToken(ciphertext, iv, env.SESSION_ENCRYPTION_KEY);
+  } catch {
+    throw new HttpError(401, "activity_session_invalid");
+  }
+  let value: unknown;
+  try { value = JSON.parse(plaintext) as unknown; } catch { throw new HttpError(401, "activity_session_invalid"); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(401, "activity_session_invalid");
+  const claims = value as Record<string, unknown>;
+  const now = nowMs();
+  if (
+    typeof claims.userId !== "string" || !/^\d{1,20}$/u.test(claims.userId) ||
+    typeof claims.username !== "string" || claims.username.length < 1 || claims.username.length > 128 ||
+    (claims.avatar !== null && typeof claims.avatar !== "string") ||
+    typeof claims.guildId !== "string" || !/^\d{1,20}$/u.test(claims.guildId) ||
+    typeof claims.channelId !== "string" || !/^\d{1,20}$/u.test(claims.channelId) ||
+    typeof claims.instanceId !== "string" || claims.instanceId.length < 1 || claims.instanceId.length > 256 ||
+    !Number.isSafeInteger(claims.issuedAtMs) || !Number.isSafeInteger(claims.expiresAtMs) ||
+    Number(claims.issuedAtMs) > now + 30_000 || Number(claims.expiresAtMs) <= now ||
+    Number(claims.expiresAtMs) - Number(claims.issuedAtMs) > ACTIVITY_SESSION_TTL_MS
+  ) throw new HttpError(401, "activity_session_expired");
+  return {
+    userId: claims.userId,
+    username: claims.username,
+    avatar: typeof claims.avatar === "string" ? claims.avatar : null,
+    guildId: claims.guildId,
+    channelId: claims.channelId,
+    instanceId: claims.instanceId,
+    expiresAtMs: Number(claims.expiresAtMs),
+  };
 }
 
 function oauthRedirectUri(request: Request, env: Env): string {

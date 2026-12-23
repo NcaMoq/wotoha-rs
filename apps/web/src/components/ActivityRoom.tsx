@@ -4,15 +4,23 @@ import { ArrowUpRight, LoaderCircle, Music2, Play, Radio, Repeat, Shuffle, SkipF
 import type { MusicTrack } from "../lib/music";
 import {
   ApiError,
+  createActivityAuthSession,
+  enqueueActivityTrack,
   discordGuildIconUrl,
   discordLoginUrl,
   enqueueTrack,
+  getActivityClientId,
+  getActivityRoomProfiles,
+  getActivityRoomSnapshot,
   getCurrentUser,
   getGuilds,
   getRoomProfiles,
   getRoomSnapshot,
   skipTrack,
+  skipActivityTrack,
   subscribeToRoom,
+  toggleActivityLoop,
+  toggleActivityShuffle,
   toggleLoop,
   toggleShuffle,
   toQueueEntries,
@@ -26,12 +34,20 @@ function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return "音葉に接続できませんでした。通信状態を確認してください。";
   switch (error.code) {
     case "voice_channel_required": return "曲を追加するには、まずボイスチャンネルに参加してください。";
-    case "bot_offline": return "音楽Botに接続できません。";
-    case "bot_in_another_voice": return "音楽Botは別のボイスチャンネルで再生中です。";
-    case "voice_join_failed": return "音楽Botがボイスチャンネルに参加できませんでした。";
+    case "bot_offline": return "音葉に接続できません。";
+    case "bot_in_another_voice": return "音葉は別のボイスチャンネルで再生中です。";
+    case "voice_join_failed": return "音葉がボイスチャンネルに参加できませんでした。";
     case "stale_revision": return "セッションの状態が更新されました。もう一度お試しください。";
     case "command_uncertain": return "追加結果を確認できませんでした。キューを確認してください。";
     case "room_state_unavailable": return "このサーバーのセッションを取得できません。";
+    case "activity_session_expired": return "Activityの接続期限が切れました。Activityを開き直してください。";
+    case "activity_auth_not_configured": return "ActivityのDiscord認証設定がまだ完了していません。";
+    case "activity_session_invalid": return "Activityの認証を確認できません。Activityを開き直してください。";
+    case "activity_authorization_denied": return "Discordの許可が必要です。許可してからActivityを開き直してください。";
+    case "activity_instance_forbidden": return "起動したDiscordサーバーを確認できませんでした。Activityを開き直してください。";
+    case "activity_authorization_failed":
+    case "activity_identity_unavailable":
+    case "activity_identity_invalid": return "Discordの認証を確認できませんでした。Activityを開き直してください。";
     default: return error.status === 401 ? "Discordにログインしてください。" : "リクエストを完了できませんでした。";
   }
 }
@@ -65,6 +81,12 @@ function formatPlaybackTime(durationMs: number | null): string {
 
 function initials(name: string): string {
   return name.trim().slice(0, 1) || "?";
+}
+
+function activityArtworkUrl(source: string): string {
+  const url = new URL("/api/artwork", window.location.origin);
+  url.searchParams.set("url", source);
+  return url.href;
 }
 
 function defaultDiscordAvatarUrl(userId: string): string {
@@ -168,7 +190,9 @@ function artworkCandidates(source?: string): string[] {
       const basePath = url.pathname.replace(/\/[^/]+$/u, "");
       const usesWebp = /\/vi_webp\//u.test(url.pathname) || /\.webp$/iu.test(url.pathname);
       const extension = usesWebp ? "webp" : "jpg";
-      if (usesWebp) candidates.push(source);
+      // Keep yt-dlp's known-good thumbnail first. maxresdefault can return a
+      // successful HTTP response containing YouTube's generic gray fallback.
+      candidates.push(source);
       candidates.push(`${url.origin}${basePath}/maxresdefault.${extension}`);
       candidates.push(`${url.origin}${basePath}/sddefault.${extension}`);
     }
@@ -208,16 +232,16 @@ function Artwork(props: { url?: string; title: string; compact?: boolean; onPale
       setSourceIndex(0);
       setFailed(false);
     }
-    const source = candidates()[sourceIndex()];
+    const candidate = candidates()[sourceIndex()];
     const onPaletteChange = props.onPaletteChange;
     if (!onPaletteChange) return;
-    if (!source) {
+    if (!candidate) {
       onPaletteChange(DEFAULT_ARTWORK_PALETTE);
       return;
     }
 
     let cancelled = false;
-    void extractArtworkPalette(source)
+    void extractArtworkPalette(activityArtworkUrl(candidate))
       .then((palette) => { if (!cancelled) onPaletteChange(palette); })
       .catch(() => { if (!cancelled) onPaletteChange(DEFAULT_ARTWORK_PALETTE); });
     onCleanup(() => { cancelled = true; });
@@ -227,7 +251,7 @@ function Artwork(props: { url?: string; title: string; compact?: boolean; onPale
     <div class={`activity-artwork ${props.compact ? "activity-artwork--compact" : ""}`}>
       <Show when={props.url && !failed()} fallback={<span class="activity-artwork-placeholder" aria-label="アートワークなし"><Music2 size={props.compact ? 19 : 30} /></span>}>
         <img
-          src={candidates()[sourceIndex()]}
+          src={activityArtworkUrl(candidates()[sourceIndex()]!)}
           alt={`${props.title}のアートワーク`}
           loading="lazy"
           decoding="async"
@@ -264,6 +288,7 @@ function Avatar(props: { userId?: string; url?: string; name: string; size?: "sm
 
 export default function ActivityRoom() {
   const [csrfToken, setCsrfToken] = createSignal("");
+  const [activityToken, setActivityToken] = createSignal("");
   const [guilds, setGuilds] = createSignal<DiscordGuild[]>([]);
   const [guildId, setGuildId] = createSignal("");
   const [snapshot, setSnapshot] = createSignal<MusicRoomSnapshot | null>(null);
@@ -277,9 +302,13 @@ export default function ActivityRoom() {
   const [loginRequired, setLoginRequired] = createSignal(false);
   const [marblePalette, setMarblePalette] = createSignal<ArtworkPalette>(DEFAULT_ARTWORK_PALETTE);
   const [playbackClock, setPlaybackClock] = createSignal(Date.now());
+  const canControl = createMemo(() => Boolean(csrfToken() || activityToken()));
 
   const selectedGuild = createMemo(() => guilds().find((guild) => guild.id === guildId()) ?? null);
-  const currentTrack = createMemo(() => snapshot() ? toRoomTrack(snapshot()!) : null);
+  const currentTrack = createMemo(() => {
+    const room = snapshot();
+    return room?.connected && room.state === "playing" ? toRoomTrack(room) : null;
+  });
   const playbackProgress = createMemo(() => {
     const room = snapshot();
     const current = room?.current;
@@ -321,13 +350,51 @@ export default function ActivityRoom() {
     setSnapshot(next);
   }
 
+  function roomSnapshot(guild: string) {
+    const token = activityToken();
+    return token ? getActivityRoomSnapshot(guild, token) : getRoomSnapshot(guild);
+  }
+
+  function roomProfiles(guild: string, userIds: string[]) {
+    const token = activityToken();
+    return token ? getActivityRoomProfiles(guild, userIds, token) : getRoomProfiles(guild, userIds);
+  }
+
+  function queueTrack(guild: string, room: MusicRoomSnapshot, track: MusicTrack) {
+    const token = activityToken();
+    return token
+      ? enqueueActivityTrack(guild, token, room, track)
+      : enqueueTrack(guild, csrfToken(), room, track);
+  }
+
   function watchRoom(nextGuildId: string, initial: MusicRoomSnapshot) {
     stopRoom?.();
     setGuildId(nextGuildId);
     setSnapshot(initial);
     setProfiles([]);
     subscribedGuildId = nextGuildId;
-    stopRoom = subscribeToRoom(nextGuildId, applySnapshot, () => undefined);
+    const token = activityToken();
+    if (token) {
+      let stopped = false;
+      let timer: number | undefined;
+      const poll = async () => {
+        try {
+          const latest = await getActivityRoomSnapshot(nextGuildId, token);
+          if (!stopped) applySnapshot(latest);
+        } catch {
+          // Keep the last room state visible through short Worker/network interruptions.
+        } finally {
+          if (!stopped) timer = window.setTimeout(() => void poll(), 2_500);
+        }
+      };
+      timer = window.setTimeout(() => void poll(), 1_500);
+      stopRoom = () => {
+        stopped = true;
+        if (timer !== undefined) window.clearTimeout(timer);
+      };
+    } else {
+      stopRoom = subscribeToRoom(nextGuildId, applySnapshot, () => undefined);
+    }
   }
 
   async function loadGuild(nextGuildId: string) {
@@ -341,7 +408,7 @@ export default function ActivityRoom() {
     setError("");
     setLoading(true);
     try {
-      const initial = await getRoomSnapshot(nextGuildId);
+      const initial = await roomSnapshot(nextGuildId);
       if (generation !== loadGeneration) return;
       watchRoom(nextGuildId, initial);
     } catch (reason) {
@@ -364,7 +431,7 @@ export default function ActivityRoom() {
     }
 
     const candidates = await Promise.all(availableGuilds.map(async (guild) => {
-      try { return { guild, snapshot: await getRoomSnapshot(guild.id) }; }
+      try { return { guild, snapshot: await roomSnapshot(guild.id) }; }
       catch { return { guild, snapshot: null }; }
     }));
     // `connected` also reflects the Bot-to-Worker socket. A non-offline room
@@ -425,21 +492,21 @@ export default function ActivityRoom() {
       for (const guild of candidates) {
         let room: MusicRoomSnapshot;
         try {
-          room = guild.id === guildId() && snapshot() ? snapshot()! : await getRoomSnapshot(guild.id);
+          room = guild.id === guildId() && snapshot() ? snapshot()! : await roomSnapshot(guild.id);
         } catch (reason) {
           lastRoomError = reason;
           continue;
         }
         try {
-          await enqueueTrack(guild.id, csrfToken(), room, track);
+          await queueTrack(guild.id, room, track);
           queuedGuild = guild;
           queuedSnapshot = room;
           break;
         } catch (reason) {
           if (reason instanceof ApiError && reason.code === "stale_revision") {
             try {
-              room = await getRoomSnapshot(guild.id);
-              await enqueueTrack(guild.id, csrfToken(), room, track);
+              room = await roomSnapshot(guild.id);
+              await queueTrack(guild.id, room, track);
               queuedGuild = guild;
               queuedSnapshot = room;
               break;
@@ -466,7 +533,7 @@ export default function ActivityRoom() {
       }
       setUrl("");
       setNotice("キューに追加しました。");
-      void getRoomSnapshot(queuedGuild.id).then((next) => setSnapshot(next)).catch(() => undefined);
+      void roomSnapshot(queuedGuild.id).then((next) => setSnapshot(next)).catch(() => undefined);
     } catch (reason) {
       setError(errorText(reason));
     } finally {
@@ -477,18 +544,24 @@ export default function ActivityRoom() {
   async function runPlaybackControl(action: "skip" | "loop" | "shuffle") {
     const currentGuildId = guildId();
     const room = snapshot();
-    if (!currentGuildId || !room || !csrfToken() || pendingControl()) return;
+    if (!currentGuildId || !room || !canControl() || pendingControl()) return;
 
     setError("");
     setNotice("");
     setPendingControl(action);
     try {
-      if (action === "skip") await skipTrack(currentGuildId, csrfToken(), room);
-      else if (action === "loop") await toggleLoop(currentGuildId, csrfToken(), room);
-      else await toggleShuffle(currentGuildId, csrfToken(), room);
+      const token = activityToken();
+      const csrf = csrfToken();
+      if (token) {
+        if (action === "skip") await skipActivityTrack(currentGuildId, token, room);
+        else if (action === "loop") await toggleActivityLoop(currentGuildId, token, room);
+        else await toggleActivityShuffle(currentGuildId, token, room);
+      } else if (action === "skip") await skipTrack(currentGuildId, csrf, room);
+      else if (action === "loop") await toggleLoop(currentGuildId, csrf, room);
+      else await toggleShuffle(currentGuildId, csrf, room);
 
-      try { setSnapshot(await getRoomSnapshot(currentGuildId)); }
-      catch { /* The room WebSocket will deliver the updated state. */ }
+      try { setSnapshot(await roomSnapshot(currentGuildId)); }
+      catch { /* Polling or the room WebSocket will deliver the updated state. */ }
     } catch (reason) {
       setError(errorText(reason));
     } finally {
@@ -498,6 +571,7 @@ export default function ActivityRoom() {
 
   onMount(() => {
     let disposed = false;
+    let launchedInDiscord = false;
     let progressFrame = 0;
     const updatePlaybackClock = () => {
       setPlaybackClock(Date.now());
@@ -514,6 +588,44 @@ export default function ActivityRoom() {
 
     void (async () => {
       try {
+        const launchParams = new URLSearchParams(window.location.search);
+        launchedInDiscord = launchParams.has("frame_id") && launchParams.has("instance_id");
+        if (launchedInDiscord) {
+          const clientId = await getActivityClientId();
+          const { DiscordSDK } = await import("@discord/embedded-app-sdk");
+          const discordSdk = new DiscordSDK(clientId);
+          await discordSdk.ready();
+          const context = {
+            guild_id: discordSdk.guildId ?? "",
+            channel_id: discordSdk.channelId ?? "",
+            instance_id: discordSdk.instanceId ?? "",
+          };
+          if (!/^\d{1,20}$/u.test(context.guild_id) || !/^\d{1,20}$/u.test(context.channel_id) || !context.instance_id) {
+            throw new ApiError(400, "activity_context_unavailable");
+          }
+
+          const authorizationArgs = {
+            client_id: clientId,
+            response_type: "code" as const,
+            state: window.crypto.randomUUID(),
+            scope: ["identify" as const],
+          };
+          let authorization: { code: string };
+          try {
+            authorization = await discordSdk.commands.authorize({ ...authorizationArgs, prompt: "none" });
+          } catch {
+            // Discord shows its own consent UI when this scope has no existing grant.
+            throw new ApiError(403, "activity_authorization_denied");
+          }
+
+          const session = await createActivityAuthSession(authorization.code, context);
+          if (disposed) return;
+          setActivityToken(session.activity_token);
+          setGuilds([session.guild]);
+          await loadGuild(session.guild.id);
+          return;
+        }
+
         const session = await getCurrentUser();
         if (disposed) return;
         setCsrfToken(session.csrfToken);
@@ -527,7 +639,7 @@ export default function ActivityRoom() {
         await loadInitialRoom(availableGuilds);
       } catch (reason) {
         if (disposed) return;
-        if (reason instanceof ApiError && reason.status === 401) setLoginRequired(true);
+        if (reason instanceof ApiError && reason.status === 401 && !launchedInDiscord) setLoginRequired(true);
         else setError(errorText(reason));
         setLoading(false);
       }
@@ -554,7 +666,7 @@ export default function ActivityRoom() {
       setProfiles([]);
       return;
     }
-    void getRoomProfiles(currentGuildId, ids)
+    void roomProfiles(currentGuildId, ids)
       .then((next) => {
         if (generation !== profileGeneration) return;
         setProfiles(next);
@@ -566,7 +678,7 @@ export default function ActivityRoom() {
         // membership update. Retry only those IDs once so their default avatar
         // can be replaced without repeatedly requesting profiles that loaded.
         retryTimer = window.setTimeout(() => {
-          void getRoomProfiles(currentGuildId, missingIds)
+          void roomProfiles(currentGuildId, missingIds)
             .then((retried) => {
               if (generation !== profileGeneration || retried.length === 0) return;
               setProfiles((current) => {
@@ -616,7 +728,7 @@ export default function ActivityRoom() {
               <div class="activity-message-icon"><Radio size={22} /></div>
               <div class="activity-message-copy">
                 <h1>サーバーがありません</h1>
-                <p>音楽Botが参加しているサーバーが表示されます。</p>
+                <p>セッションを利用できるサーバーが表示されます。</p>
               </div>
               <a class="activity-primary-link" href="/">ホームへ戻る <ArrowUpRight size={16} /></a>
             </section>
@@ -637,7 +749,7 @@ export default function ActivityRoom() {
                       <div class="activity-member-list" aria-label={`${voiceMembers().length}人が参加中`}>
                         <For each={visibleMembers()}>{(id) => {
                           const profile = () => profileById().get(id);
-                          return <Avatar userId={id} name={profile()?.display_name || "参加者"} url={profile()?.avatar_url} />;
+                          return <Avatar userId={id} name={profile()?.display_name || "参加者"} url={profile()?.avatar_url ?? undefined} />;
                         }}</For>
                         <Show when={voiceMembers().length > visibleMembers().length}>
                           <span class="activity-member-overflow">+{voiceMembers().length - visibleMembers().length}</span>
@@ -648,7 +760,7 @@ export default function ActivityRoom() {
 
                   <Show when={currentTrack()} fallback={
                     <div class="activity-empty-current">
-                      <p>{roomIsConnected() ? "次の曲を待っています" : "VCにBotが参加すると、ここに曲が表示されます"}</p>
+                      <p>{roomIsConnected() ? "次の曲を待っています" : "VCに接続すると、ここに曲が表示されます"}</p>
                     </div>
                   }>
                     {(track) => (
@@ -660,7 +772,7 @@ export default function ActivityRoom() {
                           <Show when={track().requestedBy}>
                             {(id) => {
                               const requester = () => profileById().get(id());
-                              return <span class="activity-requester"><Avatar size="small" userId={id()} name={requester()?.display_name || "リクエストした人"} url={requester()?.avatar_url} />{requester()?.display_name || "リクエスト"}</span>;
+                              return <span class="activity-requester"><Avatar size="small" userId={id()} name={requester()?.display_name || "リクエストした人"} url={requester()?.avatar_url ?? undefined} />{requester()?.display_name || "リクエスト"}</span>;
                             }}
                           </Show>
                         </div>
@@ -677,7 +789,12 @@ export default function ActivityRoom() {
                           </div>
                           <div class="activity-progress-times">
                             <span>{formatPlaybackTime(playbackProgress().positionMs)}</span>
-                            <span>{playbackProgress().durationMs === null || playbackProgress().positionMs === null ? "—:——" : `−${formatPlaybackTime(playbackProgress().durationMs - playbackProgress().positionMs)}`}</span>
+                            <span>{(() => {
+                              const progress = playbackProgress();
+                              return progress.durationMs === null || progress.positionMs === null
+                                ? "—:——"
+                                : `−${formatPlaybackTime(progress.durationMs - progress.positionMs)}`;
+                            })()}</span>
                           </div>
                         </div>
                       </div>
@@ -690,7 +807,7 @@ export default function ActivityRoom() {
                         type="button"
                         aria-label="スキップ"
                         title="スキップ"
-                        disabled={!currentTrack() || !roomIsConnected() || pendingControl() !== null || !csrfToken()}
+                        disabled={!currentTrack() || !roomIsConnected() || pendingControl() !== null || !canControl()}
                         onClick={() => void runPlaybackControl("skip")}
                       ><SkipForward size={18} /><span>スキップ</span></button>
                       <button
@@ -699,7 +816,7 @@ export default function ActivityRoom() {
                         title="ループ"
                         aria-pressed={snapshot()?.loop_enabled === true}
                         classList={{ "is-active": snapshot()?.loop_enabled === true }}
-                        disabled={!currentTrack() || !roomIsConnected() || pendingControl() !== null || !csrfToken()}
+                        disabled={!currentTrack() || !roomIsConnected() || pendingControl() !== null || !canControl()}
                         onClick={() => void runPlaybackControl("loop")}
                       ><Repeat size={18} /><span>ループ</span></button>
                       <button
@@ -708,7 +825,7 @@ export default function ActivityRoom() {
                         title="シャッフル"
                         aria-pressed={snapshot()?.shuffle_enabled === true}
                         classList={{ "is-active": snapshot()?.shuffle_enabled === true }}
-                        disabled={!currentTrack() || !roomIsConnected() || pendingControl() !== null || !csrfToken()}
+                        disabled={!currentTrack() || !roomIsConnected() || pendingControl() !== null || !canControl()}
                         onClick={() => void runPlaybackControl("shuffle")}
                       ><Shuffle size={18} /><span>シャッフル</span></button>
                     </div>
@@ -725,7 +842,7 @@ export default function ActivityRoom() {
                           onInput={(event) => setUrl(event.currentTarget.value)}
                           maxlength="2048"
                         />
-                        <button type="submit" aria-label="キューに追加" title="キューに追加" disabled={!url().trim() || submitting() || !csrfToken()}>
+                        <button type="submit" aria-label="キューに追加" title="キューに追加" disabled={!url().trim() || submitting() || !canControl()}>
                           <Show when={!submitting()} fallback={<LoaderCircle size={19} class="activity-spinner" />}>
                           <Play size={15} fill="currentColor" />
                           </Show>
@@ -755,7 +872,7 @@ export default function ActivityRoom() {
                               <span>{entry.track.artist} · {entry.track.album}</span>
                             </div>
                             <Show when={entry.track.requestedBy}>
-                              {(id) => <Avatar size="small" userId={id()} name={requester()?.display_name || "リクエストした人"} url={requester()?.avatar_url} />}
+                              {(id) => <Avatar size="small" userId={id()} name={requester()?.display_name || "リクエストした人"} url={requester()?.avatar_url ?? undefined} />}
                             </Show>
                             <span class="activity-queue-duration">{formatDuration(entry.track.durationMs)}</span>
                           </li>

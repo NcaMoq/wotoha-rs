@@ -149,10 +149,14 @@ export class GuildRoom extends DurableObject<Env> {
     const snapshot = await this.readSnapshot(guildId);
     if (!snapshot) return null;
     const connected = this.ctx.getWebSockets("bot").some((socket) => socket.readyState === WebSocket.OPEN);
+    const state = connected ? snapshot.state : "offline";
     return {
       ...snapshot,
       connected,
-      state: connected ? snapshot.state : "offline",
+      state,
+      current: state === "playing" ? snapshot.current : null,
+      queue: connected ? snapshot.queue : [],
+      queue_count: connected ? snapshot.queue_count : 0,
       voice_members: connected ? (snapshot.voice_members ?? []) : [],
     };
   }
@@ -255,7 +259,15 @@ export class GuildRoom extends DurableObject<Env> {
         if (!anotherBotIsOpen) {
           const snapshot = await this.readSnapshot(guildId);
           if (snapshot) {
-            const disconnected = { ...snapshot, connected: false, state: "offline" as const, voice_members: [] };
+            const disconnected = {
+              ...snapshot,
+              connected: false,
+              state: "offline" as const,
+              current: null,
+              queue: [],
+              queue_count: 0,
+              voice_members: [],
+            };
             this.ctx.storage.sql.exec(
               "UPDATE room_state SET snapshot_json = ?, snapshot_updated_at_ms = ? WHERE guild_id = ?",
               JSON.stringify(disconnected), Date.now(), guildId,

@@ -8,6 +8,7 @@
   "servers": [{ "url": "http://127.0.0.1:8787", "description": "Local Wrangler development server" }],
   "tags": [
     { "name": "Auth" },
+    { "name": "Activity" },
     { "name": "Guilds" },
     { "name": "Playback" },
     { "name": "History" },
@@ -15,6 +16,36 @@
     { "name": "Internal" }
   ],
   "paths": {
+    "/api/artwork": {
+      "get": {
+        "tags": ["Activity"], "summary": "Proxy approved artwork images for Discord Activity",
+        "description": "Fetches a bounded raster image from an allowlisted music artwork CDN and serves it from the Activity origin, where Discord's network proxy can load it.",
+        "parameters": [
+          { "name": "url", "in": "query", "required": true, "schema": { "type": "string", "format": "uri", "maxLength": 2048 } }
+        ],
+        "responses": {
+          "200": { "description": "Raster artwork image.", "content": { "image/*": { "schema": { "type": "string", "format": "binary" } } } },
+          "400": { "description": "URL host is not an approved artwork CDN." },
+          "404": { "description": "Artwork image is unavailable." },
+          "413": { "description": "Artwork image exceeds the size limit." },
+          "415": { "description": "Upstream response is not an approved image format." }
+        }
+      }
+    },
+    "/api/activity/config": {
+      "get": {
+        "tags": ["Activity"], "summary": "Get the public Discord Application ID for an embedded Activity",
+        "responses": { "200": { "description": "Public Discord Application ID." }, "503": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
+    "/api/activity/session": {
+      "post": {
+        "tags": ["Activity"], "summary": "Exchange a Discord Activity authorization code for a guild-scoped Wotoha session",
+        "description": "Exchanges a Discord Embedded App SDK authorization code with Discord, verifies the user is connected to the same active guild Activity instance, then returns an encrypted short-lived bearer token. It does not create a Wotoha web login or store a Discord access token.",
+        "requestBody": { "$ref": "#/components/requestBodies/ActivitySession" },
+        "responses": { "200": { "description": "Activity token scoped to this user and guild.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActivitySession" } } } }, "400": { "$ref": "#/components/responses/ApiError" }, "401": { "$ref": "#/components/responses/ApiError" }, "403": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" } }
+      }
+    },
     "/api/auth/discord": {
       "get": {
         "tags": ["Auth"],
@@ -100,24 +131,28 @@
     },
     "/api/guilds/{guild_id}": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
-      "get": { "tags": ["Guilds"], "summary": "Get a room state snapshot", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Current snapshot, or a stale offline snapshot." }, "403": { "$ref": "#/components/responses/ApiError" } } }
+      "get": { "tags": ["Guilds"], "summary": "Get a room state snapshot", "security": [{ "sessionCookie": [] }, { "activityBearer": [] }], "responses": { "200": { "description": "Current snapshot. Current playback is null unless the room is playing; disconnected snapshots contain no stale current track or queue." }, "403": { "$ref": "#/components/responses/ApiError" } } }
     },
     "/api/guilds/{guild_id}/playback": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
-      "get": { "tags": ["Playback"], "summary": "Get current playback", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Current playback and connection state." }, "403": { "$ref": "#/components/responses/ApiError" } } }
+      "get": { "tags": ["Playback"], "summary": "Get current playback", "security": [{ "sessionCookie": [] }, { "activityBearer": [] }], "responses": { "200": { "description": "Current playback is null unless the room is playing, with connection state." }, "403": { "$ref": "#/components/responses/ApiError" } } }
+    },
+    "/api/guilds/{guild_id}/room-profiles": {
+      "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
+      "get": { "tags": ["Guilds"], "summary": "Get profiles for current room members and requesters", "description": "Activity bearer access is limited to its guild. Profile IDs are filtered to users visible in the current room snapshot.", "security": [{ "sessionCookie": [] }, { "activityBearer": [] }], "parameters": [{ "name": "user_id", "in": "query", "schema": { "type": "string", "pattern": "^[0-9]{1,20}$" } }], "responses": { "200": { "description": "Room member profiles." }, "403": { "$ref": "#/components/responses/ApiError" } } }
     },
     "/api/guilds/{guild_id}/queue": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
-      "get": { "tags": ["Playback"], "summary": "Get the current queue", "security": [{ "sessionCookie": [] }], "responses": { "200": { "description": "Queue snapshot." }, "403": { "$ref": "#/components/responses/ApiError" } } },
+      "get": { "tags": ["Playback"], "summary": "Get the current queue", "security": [{ "sessionCookie": [] }, { "activityBearer": [] }], "responses": { "200": { "description": "Queue snapshot." }, "403": { "$ref": "#/components/responses/ApiError" } } },
       "post": {
         "tags": ["Playback"], "summary": "Enqueue a URL", "description": "The bot resolves the URL and performs final VC and state checks.",
-        "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/CommandEnqueue" },
+        "security": [{ "sessionCookie": [], "csrfToken": [] }, { "activityBearer": [] }], "requestBody": { "$ref": "#/components/requestBodies/CommandEnqueue" },
         "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "400": { "$ref": "#/components/responses/ApiError" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } }
       }
     },
     "/api/guilds/{guild_id}/playback/skip": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
-      "post": { "tags": ["Playback"], "summary": "Skip the current track", "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
+      "post": { "tags": ["Playback"], "summary": "Skip the current track", "security": [{ "sessionCookie": [], "csrfToken": [] }, { "activityBearer": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
     },
     "/api/guilds/{guild_id}/playback/stop": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
@@ -125,11 +160,11 @@
     },
     "/api/guilds/{guild_id}/playback/loop": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
-      "post": { "tags": ["Playback"], "summary": "Toggle loop for the current track", "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
+      "post": { "tags": ["Playback"], "summary": "Toggle loop for the current track", "security": [{ "sessionCookie": [], "csrfToken": [] }, { "activityBearer": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
     },
     "/api/guilds/{guild_id}/playback/shuffle": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
-      "post": { "tags": ["Playback"], "summary": "Toggle queue shuffle", "security": [{ "sessionCookie": [], "csrfToken": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
+      "post": { "tags": ["Playback"], "summary": "Toggle queue shuffle", "security": [{ "sessionCookie": [], "csrfToken": [] }, { "activityBearer": [] }], "requestBody": { "$ref": "#/components/requestBodies/Command" }, "responses": { "200": { "$ref": "#/components/responses/CommandResult" }, "409": { "$ref": "#/components/responses/ApiError" }, "503": { "$ref": "#/components/responses/ApiError" }, "504": { "$ref": "#/components/responses/ApiError" } } }
     },
     "/api/guilds/{guild_id}/history": {
       "parameters": [{ "$ref": "#/components/parameters/GuildId" }],
@@ -166,6 +201,7 @@
   },
   "components": {
     "securitySchemes": {
+      "activityBearer": { "type": "http", "scheme": "bearer", "description": "Encrypted six-hour bearer scoped to the active Discord Activity user and guild. Issued by POST /api/activity/session; the Worker checks user voice access for each playback action." },
       "sessionCookie": { "type": "apiKey", "in": "cookie", "name": "__Host-wotoha_session", "description": "Local Wrangler uses wotoha_session without the __Host- prefix." },
       "csrfToken": { "type": "apiKey", "in": "header", "name": "X-CSRF-Token" },
       "botBearer": { "type": "http", "scheme": "bearer", "description": "Dedicated Bot-to-Worker token; never use the Discord bot token." }
@@ -177,6 +213,7 @@
     "schemas": {
       "User": { "type": "object", "properties": { "id": { "type": "string" }, "username": { "type": "string" }, "avatar": { "type": ["string", "null"] } } },
       "Guild": { "type": "object", "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "icon": { "type": ["string", "null"] } } },
+      "ActivitySession": { "type": "object", "required": ["activity_token", "expires_at_ms", "user", "guild"], "properties": { "activity_token": { "type": "string", "description": "Encrypted bearer token scoped to this user, Activity instance, and guild. Keep in memory; do not persist." }, "expires_at_ms": { "type": "integer" }, "user": { "$ref": "#/components/schemas/User" }, "guild": { "$ref": "#/components/schemas/Guild" } } },
       "PlaybackEvent": {
         "type": "object", "required": ["schema_version", "event_type", "playback", "listeners"],
         "properties": {
@@ -191,6 +228,7 @@
       "ApiError": { "type": "object", "properties": { "error": { "type": "object", "properties": { "code": { "type": "string" } } } } }
     },
     "requestBodies": {
+      "ActivitySession": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["code", "guild_id", "channel_id", "instance_id"], "properties": { "code": { "type": "string", "maxLength": 2048 }, "guild_id": { "type": "string", "pattern": "^[0-9]{1,20}$" }, "channel_id": { "type": "string", "pattern": "^[0-9]{1,20}$" }, "instance_id": { "type": "string", "maxLength": 256 } } } } } },
       "Command": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Command" } } } },
       "CommandEnqueue": { "required": true, "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Command" }, { "type": "object", "required": ["url"], "properties": { "url": { "type": "string", "format": "uri", "maxLength": 2048 } } }] } } } },
       "Recap": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["guild_id", "year", "schema_version", "algorithm_version", "generated_at_ms", "period_start_ms", "period_end_ms", "summary"], "properties": { "guild_id": { "type": "string" }, "user_id": { "type": "string" }, "year": { "type": "integer" }, "schema_version": { "type": "integer" }, "algorithm_version": { "type": "string" }, "generated_at_ms": { "type": "integer" }, "period_start_ms": { "type": "integer" }, "period_end_ms": { "type": "integer" }, "data_available_from_ms": { "type": ["integer", "null"] }, "is_final": { "type": "boolean" }, "summary": { "type": "object" } } } } } }

@@ -19,6 +19,16 @@ export interface Env {
   SESSION_TTL_SECONDS?: string;
 }
 
+export interface ActivitySession {
+  userId: string;
+  username: string;
+  avatar: string | null;
+  guildId: string;
+  channelId: string;
+  instanceId: string;
+  expiresAtMs: number;
+}
+
 export interface Session {
   sessionHash: string;
   userId: string;

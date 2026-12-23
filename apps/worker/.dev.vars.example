@@ -6,9 +6,11 @@ DEV_GUILD_IDS=1149060302986547243,1151346712452018257,1291673002366210088,147802
 INTERNAL_BOT_TOKEN=replace-with-a-long-random-local-token
 WEB_ORIGIN=http://localhost:4321
 DISCORD_REDIRECT_URI=http://localhost:8787/api/auth/discord/callback
-# Optional for Top listeners profile enrichment. Use only the dedicated development Bot token.
+# Needed for Activity auth and optional Top listeners profile enrichment. Use only the dedicated development Bot token.
 # DISCORD_BOT_TOKEN=
-# Set these only when testing the real Discord OAuth2 flow locally.
+# The Discord Application that owns the Activity and Bot.
 # DISCORD_CLIENT_ID=
 # DISCORD_CLIENT_SECRET=
+# Required for normal Discord web OAuth and the Activity's encrypted short-lived bearer token.
+# Generate 32 random bytes and encode them as base64url.
 # SESSION_ENCRYPTION_KEY=
