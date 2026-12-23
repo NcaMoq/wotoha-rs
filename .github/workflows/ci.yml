@@ -44,7 +44,7 @@ jobs:
                   "Workspace packages without a license: " + ", ".join(unlicensed)
               )
           '
-      - name: Test deployment updater safety
+      - name: Test Docker deployment contracts
         run: |
           for script in deploy/*.sh deploy/tests/*.sh; do
             bash -n "$script"

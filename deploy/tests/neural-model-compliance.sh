@@ -21,7 +21,7 @@ for required in \
   "$MODELS/LICENSE.beat-this-original.txt" \
   "$MODELS/beat_this_small.onnx" \
   "$MODELS/mel_spectrogram.onnx"; do
-  [[ -s "$required" ]] || fail "neural-model release input is missing: $required"
+  [[ -s "$required" ]] || fail "container image model input is missing: $required"
 done
 
 small_hash='a5f8d39d989f31859454ba27afe61c5317ca95e4d9373e6853e5361b8937172f'
@@ -30,8 +30,8 @@ small_size=10555592
 mel_size=270742
 actual_small="$(sha256sum "$MODELS/beat_this_small.onnx" | awk '{print $1}')"
 actual_mel="$(sha256sum "$MODELS/mel_spectrogram.onnx" | awk '{print $1}')"
-[[ "$actual_small" == "$small_hash" ]] || fail 'beat_this_small.onnx SHA-256 drifted; update provenance before release'
-[[ "$actual_mel" == "$mel_hash" ]] || fail 'mel_spectrogram.onnx SHA-256 drifted; update provenance before release'
+[[ "$actual_small" == "$small_hash" ]] || fail 'beat_this_small.onnx SHA-256 drifted; update provenance before changing the image'
+[[ "$actual_mel" == "$mel_hash" ]] || fail 'mel_spectrogram.onnx SHA-256 drifted; update provenance before changing the image'
 [[ "$(stat -c '%s' "$MODELS/beat_this_small.onnx")" == "$small_size" ]] || fail 'beat_this_small.onnx size drifted'
 [[ "$(stat -c '%s' "$MODELS/mel_spectrogram.onnx")" == "$mel_size" ]] || fail 'mel_spectrogram.onnx size drifted'
 grep -Fq "SHA-256: \`$small_hash\`" "$NOTICE" || fail 'small model hash is absent from NOTICE.txt'
@@ -51,7 +51,7 @@ grep -Fq 'MIT License' "$MODELS/LICENSE.beat-this-rs.txt" \
 grep -Fq 'MIT License' "$MODELS/LICENSE.beat-this-original.txt" \
   || fail 'original Beat This! license text is absent'
 
-# A Git LFS pointer is not a model and must never be embedded in a release.
+# A Git LFS pointer is not a model and must never be embedded in the image.
 ! head -n 1 "$MODELS/beat_this_small.onnx" | grep -Fq 'https://git-lfs.github.com/spec/v1' \
   || fail 'beat_this_small.onnx is a Git LFS pointer'
 ! head -n 1 "$MODELS/mel_spectrogram.onnx" | grep -Fq 'https://git-lfs.github.com/spec/v1' \

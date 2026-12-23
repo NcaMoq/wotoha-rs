@@ -322,13 +322,7 @@ async fn self_check() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .await?;
     check_tool(
         "Deno",
-        resolve_tool_path(
-            "WOTOHA_DENO_PATH",
-            [
-                PathBuf::from("/app/tools/deno"),
-                PathBuf::from("/opt/wotoha/bin/deno"),
-            ],
-        )?,
+        resolve_tool_path("WOTOHA_DENO_PATH", [PathBuf::from("/app/tools/deno")])?,
     )
     .await?;
     println!("wotoha self-check: OK (data={})", data_dir.display());

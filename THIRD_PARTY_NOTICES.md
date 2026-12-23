@@ -2,8 +2,8 @@
 
 Wotoha is distributed under the MIT License; see `LICENSE`.
 
-This file describes third-party material intentionally shipped in Wotoha
-release archives. It is an attribution and distribution record, not legal
+This file describes third-party material intentionally shipped in the Wotoha
+container image. It is an attribution and distribution record, not legal
 advice or a substitute for a downstream distributor's license review.
 
 ## OCI image distribution
@@ -36,38 +36,6 @@ MPL-2.0, charset-normalizer MIT, idna BSD-3-Clause, and urllib3 MIT. These
 packages are separate runtime dependencies and are loaded only when an
 administrator explicitly selects the Python worker backend.
 
-The native Linux archives and their legacy bootstrap material are retained for
-migration and redistribution compliance only. The native Wotoha application
-updater is disabled; the independent yt-dlp updater is the only updater path
-preserved for existing native hosts.
-
-## Release artifacts
-
-`wotoha-linux-x86_64-musl.tar.gz` contains the portable Wotoha application,
-the Wotoha MIT License, this notice, and locked Rust dependency inventory and
-license-text material.
-
-`wotoha-ubuntu-x86_64-musl.tar.gz` retains the filename, top-level directory,
-deployment scripts, and updater contract used by existing installations.
-
-Neither archive contains yt-dlp, Deno, their release checksum payloads, or
-their binary archives. Wotoha's release process therefore does not
-redistribute those third-party executables.
-
-## Runtime bootstrap of yt-dlp and Deno
-
-The updater-compatible archive retains `install-yt-dlp-bundle.sh` as a
-bootstrap entry point. At installation time it reads the packaged, pinned
-versions and digests from `deploy/third-party-versions.env`, then downloads
-yt-dlp and Deno directly from their official GitHub release repositories.
-
-Before installation, the bootstrap verifies the yt-dlp release checksum's GPG
-signature with the packaged upstream public key, verifies the exact yt-dlp
-binary digest from that signed checksum, verifies the pinned Deno archive
-digest, checks both reported versions, and runs the extraction/direct-byte
-canary. The independently downloaded programs remain subject to their upstream
-licenses and are not part of the Wotoha release archive.
-
 ## Rust application dependencies
 
 The gateway library is vendored at the locked upstream package version shown
@@ -80,33 +48,34 @@ To update it, compare the new upstream release against the current vendored
 tree, rerun the full workspace and container gates, and remove the local patch
 when the upstream release makes it unnecessary.
 
-Both Linux archives include:
+The OCI image includes:
 
-- `third-party/rust/Cargo.lock`;
-- `third-party/rust/license-inventory.json`, generated from locked Cargo
-  metadata; and
-- `third-party/rust/THIRD_PARTY_LICENSES.html`, generated with cargo-about
+- `/app/licenses/Cargo.lock`.
+- `/app/licenses/rust/license-inventory.json`, generated from locked Cargo
+  metadata.
+- `/app/licenses/rust/THIRD_PARTY_LICENSES.html`, generated with cargo-about
   0.9.1 from the locked dependency graph. It provides dependency attribution,
-  full license texts, `used_by` information, and versioned crates.io links; and
-- `third-party/rust/THIRD_PARTY_ATTRIBUTIONS.txt`, generated from standalone
+  full license texts, `used_by` information, and versioned crates.io links.
+- `/app/licenses/rust/THIRD_PARTY_ATTRIBUTIONS.txt`, generated from standalone
   `COPYRIGHT` and `NOTICE` files shipped by the locked Rust dependencies.
 
-The release gate rejects a package whose Cargo metadata declares neither a
-license expression nor a license file. The JSON inventory is machine-readable
-license traceability; the accompanying HTML and attribution text are the
-human-readable license and notice bundle. They are not a standards-certified
-SBOM, a source bundle, or a license-compatibility determination. Downstream
-binary redistributors must review the material and satisfy the applicable
-notice and source-availability terms for their distribution.
+The image build rejects a workspace package whose Cargo metadata declares
+neither a license expression nor a license file. The JSON inventory is
+machine-readable license traceability; the accompanying HTML and attribution
+text are the human-readable license and notice bundle. They are not a
+standards-certified SBOM, a source bundle, or a license-compatibility
+determination. Downstream image redistributors must review the material and
+satisfy the applicable notice and source-availability terms for their
+distribution.
 
 ### Beat This! embedded model assets
 
 The neural beat detector embeds two ONNX assets from the pinned
 [beat-this-rs commit `089b509247e6fdcec666511c0dcf0d5f39c21e73`](https://github.com/danigb/beat-this-rs/tree/089b509247e6fdcec666511c0dcf0d5f39c21e73)
-using `include_bytes!`; release archives therefore contain the model in the
-executable and do not duplicate the approximately 10 MiB `.onnx` file. The
+using `include_bytes!`; the OCI image therefore contains the models in the
+executable and does not duplicate the approximately 10 MiB `.onnx` file. The
 copyright attribution and complete pinned MIT license texts are included in
-the archive's `third-party/neural-models/` bundle. No training files or datasets are included.
+the image's `/app/licenses/models/` directory. No training files or datasets are included.
 CPJKU's primary README says that the code and
 published model weights are MIT-licensed while noting that some training files
 may have separate terms; downstream distributors should review the terms that
@@ -134,7 +103,7 @@ The corresponding reference paper is
 The pinned port's
 [LICENSE](https://github.com/danigb/beat-this-rs/blob/089b509247e6fdcec666511c0dcf0d5f39c21e73/LICENSE)
 retains that notice and adds `Copyright (c) 2025 danigb (Rust port)`. The
-archive's model bundle includes complete copies of both texts, not links only.
+image's model bundle includes complete copies of both texts, not links only.
 
 The embedded runtime uses RTen `0.24.0`. RTen and its `rten-tensor`
 subcrate declare `MIT OR Apache-2.0` in the pinned upstream
@@ -147,7 +116,7 @@ from RTen's runtime license.
 ### MPL-2.0 source availability
 
 The locked release dependency graph includes the Mozilla Public License 2.0
-(MPL-2.0) components below. When a distributed Wotoha executable includes
+(MPL-2.0) components below. When a distributed Wotoha image includes
 Covered Software from one of these crates, corresponding source for the exact
 listed version is available from its versioned crates.io download link. These
 links provide the source-location notice for Executable Form distribution under
