@@ -16,9 +16,10 @@ cp runtime.env.example runtime.env
 chmod 0600 runtime.env
 ~~~
 
-Set `DISCORD_TOKEN` in `runtime.env` and `WOTOHA_IMAGE_REF` in `.env` to a
-published GHCR image digest. Initialize the persistent data directory and run
-the offline check:
+Set `DISCORD_TOKEN` in `runtime.env` and either `WOTOHA_IMAGE_REF` in `.env` to
+a published GHCR image digest or `WOTOHA_IMAGE_TAG` to an image tag. If both
+image settings are set, `WOTOHA_IMAGE_REF` takes precedence. Initialize the
+persistent data directory and run the offline check:
 
 ~~~sh
 export WOTOHA_IMAGE_REF=ghcr.io/ncamoq/wotoha-rs@sha256:<image-digest>

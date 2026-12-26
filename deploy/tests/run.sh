@@ -50,15 +50,32 @@ printf 'MEDIA_BYTES: failed to read range response\n' >"$classifier_tmp/media.lo
 pass 'YouTube compatibility classifications cover challenge, URL, and media failures'
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  WOTOHA_IMAGE_TAG=sha-test DISCORD_TOKEN= docker compose -f "$COMPOSE" config >/dev/null \
-    || fail 'Compose configuration is invalid'
+  assert_compose_image() {
+    local scenario="$1" expected="$2" actual
+    shift 2
+    actual="$(env -u WOTOHA_IMAGE_REF -u WOTOHA_IMAGE_TAG "$@" \
+      docker compose --env-file /dev/null -f "$COMPOSE" config --images)" \
+      || fail "Compose configuration is invalid for $scenario"
+    [[ "$actual" == "$expected" ]] \
+      || fail "Compose image for $scenario was '$actual', expected '$expected'"
+  }
+
+  assert_compose_image 'reference only' 'ghcr.io/ncamoq/wotoha-rs@sha256:reference-test' \
+    'WOTOHA_IMAGE_REF=ghcr.io/ncamoq/wotoha-rs@sha256:reference-test'
+  assert_compose_image 'tag only' 'ghcr.io/ncamoq/wotoha-rs:sha-test' \
+    'WOTOHA_IMAGE_TAG=sha-test'
+  assert_compose_image 'both reference and tag' 'ghcr.io/ncamoq/wotoha-rs@sha256:reference-test' \
+    'WOTOHA_IMAGE_REF=ghcr.io/ncamoq/wotoha-rs@sha256:reference-test' \
+    'WOTOHA_IMAGE_TAG=sha-test'
+  assert_compose_image 'neither setting' \
+    'ghcr.io/ncamoq/wotoha-rs:set-WOTOHA_IMAGE_REF-or-WOTOHA_IMAGE_TAG'
   grep -Fq 'read_only: true' "$COMPOSE" \
     || fail 'Compose root filesystem is not read-only'
   grep -Fq 'cap_drop:' "$COMPOSE" \
     || fail 'Compose does not drop capabilities'
   grep -Fq 'stop_grace_period: 30s' "$COMPOSE" \
     || fail 'Compose stop grace period is not explicit'
-  pass 'Compose production contract parses locally'
+  pass 'Compose resolves reference, tag, precedence, and missing-setting images'
 else
   pass 'Compose runtime validation skipped because Docker is unavailable'
 fi
