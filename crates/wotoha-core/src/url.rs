@@ -2,6 +2,8 @@ use std::net::IpAddr;
 
 use url::Url;
 
+use crate::attachment::{DISCORD_ATTACHMENT_PROVIDER_ID, is_discord_attachment_url};
+
 #[derive(Clone, Copy)]
 struct HostPolicy {
     exact: &'static [&'static str],
@@ -170,7 +172,19 @@ pub fn is_allowed_track_url(raw_url: &str) -> bool {
     is_allowed_by_any(raw_url, |policy| policy.track)
 }
 
+/// Track pages of the supported services plus Discord message attachments.
+///
+/// Entry points that must not accept attachments keep using
+/// [`is_allowed_track_url`].
+pub fn is_allowed_source_url(raw_url: &str) -> bool {
+    is_allowed_track_url(raw_url) || is_discord_attachment_url(raw_url)
+}
+
 pub fn is_allowed_prepared_url(provider_id: &str, raw_url: &str) -> bool {
+    // The CDN host also serves unrelated files, so a host check is not enough.
+    if provider_id == DISCORD_ATTACHMENT_PROVIDER_ID {
+        return is_discord_attachment_url(raw_url);
+    }
     let Some(policy) = provider_policy(provider_id) else {
         return false;
     };
@@ -306,8 +320,8 @@ fn normalize_host(url: &Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_allowed_prepared_url, is_allowed_runtime_redirect_url, is_allowed_track_url,
-        is_safe_https_url, same_url_origin, summarize_url_for_logs,
+        is_allowed_prepared_url, is_allowed_runtime_redirect_url, is_allowed_source_url,
+        is_allowed_track_url, is_safe_https_url, same_url_origin, summarize_url_for_logs,
     };
 
     #[test]
@@ -322,6 +336,21 @@ mod tests {
             "http://www.youtube.com/watch?v=dQw4w9WgXcQ"
         ));
         assert!(!is_allowed_track_url("https://127.0.0.1/track"));
+    }
+
+    #[test]
+    fn attachments_are_a_source_but_not_a_track_page() {
+        let attachment = "https://cdn.discordapp.com/attachments/1/2/a.mp3?ex=65d903de";
+        assert!(is_allowed_source_url(attachment));
+        assert!(!is_allowed_track_url(attachment));
+        assert!(!is_allowed_runtime_redirect_url(attachment));
+        assert!(is_allowed_prepared_url("discord", attachment));
+        assert!(!is_allowed_prepared_url("youtube", attachment));
+        assert!(!is_allowed_prepared_url(
+            "discord",
+            "https://cdn.discordapp.com/avatars/1/2.png"
+        ));
+        assert!(is_allowed_source_url("https://youtu.be/dQw4w9WgXcQ"));
     }
 
     #[test]
@@ -341,6 +370,10 @@ mod tests {
         assert!(is_allowed_prepared_url(
             "soundcloud",
             "https://cf-media.sndcdn.com/audio/segment.m4s",
+        ));
+        assert!(is_allowed_prepared_url(
+            "x",
+            "https://video.twimg.com/ext_tw_video/123/pu/pl/audio.m3u8?tag=12",
         ));
         assert!(!is_allowed_prepared_url(
             "youtube",

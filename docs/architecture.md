@@ -96,4 +96,11 @@ The exact process is maintained in docs/deployment.md.
 - Worker API and Durable Object: apps/worker/src
 - Web API client and interface: apps/web/src
 
+The media crate routes YouTube, X, and SoundCloud track extraction through its
+shared bounded yt-dlp backend. Provider identity and public page URLs remain
+stable for caches and telemetry, and prepared stream URLs continue through the
+provider-specific HTTPS host policy before playback. Retryable playback-source
+failures can trigger up to three fresh-source attempts, with waits cancellable
+by skip, disconnect, session replacement, and Bot shutdown.
+
 Use apps/worker/openapi.json as the HTTP API contract and the SQL migration directory as the D1 schema history.

@@ -16,17 +16,18 @@ use tokio::sync::{Mutex, Semaphore};
 use wotoha_contracts::{MediaBackend, PlaybackFailureKind};
 use wotoha_core::{
     PreparedSource, TrackRequest,
+    attachment::is_discord_attachment_url,
     url::{
-        is_allowed_prepared_url, is_allowed_runtime_redirect_url, is_allowed_track_url,
-        summarize_url_for_logs,
+        is_allowed_prepared_url, is_allowed_runtime_redirect_url, is_allowed_source_url,
+        is_allowed_track_url, summarize_url_for_logs,
     },
 };
 
 use crate::{
     provider::MediaProvider,
     providers::{
-        BandcampProvider, NiconicoProvider, SoundCloudProvider, TwitchProvider, VimeoProvider,
-        XProvider, YouTubeProvider,
+        BandcampProvider, DiscordAttachmentProvider, NiconicoProvider, SoundCloudProvider,
+        TwitchProvider, VimeoProvider, XProvider, YouTubeProvider,
     },
 };
 
@@ -114,15 +115,15 @@ impl Drop for InflightLease<'_> {
 
 impl MediaResolver {
     pub fn new() -> Result<Self, ResolveError> {
-        let x_provider = Arc::new(XProvider::default());
         let providers: Vec<Arc<dyn MediaProvider>> = vec![
             Arc::new(YouTubeProvider),
-            Arc::new(SoundCloudProvider::default()),
+            Arc::new(SoundCloudProvider),
             Arc::new(BandcampProvider),
             Arc::new(NiconicoProvider),
             Arc::new(VimeoProvider),
             Arc::new(TwitchProvider),
-            x_provider,
+            Arc::new(XProvider),
+            Arc::new(DiscordAttachmentProvider),
         ];
         let providers_by_id = providers
             .iter()
@@ -139,9 +140,9 @@ impl MediaResolver {
             .redirect(Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
-                } else if wotoha_core::url::is_allowed_track_url(attempt.url().as_str())
-                    || is_allowed_runtime_redirect_url(attempt.url().as_str())
-                {
+                } else if attempt.previous().first().is_some_and(|initial| {
+                    is_allowed_probe_redirect(initial.as_str(), attempt.url().as_str())
+                }) {
                     attempt.follow()
                 } else {
                     attempt.error("redirect target host is not allowed")
@@ -180,7 +181,7 @@ impl MediaResolver {
     }
 
     pub async fn resolve(&self, source_url: &str) -> Result<TrackRequest, ResolveError> {
-        if !is_allowed_track_url(source_url) {
+        if !is_allowed_source_url(source_url) {
             return Err(ResolveError::UnsupportedSource(source_url.to_owned()));
         }
 
@@ -219,7 +220,7 @@ impl MediaResolver {
     /// for ordinary playback.  The new request is still stored so subsequent normal callers can
     /// use it.
     pub async fn resolve_fresh(&self, source_url: &str) -> Result<TrackRequest, ResolveError> {
-        if !is_allowed_track_url(source_url) {
+        if !is_allowed_source_url(source_url) {
             return Err(ResolveError::UnsupportedSource(source_url.to_owned()));
         }
 
@@ -519,6 +520,14 @@ impl MediaResolver {
     }
 }
 
+fn is_allowed_probe_redirect(initial_url: &str, target_url: &str) -> bool {
+    if is_discord_attachment_url(initial_url) {
+        is_discord_attachment_url(target_url)
+    } else {
+        is_allowed_track_url(target_url) || is_allowed_runtime_redirect_url(target_url)
+    }
+}
+
 fn prepared_source_is_stale(request: &TrackRequest) -> bool {
     let Some(expires_at_unix) = request.prepared.expires_at_unix() else {
         return false;
@@ -583,8 +592,16 @@ pub enum ResolveError {
     InvalidHeaderValue(String),
     #[error("unsafe playback target for provider {provider_id}: {url}")]
     UnsafePlaybackTarget { provider_id: String, url: String },
-    #[error("YouTube extraction failed: {0}")]
-    YouTube(#[source] crate::providers::youtube_ytdlp::YtDlpError),
+    #[error("Discord attachment link expired or the file was removed")]
+    AttachmentUnavailable,
+    #[error("Discord attachment is not a supported audio or video file")]
+    UnsupportedAttachment,
+    #[error("{provider} extraction failed: {source}")]
+    YtDlp {
+        provider: &'static str,
+        #[source]
+        source: crate::providers::yt_dlp::YtDlpError,
+    },
 }
 
 #[async_trait]
@@ -608,7 +625,9 @@ impl MediaBackend for MediaResolver {
 
     fn playback_failure_kind(&self, error: &Self::Error) -> Option<PlaybackFailureKind> {
         match error {
-            ResolveError::YouTube(error) => error.playback_failure_kind(),
+            ResolveError::YtDlp { source, .. } => source.playback_failure_kind(),
+            ResolveError::AttachmentUnavailable => Some(PlaybackFailureKind::AttachmentUnavailable),
+            ResolveError::UnsupportedAttachment => Some(PlaybackFailureKind::UnsupportedAttachment),
             _ => None,
         }
     }
@@ -692,6 +711,27 @@ where
 mod tests {
     use super::*;
     use wotoha_core::TrackMetadata;
+
+    #[test]
+    fn probe_redirects_keep_attachment_sources_on_the_discord_attachment_host() {
+        let attachment = "https://cdn.discordapp.com/attachments/1/2/song.mp3?ex=ffffffff";
+        assert!(is_allowed_probe_redirect(
+            attachment,
+            "https://cdn.discordapp.com/attachments/1/2/moved.mp3?ex=ffffffff"
+        ));
+        assert!(!is_allowed_probe_redirect(
+            attachment,
+            "https://youtu.be/dQw4w9WgXcQ"
+        ));
+        assert!(!is_allowed_probe_redirect(
+            attachment,
+            "https://cdn.discordapp.com/avatars/1/hash.png"
+        ));
+        assert!(!is_allowed_probe_redirect(
+            "https://youtu.be/dQw4w9WgXcQ",
+            attachment
+        ));
+    }
 
     fn sample_request(expires_at_unix: Option<u64>) -> TrackRequest {
         TrackRequest::new(

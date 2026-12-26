@@ -4,7 +4,7 @@ use wotoha_core::TrackRequest;
 
 use crate::{ResolveError, provider::MediaProvider};
 
-use super::youtube_ytdlp;
+use super::yt_dlp::{self, YtDlpSite};
 
 /// YouTube extraction is deliberately delegated to yt-dlp. The resolver owns
 /// caching and stream-target validation; this provider owns URL routing and
@@ -30,9 +30,9 @@ impl MediaProvider for YouTubeProvider {
         raw_url: &str,
         _probe_client: &Client,
     ) -> Result<TrackRequest, ResolveError> {
-        youtube_ytdlp::probe(raw_url)
+        yt_dlp::probe(raw_url, YtDlpSite::YouTube)
             .await
-            .map_err(ResolveError::YouTube)
+            .map_err(|error| yt_dlp::resolve_error(YtDlpSite::YouTube, error))
     }
 
     async fn refresh_playback(
@@ -40,10 +40,10 @@ impl MediaProvider for YouTubeProvider {
         request: &TrackRequest,
         _probe_client: &Client,
     ) -> Result<Option<TrackRequest>, ResolveError> {
-        youtube_ytdlp::refresh(request)
+        yt_dlp::refresh(request)
             .await
             .map(Some)
-            .map_err(ResolveError::YouTube)
+            .map_err(|error| yt_dlp::resolve_error(YtDlpSite::YouTube, error))
     }
 }
 

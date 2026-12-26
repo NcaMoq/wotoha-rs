@@ -86,7 +86,7 @@ impl AnalysisCacheKey {
             request.provider_id.as_ref(),
             request.canonical_key.as_ref(),
             content_length,
-            request.metadata.duration,
+            request.automix_duration(),
         )
     }
 
@@ -2018,6 +2018,34 @@ mod tests {
     use wotoha_core::analysis::{
         BeatEvent, Confidence, LocalTonalWindow, TempoHypothesis, TempoRelation,
     };
+    use wotoha_core::{PreparedSource, TrackMetadata, TrackRequest};
+
+    #[test]
+    fn attachment_duration_does_not_change_automix_analysis_cache_identity() {
+        let request = |duration| {
+            TrackRequest::new(
+                "discord",
+                "discord:attachment:456",
+                "https://cdn.discordapp.com/attachments/123/456/a.wav",
+                "https://cdn.discordapp.com/attachments/123/456/a.wav",
+                "https://cdn.discordapp.com/attachments/123/456/a.wav",
+                PreparedSource::http(
+                    "https://cdn.discordapp.com/attachments/123/456/a.wav",
+                    Vec::new(),
+                    Some(1_000),
+                    None,
+                ),
+                TrackMetadata::new("a", "", "", None, duration),
+            )
+        };
+        let with_length = request(Some(Duration::from_secs(180)));
+        let without_length = request(None);
+
+        assert_eq!(
+            AnalysisCacheKey::from_request(&with_length).unwrap(),
+            AnalysisCacheKey::from_request(&without_length).unwrap()
+        );
+    }
 
     fn analysis() -> TrackAnalysis {
         let mut vocal_activity = vec![20; 180 * 4];

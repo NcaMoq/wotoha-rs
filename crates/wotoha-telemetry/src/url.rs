@@ -98,7 +98,9 @@ fn service_for_host(host: &str) -> Option<&'static str> {
 }
 
 fn is_temporary_media_host(host: &str) -> bool {
-    host == "googlevideo.com"
+    host == "cdn.discordapp.com"
+        || host == "media.discordapp.net"
+        || host == "googlevideo.com"
         || host.ends_with(".googlevideo.com")
         || host == "sndcdn.com"
         || host.ends_with(".sndcdn.com")
@@ -208,6 +210,16 @@ mod tests {
             ),
             Some("https://www.youtube.com/playlist?list=playlist-id".to_owned())
         );
+    }
+
+    #[test]
+    fn never_keeps_signed_discord_attachment_urls() {
+        for name in ["a.mp3", "a.ogg", "a.flac", "a.wav", "voice"] {
+            for host in ["cdn.discordapp.com", "media.discordapp.net"] {
+                let url = format!("https://{host}/attachments/1/2/{name}?ex=1&is=2&hm=secret");
+                assert_eq!(normalize_page_url(&url), None, "{url}");
+            }
+        }
     }
 
     #[test]

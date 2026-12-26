@@ -56,6 +56,9 @@ pub struct NowPlayingSnapshot {
     pub provider_id: Arc<str>,
     pub metadata: TrackMetadata,
     pub position: Option<Duration>,
+    /// Stable Unix timestamp for the expected end of the current track.
+    /// This is presentation data and does not affect runtime scheduling.
+    pub expected_end_unix_seconds: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +105,9 @@ pub enum PlaybackFailureKind {
     AgeVerificationRequired,
     AuthenticationRequired,
     AccessRestricted,
+    /// The signed link expired or the file was deleted.
+    AttachmentUnavailable,
+    UnsupportedAttachment,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -712,6 +718,12 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
 
     /// Publish an initial or refreshed state snapshot to best-effort listeners.
     fn notify_state_update(&self, _guild_id: GuildKey) {}
+
+    /// Check a source without joining voice or enqueueing it. Lightweight
+    /// implementations may keep the default when they have no media resolver.
+    async fn preflight_source(&self, _source_url: &str) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     async fn enqueue(
         &self,

@@ -37,8 +37,9 @@ use wotoha_contracts::{
     VoiceRuntime,
 };
 use wotoha_core::{
-    PreparedHeader, PreparedSource, TrackRequest,
+    PreparedHeader, PreparedRangeMode, PreparedSource, TrackRequest,
     analysis::TrackAnalysisV2,
+    attachment::DISCORD_ATTACHMENT_PROVIDER_ID,
     automix::{
         AutoMixConfig, TrackAnalysis, V2GuardedTransitionPlan,
         plan_guarded_transition_v2_for_analysis,
@@ -64,6 +65,7 @@ use crate::{
     cancellable_http::CancellableHttpRequest,
     niconico_hls::NiconicoHlsRequest,
     ranged_http::RangedHttpRequest,
+    seekable_http::SeekableHttpRequest,
     stream_error::HttpStreamError,
     tempo_stretch::{
         StretchTimeline, build_stretched_input_with_equalizer, build_trimmed_input_with_equalizer,
@@ -72,7 +74,7 @@ use crate::{
     validated_hls::ValidatedHlsRequest,
 };
 
-const STREAM_PROVIDER_IDS: [&str; 7] = [
+const STREAM_PROVIDER_IDS: [&str; 8] = [
     "youtube",
     "soundcloud",
     "bandcamp",
@@ -80,6 +82,7 @@ const STREAM_PROVIDER_IDS: [&str; 7] = [
     "vimeo",
     "twitch",
     "x",
+    DISCORD_ATTACHMENT_PROVIDER_ID,
 ];
 const STREAM_FORCE_IPV4: bool = false;
 const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1318,6 +1321,18 @@ fn build_input_with_cancellation(
         } => {
             validate_prepared_source_url(request.provider_id.as_ref(), stream_url.as_ref())?;
             let headers = build_headers(headers)?;
+            if let (PreparedRangeMode::SeekableHeader, Some(range_chunk_size)) =
+                (range_mode, *range_chunk_size)
+            {
+                return Ok(SeekableHttpRequest::new(
+                    client.clone(),
+                    stream_url.to_string(),
+                    headers,
+                    range_chunk_size,
+                    cancellation,
+                )
+                .into());
+            }
             if let (Some(content_length), Some(range_chunk_size)) =
                 (*content_length, *range_chunk_size)
                 && should_use_ranged_request(Some(content_length), Some(range_chunk_size))
@@ -1376,8 +1391,7 @@ fn analysis_source_supported(request: &TrackRequest) -> bool {
     match request.prepared {
         PreparedSource::Http { .. } => true,
         PreparedSource::Hls { .. } => request
-            .metadata
-            .duration
+            .automix_duration()
             .is_some_and(|duration| !duration.is_zero() && duration <= MAX_ANALYSIS_DURATION),
     }
 }

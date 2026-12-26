@@ -187,17 +187,20 @@ pub fn safe_artwork_url(value: &str) -> Option<String> {
 }
 
 fn canonical_source_id(source: &str, key: &str) -> Option<String> {
-    let prefix = match source {
-        "youtube" => "youtube:video:",
-        "soundcloud" => "soundcloud:tracks:",
-        "bandcamp" => "bandcamp:track:",
-        "twitch" => "twitch:channel:",
-        "vimeo" => "vimeo:video:",
-        "niconico" => "niconico:video:",
-        "x" => "x:status:",
+    let prefixes: &[&str] = match source {
+        "youtube" => &["youtube:video:"],
+        "soundcloud" => &["soundcloud:tracks:"],
+        "bandcamp" => &["bandcamp:track:"],
+        "twitch" => &["twitch:channel:"],
+        "vimeo" => &["vimeo:video:"],
+        "niconico" => &["niconico:video:"],
+        // Older reconnect snapshots and telemetry rows used x:tweet:.
+        "x" => &["x:status:", "x:tweet:"],
         _ => return None,
     };
-    key.strip_prefix(prefix)
+    prefixes
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
@@ -836,6 +839,27 @@ mod tests {
         .unwrap();
         assert!(!serialized.contains("private"));
         assert!(!serialized.contains("stream.example"));
+    }
+
+    #[test]
+    fn legacy_x_tweet_keys_keep_their_telemetry_source_id() {
+        let request = TrackRequest::new(
+            "x",
+            "x:tweet:123456",
+            "https://twitter.com/artist/status/123456",
+            "https://x.com/artist/status/123456",
+            "https://x.com/artist/status/123456",
+            PreparedSource::http("https://video.twimg.com/video.mp4", Vec::new(), None, None),
+            TrackMetadata::new(
+                "Title",
+                "Artist",
+                "https://x.com/artist/status/123456",
+                None,
+                None,
+            ),
+        );
+        let start = PlaybackStart::from_request("guild", &request, None, "manual");
+        assert_eq!(start.source_id.as_deref(), Some("123456"));
     }
 
     #[test]

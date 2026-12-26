@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -34,10 +34,74 @@ const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 8;
 const MAX_HEADER_VALUE_BYTES: usize = 1024;
+const TRANSIENT_EXTRACTION_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(200), Duration::from_millis(500)];
 const YOUTUBE_RANGE_CHUNK_SIZE: u64 = 11_862_014;
 const FAST_YOUTUBE_EXTRACTOR_ARGS: &str = "youtube:skip=hls,dash";
 const PYTHON_WORKER_SCRIPT: &str = include_str!("yt_dlp_worker.py");
 const MAX_WORKER_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum YtDlpSite {
+    YouTube,
+    SoundCloud,
+    X,
+}
+
+impl YtDlpSite {
+    fn provider_id(self) -> &'static str {
+        match self {
+            Self::YouTube => "youtube",
+            Self::SoundCloud => "soundcloud",
+            Self::X => "x",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::YouTube => "YouTube",
+            Self::SoundCloud => "SoundCloud",
+            Self::X => "X",
+        }
+    }
+
+    fn from_provider_id(provider_id: &str) -> Result<Self, YtDlpError> {
+        match provider_id {
+            "youtube" => Ok(Self::YouTube),
+            "soundcloud" => Ok(Self::SoundCloud),
+            "x" => Ok(Self::X),
+            _ => Err(YtDlpError::UnsupportedProvider),
+        }
+    }
+}
+
+pub fn resolve_error(site: YtDlpSite, error: YtDlpError) -> crate::ResolveError {
+    if site == YtDlpSite::X && is_x_missing_video_error(&error) {
+        return crate::ResolveError::Parse("X tweet did not expose playable media".to_owned());
+    }
+    crate::ResolveError::YtDlp {
+        provider: site.label(),
+        source: error,
+    }
+}
+
+fn is_x_missing_video_error(error: &YtDlpError) -> bool {
+    let YtDlpError::Failed { message, .. } = error else {
+        return matches!(error, YtDlpError::MissingUrl);
+    };
+    let message = message.to_ascii_lowercase();
+    [
+        "x tweet did not expose playable media",
+        "no video could be found in this tweet",
+        "no video found in this tweet",
+        "tweet does not contain a video",
+        "tweet doesn't contain a video",
+        "no video formats found",
+        "yt-dlp returned no playable video",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+}
 
 static YTDLP_SLOTS: OnceLock<Semaphore> = OnceLock::new();
 static PYTHON_WORKERS: OnceCell<Arc<PythonWorkerPool>> = OnceCell::const_new();
@@ -67,6 +131,10 @@ pub enum YtDlpError {
     InvalidJson(serde_json::Error),
     #[error("yt-dlp did not return a playable URL")]
     MissingUrl,
+    #[error("yt-dlp did not return a media id")]
+    MissingId,
+    #[error("yt-dlp provider is unsupported")]
+    UnsupportedProvider,
     #[error("yt-dlp returned an unsafe HTTP header")]
     UnsafeHeaders,
     #[error("invalid yt-dlp cookies file: {0}")]
@@ -92,7 +160,8 @@ impl YtDlpError {
 
 #[derive(Debug, Deserialize)]
 struct YtDlpInfo {
-    id: String,
+    #[serde(default, deserialize_with = "deserialize_optional_id")]
+    id: Option<String>,
     #[serde(default)]
     title: String,
     uploader: Option<String>,
@@ -107,6 +176,20 @@ struct YtDlpInfo {
     http_headers: Option<HashMap<String, String>>,
     filesize: Option<u64>,
     filesize_approx: Option<u64>,
+    #[serde(default)]
+    entries: Option<Vec<serde_json::Value>>,
+}
+
+fn deserialize_optional_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| match value {
+        serde_json::Value::String(value) if !value.is_empty() => Some(value),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,17 +271,79 @@ impl Drop for PythonWorkerLease {
     }
 }
 
-pub async fn probe(raw_url: &str) -> Result<TrackRequest, YtDlpError> {
-    track_request_from_info(raw_url, extract_with_format_fallback(raw_url).await?)
+pub async fn probe(raw_url: &str, site: YtDlpSite) -> Result<TrackRequest, YtDlpError> {
+    let info = match site {
+        YtDlpSite::YouTube => extract_with_format_fallback(raw_url).await?,
+        YtDlpSite::SoundCloud | YtDlpSite::X => extract_site_with_transient_retry(raw_url).await?,
+    };
+    track_request_from_info(raw_url, info, site)
 }
 
 pub async fn refresh(request: &TrackRequest) -> Result<TrackRequest, YtDlpError> {
+    let site = YtDlpSite::from_provider_id(request.provider_id.as_ref())?;
     let mut refreshed = track_request_from_info(
         request.requested_url.as_ref(),
-        extract_with_format_fallback(request.canonical_url.as_ref()).await?,
+        match site {
+            YtDlpSite::YouTube => {
+                extract_with_format_fallback(request.canonical_url.as_ref()).await?
+            }
+            YtDlpSite::SoundCloud | YtDlpSite::X => {
+                extract_site_with_transient_retry(request.canonical_url.as_ref()).await?
+            }
+        },
+        site,
     )?;
-    refreshed.metadata = request.metadata.clone();
+    if site == YtDlpSite::YouTube {
+        refreshed.metadata = request.metadata.clone();
+    }
     Ok(refreshed)
+}
+
+async fn extract_site_with_transient_retry(raw_url: &str) -> Result<YtDlpInfo, YtDlpError> {
+    retry_transient_with_delays(|| extract(raw_url, None)).await
+}
+
+async fn retry_transient_with_delays<F, Fut>(mut attempt: F) -> Result<YtDlpInfo, YtDlpError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<YtDlpInfo, YtDlpError>>,
+{
+    for (retry_number, delay) in TRANSIENT_EXTRACTION_RETRY_DELAYS.into_iter().enumerate() {
+        match attempt().await {
+            Err(error) if is_transient_extraction_error(&error) => {
+                tracing::debug!(
+                    reason = "transient_provider_error",
+                    retry = retry_number + 1,
+                    "retrying yt-dlp extraction"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            result => return result,
+        }
+    }
+    attempt().await
+}
+
+fn is_transient_extraction_error(error: &YtDlpError) -> bool {
+    let YtDlpError::Failed { message, .. } = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    [
+        "unable to extract client id",
+        "remote end closed connection",
+        "connection reset by peer",
+        "connection aborted",
+        "connection refused",
+        "connection timed out",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "network unreachable",
+        "transient connection error",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
 }
 
 async fn extract_with_format_fallback(raw_url: &str) -> Result<YtDlpInfo, YtDlpError> {
@@ -555,7 +700,11 @@ fn sanitize_python_worker_error(error: Option<&str>) -> String {
             | "Sign in required"
             | "Video unavailable in this region"
             | "HTTP Error 429: Too Many Requests"
-            | "Requested format is not available",
+            | "Requested format is not available"
+            | "Unable to extract client id"
+            | "Transient connection error"
+            | "X tweet did not expose playable media"
+            | "yt-dlp returned no playable video",
         ) => error.expect("matched Some value").to_owned(),
         _ => "yt-dlp Python API extraction failed".to_owned(),
     }
@@ -733,6 +882,8 @@ fn arguments(raw_url: &str, cookies: Option<PathBuf>, extractor_args: Option<&st
         "--ignore-config".into(),
         "--dump-single-json".into(),
         "--no-playlist".into(),
+        "--playlist-items".into(),
+        "1".into(),
         "--skip-download".into(),
         "--no-warnings".into(),
         "--no-progress".into(),
@@ -793,15 +944,27 @@ fn should_retry_with_full_format_discovery(error: &YtDlpError) -> bool {
 fn track_request_from_info(
     requested_url: &str,
     info: YtDlpInfo,
+    site: YtDlpSite,
 ) -> Result<TrackRequest, YtDlpError> {
+    let info = select_primary_video(info)?;
     let stream_url = info
         .url
         .filter(|url| !url.is_empty())
         .ok_or(YtDlpError::MissingUrl)?;
+    let info_id = info.id.filter(|id| !id.is_empty());
+    let id = if site == YtDlpSite::X {
+        x_status_id(requested_url).or(info_id)
+    } else {
+        info_id
+    }
+    .ok_or(YtDlpError::MissingId)?;
     let canonical_url = info
         .webpage_url
         .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={}", info.id));
+        .unwrap_or_else(|| match site {
+            YtDlpSite::YouTube => format!("https://www.youtube.com/watch?v={id}"),
+            YtDlpSite::SoundCloud | YtDlpSite::X => requested_url.to_owned(),
+        });
     let headers = sanitize_headers(info.http_headers)?;
     let expires_at_unix = url_query_u64(&stream_url, "expire");
     let content_length = info
@@ -832,11 +995,16 @@ fn track_request_from_info(
         .uploader
         .filter(|v| !v.is_empty())
         .or_else(|| info.channel.filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "YouTube".to_owned());
-    let title = if info.title.is_empty() {
+        .unwrap_or_else(|| site.label().to_owned());
+    let title = if info.title.trim().is_empty() {
         canonical_url.clone()
     } else {
-        info.title
+        match site {
+            YtDlpSite::X => sanitize_x_title(&info.title)
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| canonical_url.clone()),
+            YtDlpSite::YouTube | YtDlpSite::SoundCloud => info.title,
+        }
     };
     let duration = if info.is_live {
         None
@@ -845,9 +1013,18 @@ fn track_request_from_info(
             .filter(|v| v.is_finite() && *v > 0.0 && *v <= 24.0 * 60.0 * 60.0)
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
     };
+    let canonical_key = match site {
+        YtDlpSite::YouTube => format!("youtube:video:{id}"),
+        YtDlpSite::SoundCloud => format!("soundcloud:tracks:{id}"),
+        YtDlpSite::X => format!("x:status:{id}"),
+    };
+    let thumbnail = info.thumbnail.and_then(|thumbnail| match site {
+        YtDlpSite::SoundCloud => soundcloud_thumbnail(&thumbnail),
+        YtDlpSite::YouTube | YtDlpSite::X => Some(thumbnail),
+    });
     Ok(TrackRequest::new(
-        "youtube",
-        format!("youtube:video:{}", info.id),
+        site.provider_id(),
+        canonical_key,
         requested_url.to_owned(),
         canonical_url.clone(),
         canonical_url.clone(),
@@ -856,10 +1033,90 @@ fn track_request_from_info(
             title,
             author,
             canonical_url,
-            info.thumbnail.map(Arc::<str>::from),
+            thumbnail.map(Arc::<str>::from),
             duration,
         ),
     ))
+}
+
+fn select_primary_video(mut info: YtDlpInfo) -> Result<YtDlpInfo, YtDlpError> {
+    if info.url.as_deref().is_some_and(|url| !url.is_empty()) {
+        return Ok(info);
+    }
+    for entry in info.entries.take().unwrap_or_default() {
+        let Ok(candidate) = serde_json::from_value::<YtDlpInfo>(entry) else {
+            continue;
+        };
+        if candidate.url.as_deref().is_some_and(|url| !url.is_empty()) {
+            return Ok(candidate);
+        }
+    }
+    Err(YtDlpError::MissingUrl)
+}
+
+fn x_status_id(raw_url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw_url).ok()?;
+    let segments = url.path_segments()?.collect::<Vec<_>>();
+    (segments.len() >= 3 && segments[1] == "status" && !segments[2].is_empty())
+        .then(|| segments[2].to_owned())
+}
+
+fn sanitize_x_title(raw: &str) -> Option<String> {
+    let mut clean = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let http = lower.find("http://");
+        let https = lower.find("https://");
+        let start = match (http, https) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(index), None) | (None, Some(index)) => Some(index),
+            (None, None) => None,
+        };
+        let Some(start) = start else {
+            clean.push_str(rest);
+            break;
+        };
+        clean.push_str(&rest[..start]);
+        let after_url = &rest[start..];
+        rest = after_url
+            .find(char::is_whitespace)
+            .map_or("", |end| &after_url[end..]);
+    }
+    let title = clean
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!title.is_empty()).then_some(title)
+}
+
+fn soundcloud_thumbnail(raw_url: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw_url).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "sndcdn.com" && !host.ends_with(".sndcdn.com") {
+        return None;
+    }
+    let path = url.path();
+    if path.to_ascii_lowercase().contains("default_avatar") {
+        return None;
+    }
+    let resized_path = path
+        .replace("-original.", "-t500x500.")
+        .replace("-large.", "-t500x500.");
+    if resized_path != path {
+        url.set_path(&resized_path);
+    }
+    Some(url.to_string())
 }
 
 fn sanitize_headers(
@@ -1010,11 +1267,41 @@ fn concurrency() -> usize {
 fn concise_stderr(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = redact_urls(&compact);
     if compact.chars().count() <= 500 {
         compact
     } else {
         format!("{}…", compact.chars().take(500).collect::<String>())
     }
+}
+
+fn redact_urls(text: &str) -> String {
+    let lowercase = text.to_ascii_lowercase();
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let http = lowercase[cursor..]
+            .find("http://")
+            .map(|index| cursor + index);
+        let https = lowercase[cursor..]
+            .find("https://")
+            .map(|index| cursor + index);
+        let start = match (http, https) {
+            (Some(left), Some(right)) => left.min(right),
+            (Some(index), None) | (None, Some(index)) => index,
+            (None, None) => {
+                output.push_str(&text[cursor..]);
+                break;
+            }
+        };
+        output.push_str(&text[cursor..start]);
+        let end = text[start..]
+            .find(char::is_whitespace)
+            .map_or(text.len(), |offset| start + offset);
+        output.push_str("<url>");
+        cursor = end;
+    }
+    output
 }
 
 fn classify_failure_message(message: &str) -> PlaybackFailureKind {
@@ -1162,8 +1449,17 @@ mod tests {
                 .any(|a| a == ["--ignore-config", "--dump-single-json"])
         );
         assert!(args.contains(&"--no-playlist".to_owned()));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--playlist-items", "1"])
+        );
         assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args.last().unwrap(), "https://www.youtube.com/watch?v=x");
+    }
+
+    #[test]
+    fn python_worker_limits_playlist_extraction_to_the_first_item() {
+        assert!(PYTHON_WORKER_SCRIPT.contains("\"playlist_items\": \"1\""));
     }
 
     #[test]
@@ -1259,6 +1555,302 @@ mod tests {
         assert_eq!(
             private.playback_failure_kind(),
             Some(PlaybackFailureKind::AccessRestricted)
+        );
+        for message in [
+            "Sign in required",
+            "Video unavailable in this region",
+            "HTTP Error 404: Not Found",
+            "X tweet did not expose playable media",
+        ] {
+            assert!(!is_transient_extraction_error(&YtDlpError::Failed {
+                status: "1".to_owned(),
+                message: message.to_owned(),
+            }));
+        }
+        assert!(is_transient_extraction_error(&YtDlpError::Failed {
+            status: "1".to_owned(),
+            message: "Transient connection error".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn parses_soundcloud_info_and_uses_a_medium_artwork_variant() {
+        let info = serde_json::from_value(serde_json::json!({
+            "id": 293,
+            "title": "Flickermood",
+            "uploader": "Forss",
+            "webpage_url": "https://soundcloud.com/forss/flickermood",
+            "thumbnail": "https://i1.sndcdn.com/artworks-cover-original.jpg",
+            "duration": 223.0,
+            "url": "https://playback.media-streaming.soundcloud.cloud/playlist.m3u8?token=private",
+            "protocol": "m3u8_native"
+        }))
+        .unwrap();
+        let request = track_request_from_info(
+            "https://soundcloud.com/forss/flickermood",
+            info,
+            YtDlpSite::SoundCloud,
+        )
+        .unwrap();
+
+        assert_eq!(request.provider_id.as_ref(), "soundcloud");
+        assert_eq!(request.canonical_key.as_ref(), "soundcloud:tracks:293");
+        assert_eq!(
+            request.canonical_url.as_ref(),
+            "https://soundcloud.com/forss/flickermood"
+        );
+        assert_eq!(request.metadata.title.as_ref(), "Flickermood");
+        assert_eq!(request.metadata.author.as_ref(), "Forss");
+        assert_eq!(request.metadata.duration, Some(Duration::from_secs(223)));
+        assert_eq!(
+            request.metadata.thumbnail_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-cover-t500x500.jpg")
+        );
+        assert!(matches!(request.prepared, PreparedSource::Hls { .. }));
+    }
+
+    #[test]
+    fn missing_soundcloud_fields_and_default_avatar_are_optional() {
+        let missing = serde_json::from_value(serde_json::json!({
+            "id": "sound-id",
+            "url": "https://media-streaming.soundcloud.cloud/audio.mp3",
+            "protocol": "https"
+        }))
+        .unwrap();
+        let request = track_request_from_info(
+            "https://soundcloud.com/artist/track",
+            missing,
+            YtDlpSite::SoundCloud,
+        )
+        .unwrap();
+        assert_eq!(request.canonical_key.as_ref(), "soundcloud:tracks:sound-id");
+        assert_eq!(
+            request.metadata.title.as_ref(),
+            request.canonical_url.as_ref()
+        );
+        assert_eq!(request.metadata.author.as_ref(), "SoundCloud");
+        assert_eq!(request.metadata.duration, None);
+        assert_eq!(request.metadata.thumbnail_url, None);
+
+        let avatar = soundcloud_thumbnail("https://i1.sndcdn.com/avatars-default_avatar-large.jpg");
+        assert_eq!(avatar, None);
+        assert_eq!(
+            soundcloud_thumbnail("http://i1.sndcdn.com/artworks-cover-large.jpg"),
+            None
+        );
+        assert_eq!(
+            soundcloud_thumbnail("https://artworks.sndcdn.com.evil.example/cover-large.jpg"),
+            None
+        );
+        assert_eq!(
+            soundcloud_thumbnail("https://i1.sndcdn.com/artworks-cover-large.jpg?token=secret"),
+            None
+        );
+    }
+
+    #[test]
+    fn x_playlist_info_uses_the_primary_video_and_status_key() {
+        let info = serde_json::from_value(serde_json::json!({
+            "id": "playlist-id",
+            "entries": [
+                {
+                    "id": "first-video",
+                    "title": "A first line\nhttps://t.co/removed\nA second line",
+                    "uploader": "A user",
+                    "webpage_url": "https://x.com/user/status/12345",
+                    "duration": 17.9,
+                    "url": "https://video.twimg.com/first.m3u8?token=private",
+                    "protocol": "m3u8_native"
+                },
+                {
+                    "id": "second-video",
+                    "title": "A different video",
+                    "url": "https://video.twimg.com/second.m3u8"
+                }
+            ]
+        }))
+        .unwrap();
+        let request =
+            track_request_from_info("https://twitter.com/user/status/12345", info, YtDlpSite::X)
+                .unwrap();
+
+        assert_eq!(request.provider_id.as_ref(), "x");
+        assert_eq!(request.canonical_key.as_ref(), "x:status:12345");
+        assert_eq!(
+            request.canonical_url.as_ref(),
+            "https://x.com/user/status/12345"
+        );
+        assert_eq!(
+            request.metadata.title.as_ref(),
+            "A first line A second line"
+        );
+        assert_eq!(request.metadata.author.as_ref(), "A user");
+        assert_eq!(
+            request.metadata.duration,
+            Some(Duration::from_secs_f64(17.9))
+        );
+        assert!(matches!(request.prepared, PreparedSource::Hls { .. }));
+    }
+
+    #[test]
+    fn soundcloud_set_info_keeps_only_the_first_track() {
+        let info = serde_json::from_value(serde_json::json!({
+            "entries": [
+                {
+                    "id": "first-track",
+                    "title": "First track",
+                    "webpage_url": "https://soundcloud.com/artist/first-track",
+                    "url": "https://media-streaming.soundcloud.cloud/first.m3u8",
+                    "protocol": "m3u8_native"
+                },
+                {
+                    "id": "second-track",
+                    "title": "Second track",
+                    "webpage_url": "https://soundcloud.com/artist/second-track",
+                    "url": "https://media-streaming.soundcloud.cloud/second.m3u8",
+                    "protocol": "m3u8_native"
+                }
+            ]
+        }))
+        .unwrap();
+        let request = track_request_from_info(
+            "https://soundcloud.com/artist/sets/example",
+            info,
+            YtDlpSite::SoundCloud,
+        )
+        .unwrap();
+        assert_eq!(
+            request.canonical_key.as_ref(),
+            "soundcloud:tracks:first-track"
+        );
+        assert_eq!(request.metadata.title.as_ref(), "First track");
+        assert_eq!(
+            request.canonical_url.as_ref(),
+            "https://soundcloud.com/artist/first-track"
+        );
+    }
+
+    #[test]
+    fn youtube_info_keeps_its_existing_canonical_identity() {
+        let info = serde_json::from_value(serde_json::json!({
+            "id": "video-id",
+            "title": "Title",
+            "uploader": "Channel",
+            "webpage_url": "https://www.youtube.com/watch?v=video-id",
+            "url": "https://rr1.googlevideo.com/videoplayback?expire=123",
+            "protocol": "https"
+        }))
+        .unwrap();
+        let request =
+            track_request_from_info("https://youtu.be/video-id", info, YtDlpSite::YouTube).unwrap();
+        assert_eq!(request.provider_id.as_ref(), "youtube");
+        assert_eq!(request.canonical_key.as_ref(), "youtube:video:video-id");
+        assert_eq!(
+            request.canonical_url.as_ref(),
+            "https://www.youtube.com/watch?v=video-id"
+        );
+    }
+
+    #[test]
+    fn an_x_post_without_video_keeps_the_provider_error_text() {
+        let info = serde_json::from_value(serde_json::json!({
+            "id": "12345",
+            "entries": []
+        }))
+        .unwrap();
+        let error = track_request_from_info("https://x.com/user/status/12345", info, YtDlpSite::X)
+            .unwrap_err();
+        assert_eq!(
+            resolve_error(YtDlpSite::X, error).to_string(),
+            "failed to parse provider payload: X tweet did not expose playable media"
+        );
+    }
+
+    #[test]
+    fn python_worker_no_video_error_keeps_the_x_no_media_message() {
+        let message = sanitize_python_worker_error(Some("yt-dlp returned no playable video"));
+        let error = YtDlpError::Failed {
+            status: "python-worker".to_owned(),
+            message,
+        };
+
+        assert_eq!(
+            resolve_error(YtDlpSite::X, error).to_string(),
+            "failed to parse provider payload: X tweet did not expose playable media"
+        );
+        assert_eq!(
+            resolve_error(
+                YtDlpSite::YouTube,
+                YtDlpError::Failed {
+                    status: "python-worker".to_owned(),
+                    message: "yt-dlp returned no playable video".to_owned(),
+                },
+            )
+            .to_string(),
+            "YouTube extraction failed: yt-dlp failed with status python-worker: yt-dlp returned no playable video"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_transient_provider_extraction_twice_and_no_other_errors() {
+        let info: YtDlpInfo = serde_json::from_value(serde_json::json!({
+            "id": "sound-id",
+            "url": "https://media-streaming.soundcloud.cloud/audio.mp3"
+        }))
+        .unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempt_count = Arc::clone(&attempts);
+        let mut results = std::collections::VecDeque::from([
+            Err(YtDlpError::Failed {
+                status: "1".to_owned(),
+                message: "Connection aborted: Remote end closed connection without response"
+                    .to_owned(),
+            }),
+            Err(YtDlpError::Failed {
+                status: "1".to_owned(),
+                message: "Unable to extract client id".to_owned(),
+            }),
+            Ok(info),
+        ]);
+        let retry = tokio::spawn(async move {
+            retry_transient_with_delays(|| {
+                attempt_count.fetch_add(1, Ordering::SeqCst);
+                let result = results.pop_front().expect("one scripted extraction result");
+                async move { result }
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let result = retry.await.unwrap();
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let mut attempts = 0;
+        let result = retry_transient_with_delays(|| {
+            attempts += 1;
+            async {
+                Err(YtDlpError::Failed {
+                    status: "1".to_owned(),
+                    message: "Sign in required: This video is private and unavailable in this region (404)"
+                        .to_owned(),
+                })
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn signed_urls_are_removed_from_yt_dlp_errors() {
+        assert_eq!(
+            redact_urls("ERROR: failed https://media.test/a.m3u8?signature=secret"),
+            "ERROR: failed <url>"
         );
     }
     #[test]
@@ -1544,7 +2136,7 @@ mod tests {
             .await
             .unwrap();
         let info: YtDlpInfo = serde_json::from_slice(&output).unwrap();
-        assert_eq!(info.id, "abc");
+        assert_eq!(info.id.as_deref(), Some("abc"));
         let _ = std::fs::remove_file(path);
     }
 }
