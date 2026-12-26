@@ -16,9 +16,10 @@ use tokio::sync::{Mutex, Semaphore};
 use wotoha_contracts::{MediaBackend, PlaybackFailureKind};
 use wotoha_core::{
     PreparedSource, TrackRequest,
+    attachment::is_discord_attachment_url,
     url::{
         is_allowed_prepared_url, is_allowed_runtime_redirect_url, is_allowed_source_url,
-        summarize_url_for_logs,
+        is_allowed_track_url, summarize_url_for_logs,
     },
 };
 
@@ -140,9 +141,9 @@ impl MediaResolver {
             .redirect(Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
-                } else if wotoha_core::url::is_allowed_track_url(attempt.url().as_str())
-                    || is_allowed_runtime_redirect_url(attempt.url().as_str())
-                {
+                } else if attempt.previous().first().is_some_and(|initial| {
+                    is_allowed_probe_redirect(initial.as_str(), attempt.url().as_str())
+                }) {
                     attempt.follow()
                 } else {
                     attempt.error("redirect target host is not allowed")
@@ -520,6 +521,14 @@ impl MediaResolver {
     }
 }
 
+fn is_allowed_probe_redirect(initial_url: &str, target_url: &str) -> bool {
+    if is_discord_attachment_url(initial_url) {
+        is_discord_attachment_url(target_url)
+    } else {
+        is_allowed_track_url(target_url) || is_allowed_runtime_redirect_url(target_url)
+    }
+}
+
 fn prepared_source_is_stale(request: &TrackRequest) -> bool {
     let Some(expires_at_unix) = request.prepared.expires_at_unix() else {
         return false;
@@ -699,6 +708,27 @@ where
 mod tests {
     use super::*;
     use wotoha_core::TrackMetadata;
+
+    #[test]
+    fn probe_redirects_keep_attachment_sources_on_the_discord_attachment_host() {
+        let attachment = "https://cdn.discordapp.com/attachments/1/2/song.mp3?ex=ffffffff";
+        assert!(is_allowed_probe_redirect(
+            attachment,
+            "https://cdn.discordapp.com/attachments/1/2/moved.mp3?ex=ffffffff"
+        ));
+        assert!(!is_allowed_probe_redirect(
+            attachment,
+            "https://youtu.be/dQw4w9WgXcQ"
+        ));
+        assert!(!is_allowed_probe_redirect(
+            attachment,
+            "https://cdn.discordapp.com/avatars/1/hash.png"
+        ));
+        assert!(!is_allowed_probe_redirect(
+            "https://youtu.be/dQw4w9WgXcQ",
+            attachment
+        ));
+    }
 
     fn sample_request(expires_at_unix: Option<u64>) -> TrackRequest {
         TrackRequest::new(

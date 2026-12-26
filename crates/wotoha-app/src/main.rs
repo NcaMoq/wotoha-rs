@@ -769,6 +769,13 @@ where
         self.inner.notify_state_update(guild_id);
     }
 
+    async fn preflight_source(&self, source_url: &str) -> Result<(), Self::Error> {
+        self.inner
+            .preflight_source(source_url)
+            .await
+            .map_err(ConfiguredPlaybackError::Inner)
+    }
+
     async fn enqueue(
         &self,
         guild_id: GuildKey,

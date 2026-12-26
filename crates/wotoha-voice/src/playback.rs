@@ -4067,6 +4067,15 @@ where
         self.notify_state(guild_id);
     }
 
+    async fn preflight_source(&self, source_url: &str) -> Result<(), Self::Error> {
+        self.inner
+            .media
+            .resolve(source_url)
+            .await
+            .map(|_| ())
+            .map_err(PlaybackError::Resolve)
+    }
+
     async fn enqueue(
         &self,
         guild_id: GuildKey,

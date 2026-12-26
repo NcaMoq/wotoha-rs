@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     io::Cursor,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -97,7 +98,16 @@ pub(crate) fn avatar_url(user_id: u64, avatar_hash: Option<&str>) -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AvatarApiError {
     RateLimited,
+    NotFound,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AvatarDeleteOutcome {
+    Deleted,
+    Missing,
+    InUse,
+    Failed,
 }
 
 #[async_trait]
@@ -315,6 +325,19 @@ impl AvatarEmojiManager {
                 .is_none_or(|last| last.elapsed() >= Duration::from_secs(24 * 60 * 60))
     }
 
+    pub fn cleanup_delay(&self) -> Option<Duration> {
+        let state = self.state.lock().expect("avatar emoji state lock");
+        if !state.loaded {
+            return None;
+        }
+        Some(
+            state
+                .last_cleanup
+                .map(|last| Duration::from_secs(24 * 60 * 60).saturating_sub(last.elapsed()))
+                .unwrap_or_default(),
+        )
+    }
+
     pub fn cleanup_candidates(&self, in_use_ids: &HashSet<u64>, now_ms: u64) -> Vec<u64> {
         let mut state = self.state.lock().expect("avatar emoji state lock");
         if !state.loaded
@@ -340,6 +363,32 @@ impl AvatarEmojiManager {
             .remove(&id)
     }
 
+    pub async fn delete_if_unused<F>(
+        &self,
+        api: &dyn AvatarEmojiApi,
+        id: u64,
+        is_used: F,
+    ) -> AvatarDeleteOutcome
+    where
+        F: Future<Output = bool>,
+    {
+        let Some(emoji) = self.hide_for_delete(id) else {
+            return AvatarDeleteOutcome::Missing;
+        };
+        if is_used.await {
+            self.restore_lookup(emoji);
+            return AvatarDeleteOutcome::InUse;
+        }
+        match api.delete_emoji(id).await {
+            Ok(()) => AvatarDeleteOutcome::Deleted,
+            Err(AvatarApiError::NotFound) => AvatarDeleteOutcome::Missing,
+            Err(_) => {
+                self.restore_lookup(emoji);
+                AvatarDeleteOutcome::Failed
+            }
+        }
+    }
+
     pub fn emojis_for_user_except(&self, user_id: u64, keep_id: u64) -> Vec<AvatarEmoji> {
         self.state
             .lock()
@@ -362,8 +411,7 @@ impl AvatarEmojiManager {
         }
     }
 
-    #[cfg(test)]
-    fn is_loaded(&self) -> bool {
+    pub(crate) fn is_loaded(&self) -> bool {
         self.state.lock().expect("avatar emoji state lock").loaded
     }
 }
@@ -616,7 +664,16 @@ impl AvatarEmojiApi for SerenityAvatarEmojiApi {
         self.context
             .delete_application_emoji(EmojiId::new(id))
             .await
-            .map_err(map_serenity_error)
+            .map_err(|error| match error {
+                serenity::Error::Http(ref http_error)
+                    if http_error
+                        .status_code()
+                        .is_some_and(|status| status.as_u16() == 404) =>
+                {
+                    AvatarApiError::NotFound
+                }
+                other => map_serenity_error(other),
+            })
     }
 }
 
@@ -654,6 +711,7 @@ mod tests {
         delete_calls: AtomicUsize,
         fail_list: Mutex<bool>,
         fail_create: Mutex<bool>,
+        delete_error: Mutex<Option<AvatarApiError>>,
         png: Vec<u8>,
     }
 
@@ -686,7 +744,10 @@ mod tests {
 
         async fn delete_emoji(&self, _: u64) -> Result<(), AvatarApiError> {
             self.delete_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            match *self.delete_error.lock().unwrap() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         }
     }
 
@@ -911,6 +972,35 @@ mod tests {
             .unwrap();
         assert_ne!(old.id, new.id);
         assert_eq!(manager.emojis_for_user_except(55, new.id), vec![old]);
+    }
+
+    #[tokio::test]
+    async fn used_avatar_is_restored_without_a_delete_and_missing_avatar_stays_removed() {
+        let emoji = AvatarEmoji {
+            name: "u_55_abcdef01".to_owned(),
+            id: 9_000_000_000_000_000,
+        };
+        let api = FakeApi {
+            listed: Mutex::new(vec![emoji.clone()]),
+            delete_error: Mutex::new(Some(AvatarApiError::NotFound)),
+            ..FakeApi::default()
+        };
+        let manager = AvatarEmojiManager::default();
+        manager.load_after_ready(&api).await;
+
+        let used = manager
+            .delete_if_unused(&api, emoji.id, async { true })
+            .await;
+        assert_eq!(used, AvatarDeleteOutcome::InUse);
+        assert_eq!(manager.lookup(55), Some(emoji.clone()));
+        assert_eq!(api.delete_calls.load(Ordering::SeqCst), 0);
+
+        let missing = manager
+            .delete_if_unused(&api, emoji.id, async { false })
+            .await;
+        assert_eq!(missing, AvatarDeleteOutcome::Missing);
+        assert_eq!(manager.lookup(55), None);
+        assert_eq!(api.delete_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

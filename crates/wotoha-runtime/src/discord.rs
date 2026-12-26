@@ -4,18 +4,19 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use dashmap::DashMap;
 use futures::future::join_all;
 use serenity::{
     all::{
-        ActivityData, ChannelId, Colour, Command, CommandInteraction, CommandOptionType,
-        ComponentInteraction, Context, CreateAllowedMentions, CreateCommand, CreateCommandOption,
-        CreateEmbed, CreateInteractionResponse, CreateInteractionResponseFollowup,
-        CreateInteractionResponseMessage, EditInteractionResponse, Guild, Interaction,
-        MessageFlags, Ready, UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
+        ActivityData, ChannelId, Colour, Command, CommandDataOptionValue, CommandInteraction,
+        CommandOptionType, CommandType, ComponentInteraction, Context, CreateAllowedMentions,
+        CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponse,
+        CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
+        EditInteractionResponse, Guild, Interaction, MessageFlags, Ready, ResolvedTarget,
+        UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
     },
     async_trait,
     builder::CreateMessage,
@@ -39,19 +40,23 @@ use wotoha_core::{
     operational_metrics,
     ui::{
         BUTTON_AUTOMIX, BUTTON_LOOP, BUTTON_QUEUE, BUTTON_SHUFFLE, BUTTON_SKIP, COLOR_ERROR,
-        COLOR_INFO, MSG_ALLOWED_URL_ONLY, MSG_JOIN_ACTIVE_VOICE, MSG_JOIN_VOICE_FIRST,
-        MSG_NO_TRACK_PLAYING, MSG_PLAYING_IN_ANOTHER_VOICE, MSG_QUEUE_EMPTY,
-        PLAY_COMMAND_DESCRIPTION, PLAY_COMMAND_NAME, PLAY_COMMAND_URL_MAX_LENGTH,
-        PLAY_COMMAND_URL_OPTION,
+        COLOR_INFO, MSG_JOIN_ACTIVE_VOICE, MSG_JOIN_VOICE_FIRST, MSG_NO_TRACK_PLAYING,
+        MSG_PLAYING_IN_ANOTHER_VOICE, MSG_QUEUE_EMPTY, MSG_UNSUPPORTED_PLAY_SOURCE,
+        PLAY_COMMAND_DESCRIPTION, PLAY_COMMAND_FILE_OPTION, PLAY_COMMAND_NAME,
+        PLAY_COMMAND_URL_MAX_LENGTH, PLAY_COMMAND_URL_OPTION,
     },
-    url::summarize_url_for_logs,
 };
 
 use crate::{
     SongbirdRuntime,
     avatar_emoji::{
-        AvatarEmojiApi, AvatarEmojiManager, AvatarRequestSource, SerenityAvatarEmojiApi,
-        now_unix_millis,
+        AvatarDeleteOutcome, AvatarEmojiApi, AvatarEmojiManager, AvatarRequestSource,
+        SerenityAvatarEmojiApi, now_unix_millis,
+    },
+    play_request::{
+        AttachmentInput, CommandSyncAction, DirectPlayInputError, ExistingCommandShape,
+        KnownCommand, MESSAGE_PLAY_COMMAND_NAME, PlaySource, choose_direct_play_source,
+        command_sync_plan, select_message_payload,
     },
     player_panel::{
         LatestAddition, PanelEditDecision, PanelHttpFailureAction, PlayReplyVisibility,
@@ -167,6 +172,7 @@ struct ModeNicknameState {
 struct StartupState {
     boot_tasks_done: AtomicBool,
     restore_finished: AtomicBool,
+    avatar_cleanup_started: AtomicBool,
     last_status_guild_count: AtomicUsize,
     shutting_down: AtomicBool,
 }
@@ -201,11 +207,25 @@ fn panel_finalization_decision(
     }
 }
 
+async fn wait_for_gateway_shutdown(startup: Arc<StartupState>) {
+    while !startup.shutting_down.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 struct PlayPanelRequest<'a> {
     request: &'a TrackRequest,
     requested_by: UserKey,
     public_defer: bool,
     reported_now_playing: bool,
+    private_reply: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct BatchReply {
+    failed_before_play: usize,
+    expired_before_play: usize,
+    omitted_count: usize,
 }
 
 fn panel_request_failure(
@@ -314,6 +334,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             startup: Arc::new(StartupState {
                 boot_tasks_done: AtomicBool::new(false),
                 restore_finished: AtomicBool::new(false),
+                avatar_cleanup_started: AtomicBool::new(false),
                 last_status_guild_count: AtomicUsize::new(usize::MAX),
                 shutting_down: AtomicBool::new(false),
             }),
@@ -596,6 +617,65 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         });
     }
 
+    fn start_avatar_emoji_cleanup_task(&self, ctx: &Context) {
+        if self
+            .startup
+            .avatar_cleanup_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let api = match SerenityAvatarEmojiApi::new(ctx) {
+                Ok(api) => api,
+                Err(_) => {
+                    gateway
+                        .startup
+                        .avatar_cleanup_started
+                        .store(false, Ordering::Release);
+                    warn!("failed to initialize player avatar cleanup");
+                    return;
+                }
+            };
+            loop {
+                if gateway.startup.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+                if gateway.startup.restore_finished.load(Ordering::Acquire)
+                    && gateway.avatar_emojis.is_loaded()
+                {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = wait_for_gateway_shutdown(gateway.startup.clone()) => return,
+                }
+            }
+            loop {
+                let Some(delay) = gateway.avatar_emojis.cleanup_delay() else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = wait_for_gateway_shutdown(gateway.startup.clone()) => return,
+                    }
+                    continue;
+                };
+                let delay = delay.max(Duration::from_secs(1));
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {
+                        tokio::select! {
+                            _ = gateway.cleanup_avatar_emojis(&api) => {}
+                            _ = wait_for_gateway_shutdown(gateway.startup.clone()) => return,
+                        }
+                    }
+                    _ = wait_for_gateway_shutdown(gateway.startup.clone()) => return,
+                }
+            }
+        });
+    }
+
     fn schedule_avatar_emoji_request(
         &self,
         ctx: &Context,
@@ -623,18 +703,20 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 return;
             };
             gateway.notify_panels_for_requester(user_id).await;
-            let old_emojis = gateway
-                .avatar_emojis
-                .emojis_for_user_except(user_id.get(), emoji.id);
-            if !old_emojis.is_empty() {
-                tokio::time::sleep(PLAYER_PANEL_DEBOUNCE + Duration::from_millis(200)).await;
-                for old_emoji in old_emojis {
-                    gateway
-                        .delete_avatar_emoji_if_unused(&api, old_emoji.id)
-                        .await;
+            if gateway.startup.restore_finished.load(Ordering::Acquire) {
+                let old_emojis = gateway
+                    .avatar_emojis
+                    .emojis_for_user_except(user_id.get(), emoji.id);
+                if !old_emojis.is_empty() {
+                    tokio::time::sleep(PLAYER_PANEL_DEBOUNCE + Duration::from_millis(200)).await;
+                    for old_emoji in old_emojis {
+                        gateway
+                            .delete_avatar_emoji_if_unused(&api, old_emoji.id)
+                            .await;
+                    }
                 }
+                gateway.cleanup_avatar_emojis(&api).await;
             }
-            gateway.cleanup_avatar_emojis(&api).await;
         });
     }
 
@@ -679,15 +761,21 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
     }
 
     async fn delete_avatar_emoji_if_unused(&self, api: &dyn AvatarEmojiApi, id: u64) {
-        let Some(emoji) = self.avatar_emojis.hide_for_delete(id) else {
+        let Some(emoji) = self
+            .avatar_emojis
+            .registered_emojis()
+            .into_iter()
+            .find(|emoji| emoji.id == id)
+        else {
             return;
         };
-        if self.panel_uses_avatar_emoji(id, &emoji.name).await {
-            self.avatar_emojis.restore_lookup(emoji);
-            return;
-        }
-        if api.delete_emoji(id).await.is_err() {
-            self.avatar_emojis.restore_lookup(emoji);
+        let outcome = self
+            .avatar_emojis
+            .delete_if_unused(api, id, async {
+                self.panel_uses_avatar_emoji(id, &emoji.name).await
+            })
+            .await;
+        if outcome == AvatarDeleteOutcome::Failed {
             warn!("failed to delete old player avatar emoji");
         }
     }
@@ -695,6 +783,16 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
     async fn cleanup_avatar_emojis(&self, api: &dyn AvatarEmojiApi) {
         if !self.avatar_emojis.cleanup_due() {
             return;
+        }
+        for guild_key in self.player_panels.guild_ids() {
+            let _panel_guard = self.player_panels.lock(guild_key).await;
+            if self
+                .player_panels
+                .get(guild_key)
+                .is_some_and(|panel| panel.last_payload.is_empty())
+            {
+                return;
+            }
         }
         let registered = self.avatar_emojis.registered_emojis();
         let mut in_use = HashSet::new();
@@ -760,11 +858,12 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             })
         };
         let latest_addition = requested_addition.or(live_existing_addition);
-        let reply = if now_playing {
+        let default_reply = if now_playing {
             format!("「{}」を再生中です", reply_title(play.request))
         } else {
             queue_addition_reply(&reply_title(play.request))
         };
+        let reply = play.private_reply.as_deref().unwrap_or(&default_reply);
 
         if let Some(mut current_panel) = existing_panel {
             let addition_changed = current_panel.latest_addition != latest_addition;
@@ -774,7 +873,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     self.control.notify_state_update(guild_key);
                 }
                 if play.public_defer {
-                    return respond_to_public_play_defer_content(ctx, command, &reply).await;
+                    return respond_to_public_play_defer_content(ctx, command, reply).await;
                 }
                 command
                     .edit_response(
@@ -790,7 +889,12 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
 
         let Some(snapshot) = snapshot else {
             return self
-                .respond_to_play_panel_failure(ctx, command, play.public_defer)
+                .respond_to_play_panel_failure(
+                    ctx,
+                    command,
+                    play.public_defer,
+                    play.private_reply.as_deref(),
+                )
                 .await;
         };
         let preview = queue.as_ref();
@@ -837,7 +941,12 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     "failed to publish player panel"
                 );
                 return self
-                    .respond_to_play_panel_failure(ctx, command, play.public_defer)
+                    .respond_to_play_panel_failure(
+                        ctx,
+                        command,
+                        play.public_defer,
+                        play.private_reply.as_deref(),
+                    )
                     .await;
             }
         };
@@ -888,7 +997,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     )
                     .await?;
             } else {
-                return respond_to_deleted_public_play_defer_content(ctx, command, &reply).await;
+                return respond_to_deleted_public_play_defer_content(ctx, command, reply).await;
             }
             return Ok(());
         };
@@ -925,6 +1034,16 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         .allowed_mentions(CreateAllowedMentions::new()),
                 )
                 .await?;
+        } else if let Some(private_reply) = play.private_reply.as_deref() {
+            command
+                .create_followup(
+                    &ctx.http,
+                    CreateInteractionResponseFollowup::new()
+                        .flags(MessageFlags::EPHEMERAL)
+                        .allowed_mentions(CreateAllowedMentions::new())
+                        .content(private_reply),
+                )
+                .await?;
         }
         self.control.notify_state_update(guild_key);
         Ok(())
@@ -951,12 +1070,17 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         ctx: &Context,
         command: &CommandInteraction,
         public_defer: bool,
+        private_reply: Option<&str>,
     ) -> serenity::Result<()> {
-        let message = "再生は開始しましたが、プレイヤーパネルを送信できませんでした。";
+        let message = private_reply
+            .map(|reply| format!("{reply} プレイヤーパネルを送信できませんでした。"))
+            .unwrap_or_else(|| {
+                "再生は開始しましたが、プレイヤーパネルを送信できませんでした。".to_owned()
+            });
         if public_defer {
-            respond_to_public_play_defer(ctx, command, error_embed(message)).await
+            respond_to_public_play_defer(ctx, command, error_embed(&message)).await
         } else {
-            respond_to_deferred_play_message(ctx, command, false, message).await
+            respond_to_deferred_play_message(ctx, command, false, &message).await
         }
     }
 
@@ -1661,35 +1785,54 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         ctx: &Context,
         command: &CommandInteraction,
     ) -> serenity::Result<()> {
-        let interaction_started = Instant::now();
-        let Some(guild_id) = command.guild_id else {
-            return Ok(());
-        };
-
-        let source_url = command
+        let url = command
             .data
             .options
             .iter()
             .find(|option| option.name == PLAY_COMMAND_URL_OPTION)
-            .and_then(|option| option.value.as_str())
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
-        let source_url_log = summarize_url_for_logs(&source_url);
-        append_debug_log(format!(
-            "discord: /play received guild_id={} user_id={} url={source_url_log}",
-            guild_id.get(),
-            command.user.id.get()
-        ));
-        info!(
-            guild_id = guild_id.get(),
-            user_id = command.user.id.get(),
-            source = source_url_log.as_str(),
-            "received play command"
-        );
+            .and_then(|option| option.value.as_str());
+        let file = command
+            .data
+            .options
+            .iter()
+            .find(|option| option.name == PLAY_COMMAND_FILE_OPTION)
+            .and_then(|option| match &option.value {
+                CommandDataOptionValue::Attachment(id) => command.data.resolved.attachments.get(id),
+                _ => None,
+            })
+            .map(|attachment| AttachmentInput {
+                url: &attachment.url,
+                filename: &attachment.filename,
+                title: attachment.title.as_deref(),
+                content_type: attachment.content_type.as_deref(),
+            });
+        let source = match choose_direct_play_source(url, file, unix_now_seconds()) {
+            Ok(source) => source,
+            Err(error) => {
+                let message = direct_play_input_error_message(error);
+                return command
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .ephemeral(true)
+                                .allowed_mentions(CreateAllowedMentions::new())
+                                .embed(error_embed(message)),
+                        ),
+                    )
+                    .await;
+            }
+        };
+        self.handle_play_sources(ctx, command, vec![source], None)
+            .await
+    }
 
-        if !wotoha_core::url::is_allowed_track_url(&source_url) {
-            append_debug_log("discord: /play rejected by allowlist");
+    async fn handle_message_play(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+    ) -> serenity::Result<()> {
+        let Some(ResolvedTarget::Message(message)) = command.data.target() else {
             return command
                 .create_response(
                     &ctx.http,
@@ -1697,14 +1840,112 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         CreateInteractionResponseMessage::new()
                             .ephemeral(true)
                             .allowed_mentions(CreateAllowedMentions::new())
-                            .embed(error_embed(MSG_ALLOWED_URL_ONLY)),
+                            .content("対象のメッセージを読み取れませんでした。"),
+                    ),
+                )
+                .await;
+        };
+
+        let primary_inputs = message
+            .attachments
+            .iter()
+            .map(|attachment| AttachmentInput {
+                url: &attachment.url,
+                filename: &attachment.filename,
+                title: attachment.title.as_deref(),
+                content_type: attachment.content_type.as_deref(),
+            })
+            .collect::<Vec<_>>();
+        let snapshot_inputs = message
+            .message_snapshots
+            .iter()
+            .flat_map(|snapshot| snapshot.attachments.iter())
+            .map(|attachment| AttachmentInput {
+                url: &attachment.url,
+                filename: &attachment.filename,
+                title: attachment.title.as_deref(),
+                content_type: attachment.content_type.as_deref(),
+            })
+            .collect::<Vec<_>>();
+        let snapshot_texts = message
+            .message_snapshots
+            .iter()
+            .map(|snapshot| snapshot.content.as_str())
+            .collect::<Vec<_>>();
+        let selection = select_message_payload(
+            &primary_inputs,
+            &message.content,
+            &snapshot_inputs,
+            &snapshot_texts,
+            unix_now_seconds(),
+        );
+        info!(
+            attachment_count = selection.attachment_count,
+            playable_attachment_count = selection.playable_attachment_count,
+            text_empty = message.content.trim().is_empty(),
+            "message play input inspected"
+        );
+
+        if selection.sources.is_empty() {
+            let message = if selection.failed_count > 0 {
+                message_play_summary(
+                    0,
+                    selection.failed_count,
+                    selection.omitted_count,
+                    selection.expired_count,
+                )
+            } else {
+                "対応する音声ファイルまたは対応URLが見つかりませんでした。".to_owned()
+            };
+            return command
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .ephemeral(true)
+                            .allowed_mentions(CreateAllowedMentions::new())
+                            .content(message),
                     ),
                 )
                 .await;
         }
+        let batch = BatchReply {
+            failed_before_play: selection.failed_count,
+            expired_before_play: selection.expired_count,
+            omitted_count: selection.omitted_count,
+        };
+        self.handle_play_sources(ctx, command, selection.sources, Some(batch))
+            .await
+    }
+
+    async fn handle_play_sources(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        sources: Vec<PlaySource>,
+        batch: Option<BatchReply>,
+    ) -> serenity::Result<()> {
+        let interaction_started = Instant::now();
+        let Some(guild_id) = command.guild_id else {
+            return Ok(());
+        };
+        let guild_key = GuildKey::new(guild_id.get());
+        if batch.is_none() {
+            append_debug_log(format!(
+                "discord: play request received guild_id={} user_id={} source_count={}",
+                guild_id.get(),
+                command.user.id.get(),
+                sources.len()
+            ));
+            info!(
+                guild_id = guild_id.get(),
+                user_id = command.user.id.get(),
+                source_count = sources.len(),
+                "received play request"
+            );
+        }
 
         let Some(user_channel) = self.user_voice_channel(ctx, guild_id, command.user.id) else {
-            append_debug_log("discord: /play rejected because user not in voice");
             return command
                 .create_response(
                     &ctx.http,
@@ -1717,8 +1958,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 )
                 .await;
         };
-
-        let guild_key = GuildKey::new(guild_id.get());
         let public_defer = play_reply_visibility(self.player_panels.contains(guild_key))
             == PlayReplyVisibility::PublicPanel;
         let user_channel_key = ChannelKey::new(user_channel.get());
@@ -1728,10 +1967,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         {
             VoiceActionAccess::NoActiveChannel | VoiceActionAccess::SameChannel { .. } => {}
             VoiceActionAccess::DifferentChannel { .. } => {
-                append_debug_log(
-                    "discord: /play rejected because bot is active in another voice channel",
-                );
-                command
+                return command
                     .create_response(
                         &ctx.http,
                         CreateInteractionResponse::Message(
@@ -1741,11 +1977,10 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                                 .embed(error_embed(MSG_PLAYING_IN_ANOTHER_VOICE)),
                         ),
                     )
-                    .await?;
-                return Ok(());
+                    .await;
             }
             VoiceActionAccess::UserNotInVoice => {
-                command
+                return command
                     .create_response(
                         &ctx.http,
                         CreateInteractionResponse::Message(
@@ -1755,8 +1990,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                                 .embed(error_embed(MSG_JOIN_VOICE_FIRST)),
                         ),
                     )
-                    .await?;
-                return Ok(());
+                    .await;
             }
         }
 
@@ -1765,9 +1999,42 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             .await?;
         operational_metrics().observe_interaction_ack(interaction_started.elapsed());
 
-        // Serialize the active-channel check and connection reservation per
-        // guild. A second /play must re-read the caller's voice state after
-        // acquiring this lock because its initial check may have raced.
+        let mut failure_count = batch.map_or(0, |batch| batch.failed_before_play);
+        let expired_count = batch.map_or(0, |batch| batch.expired_before_play);
+        let mut last_failure_message = None;
+        let mut playable_sources = Vec::with_capacity(sources.len());
+        for source in sources {
+            if !source.is_attachment {
+                playable_sources.push(source);
+                continue;
+            }
+            match self.control.preflight_source(&source.url).await {
+                Ok(()) => playable_sources.push(source),
+                Err(error) => {
+                    failure_count += 1;
+                    last_failure_message = Some(
+                        playback_failure_message(self.control.playback_failure_kind(&error))
+                            .to_owned(),
+                    );
+                    warn!("Discord attachment preflight failed");
+                }
+            }
+        }
+        let sources = playable_sources;
+        if sources.is_empty() {
+            let message = batch.map_or_else(
+                || {
+                    last_failure_message
+                        .as_deref()
+                        .unwrap_or("再生できる音源を確認できませんでした。")
+                        .to_owned()
+                },
+                |batch| message_play_summary(0, failure_count, batch.omitted_count, expired_count),
+            );
+            respond_to_deferred_play_message(ctx, command, public_defer, &message).await?;
+            return Ok(());
+        }
+
         let voice_operation_lock = self
             .voice_operation_locks
             .entry(guild_key)
@@ -1802,7 +2069,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 return Ok(());
             }
         }
-
         let joined_now = match self
             .runtime
             .ensure_joined(guild_key, user_channel_key)
@@ -1824,7 +2090,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         };
         self.active_voice_channels
             .insert(guild_key, user_channel_key);
-
         let bot_user_id = UserKey::new(ctx.cache.current_user().id.get());
         let guild_cache_available = ctx.cache.guild(guild_id).is_some();
         let voice_decision = self.control.bootstrap_voice_state(
@@ -1841,108 +2106,130 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 .await?;
             return Ok(());
         }
-
-        // The connection and voice index are now committed, so later /play
-        // requests can safely validate their channel while this request
-        // resolves and queues media.
         drop(_voice_operation);
 
-        match self
-            .control
-            .play_as(guild_key, &source_url, UserKey::new(command.user.id.get()))
-            .await
-        {
-            Ok(outcome) => {
-                self.notification_channels
-                    .insert(guild_key, command.channel_id);
-                let guild_name = ctx
-                    .cache
-                    .guild(guild_id)
-                    .map(|guild| sanitize_log_message(guild.name.as_str()))
-                    .unwrap_or_else(|| "<unknown>".to_owned());
-                let safe_canonical_key =
-                    sanitize_log_message(outcome.request.canonical_key.as_ref());
-                let safe_title = sanitize_log_message(outcome.request.metadata.title.as_ref());
-                let safe_artist = sanitize_log_message(outcome.request.metadata.author.as_ref());
-                append_debug_log(format!(
-                    "discord: control.play ok guild_id={} guild={} provider={} key={} title={} artist={} now_playing={}",
-                    guild_key.get(),
-                    guild_name,
-                    outcome.request.provider_id.as_ref(),
-                    safe_canonical_key,
-                    safe_title,
-                    safe_artist,
-                    outcome.now_playing
-                ));
-                info!(
-                    guild_id = guild_id.get(),
-                    guild_name = guild_name.as_str(),
-                    provider_id = outcome.request.provider_id.as_ref(),
-                    canonical_key = safe_canonical_key.as_str(),
-                    title = safe_title.as_str(),
-                    artist = safe_artist.as_str(),
-                    now_playing = outcome.now_playing,
-                    "play command resolved successfully"
-                );
-                let requested_by = UserKey::new(command.user.id.get());
-                let avatar_source = command
-                    .user
-                    .avatar
-                    .as_ref()
-                    .map_or(AvatarRequestSource::Default, |hash| {
-                        AvatarRequestSource::Hash(hash.to_string())
-                    });
-                let panel_result = self
-                    .publish_or_reply_player_panel(
-                        ctx,
-                        command,
-                        guild_key,
-                        PlayPanelRequest {
-                            request: &outcome.request,
-                            requested_by,
-                            public_defer,
-                            reported_now_playing: outcome.now_playing,
-                        },
-                    )
-                    .await;
-                self.schedule_avatar_emoji_request(ctx, requested_by, avatar_source);
-                if let Err(error) = panel_result {
-                    error!(
-                        guild_id = guild_id.get(),
-                        request_id = outcome.request.request_id.get(),
-                        error = %sanitize_log_message(&error.to_string()),
-                        "failed to respond to play command"
-                    );
+        let requested_by = UserKey::new(command.user.id.get());
+        let mut outcomes = Vec::new();
+        for source in sources {
+            match self
+                .control
+                .play_as(guild_key, &source.url, requested_by)
+                .await
+            {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(error) => {
+                    failure_count += 1;
+                    let failure =
+                        playback_failure_message(self.control.playback_failure_kind(&error));
+                    last_failure_message = Some(failure.to_owned());
+                    if source.is_attachment || batch.is_some() {
+                        warn!("message play source request failed");
+                    } else {
+                        let safe_error = sanitize_log_message(&error.to_string());
+                        warn!(
+                            guild_id = guild_id.get(),
+                            error = safe_error.as_str(),
+                            "play request failed"
+                        );
+                    }
                 }
-                self.refresh_mode_nickname(ctx, guild_id, guild_key, None, None, None)
-                    .await;
-            }
-            Err(error) => {
-                let safe_error = sanitize_log_message(&error.to_string());
-                append_debug_log(format!("discord: control.play failed: {safe_error}"));
-                error!(
-                    guild_id = guild_id.get(),
-                    user_id = command.user.id.get(),
-                    source = source_url_log.as_str(),
-                    error = safe_error.as_str(),
-                    "play command failed"
-                );
-                if joined_now && !self.control.has_current_track(guild_key) {
-                    self.active_voice_channels.remove(&guild_key);
-                    self.record_active_voice_counts();
-                    self.reset_disconnected_guild(ctx, guild_id, guild_key)
-                        .await;
-                }
-                respond_to_deferred_play_message(
-                    ctx,
-                    command,
-                    public_defer,
-                    playback_failure_message(self.control.playback_failure_kind(&error)),
-                )
-                .await?;
             }
         }
 
+        if outcomes.is_empty() {
+            if joined_now && !self.control.has_current_track(guild_key) {
+                self.active_voice_channels.remove(&guild_key);
+                self.record_active_voice_counts();
+                self.reset_disconnected_guild(ctx, guild_id, guild_key)
+                    .await;
+            }
+            let message = batch.map_or_else(
+                || {
+                    last_failure_message
+                        .as_deref()
+                        .unwrap_or("再生できる音源を確認できませんでした。")
+                        .to_owned()
+                },
+                |batch| message_play_summary(0, failure_count, batch.omitted_count, expired_count),
+            );
+            respond_to_deferred_play_message(ctx, command, public_defer, &message).await?;
+            return Ok(());
+        }
+
+        self.notification_channels
+            .insert(guild_key, command.channel_id);
+        self.control.notify_state_update(guild_key);
+        let last_outcome = outcomes.last().expect("successful play outcome");
+        let safe_canonical_key = sanitize_log_message(last_outcome.request.canonical_key.as_ref());
+        let (safe_title, safe_artist) = if last_outcome.request.provider_id.as_ref() == "discord" {
+            (String::new(), String::new())
+        } else {
+            (
+                sanitize_log_message(last_outcome.request.metadata.title.as_ref()),
+                sanitize_log_message(last_outcome.request.metadata.author.as_ref()),
+            )
+        };
+        if batch.is_some() {
+            info!("message play request resolved successfully");
+        } else {
+            append_debug_log(format!(
+                "discord: control.play ok guild_id={} provider={} key={} now_playing={}",
+                guild_key.get(),
+                last_outcome.request.provider_id.as_ref(),
+                safe_canonical_key,
+                last_outcome.now_playing
+            ));
+            info!(
+                guild_id = guild_id.get(),
+                provider_id = last_outcome.request.provider_id.as_ref(),
+                canonical_key = safe_canonical_key.as_str(),
+                title = safe_title.as_str(),
+                artist = safe_artist.as_str(),
+                now_playing = last_outcome.now_playing,
+                "play request resolved successfully"
+            );
+        }
+
+        let private_reply = batch.map(|batch| {
+            message_play_summary(
+                outcomes.len(),
+                failure_count,
+                batch.omitted_count,
+                expired_count,
+            )
+        });
+        let avatar_source = command
+            .user
+            .avatar
+            .as_ref()
+            .map_or(AvatarRequestSource::Default, |hash| {
+                AvatarRequestSource::Hash(hash.to_string())
+            });
+        let panel_result = self
+            .publish_or_reply_player_panel(
+                ctx,
+                command,
+                guild_key,
+                PlayPanelRequest {
+                    request: &last_outcome.request,
+                    requested_by,
+                    public_defer,
+                    reported_now_playing: outcomes.iter().any(|outcome| outcome.now_playing),
+                    private_reply,
+                },
+            )
+            .await;
+        self.schedule_avatar_emoji_request(ctx, requested_by, avatar_source);
+        if let Err(error) = panel_result {
+            error!(
+                guild_id = guild_id.get(),
+                request_id = last_outcome.request.request_id.get(),
+                error = %sanitize_log_message(&error.to_string()),
+                "failed to respond to play request"
+            );
+        }
+        self.refresh_mode_nickname(ctx, guild_id, guild_key, None, None, None)
+            .await;
         Ok(())
     }
 
@@ -2176,6 +2463,7 @@ where
         self.start_mode_nickname_updates(&ctx).await;
         self.start_player_panel_updates(&ctx).await;
         self.schedule_avatar_emoji_load(&ctx);
+        self.start_avatar_emoji_cleanup_task(&ctx);
         if self.startup.boot_tasks_done.swap(true, Ordering::AcqRel) {
             info!("Gateway ready received again; skipping boot-only tasks");
             return;
@@ -2202,9 +2490,20 @@ where
             interaction.kind()
         ));
         match interaction {
-            Interaction::Command(command) if command.data.name == PLAY_COMMAND_NAME => {
+            Interaction::Command(command)
+                if command.data.kind == CommandType::ChatInput
+                    && command.data.name == PLAY_COMMAND_NAME =>
+            {
                 if let Err(error) = self.handle_play(&ctx, &command).await {
                     error!(error = %error, "play command failed");
+                }
+            }
+            Interaction::Command(command)
+                if command.data.kind == CommandType::Message
+                    && command.data.name == MESSAGE_PLAY_COMMAND_NAME =>
+            {
+                if let Err(error) = self.handle_message_play(&ctx, &command).await {
+                    error!(error = %error, "message play command failed");
                 }
             }
             Interaction::Component(component) => {
@@ -2336,17 +2635,50 @@ where
 
 async fn ensure_global_commands(ctx: &Context) -> serenity::Result<()> {
     let current = Command::get_global_commands(&ctx.http).await?;
-    if let Some(command) = current
+    let shapes = current
         .iter()
-        .find(|command| command.name == PLAY_COMMAND_NAME)
-    {
-        if matches_play_command(command) {
-            return Ok(());
+        .map(|command| ExistingCommandShape {
+            id: command.id.get(),
+            name: command.name.clone(),
+            kind: command.kind,
+            definition_matches: if command.name == PLAY_COMMAND_NAME
+                && command.kind == CommandType::ChatInput
+            {
+                matches_play_command(command)
+            } else if command.name == MESSAGE_PLAY_COMMAND_NAME
+                && command.kind == CommandType::Message
+            {
+                matches_message_play_command(command)
+            } else {
+                false
+            },
+        })
+        .collect::<Vec<_>>();
+    for action in command_sync_plan(&shapes) {
+        match action {
+            CommandSyncAction::Create(KnownCommand::Play) => {
+                let _ = Command::create_global_command(&ctx.http, play_command()).await?;
+            }
+            CommandSyncAction::Edit(KnownCommand::Play, id) => {
+                let _ = Command::edit_global_command(
+                    &ctx.http,
+                    serenity::all::CommandId::new(id),
+                    play_command(),
+                )
+                .await?;
+            }
+            CommandSyncAction::Create(KnownCommand::MessagePlay) => {
+                let _ = Command::create_global_command(&ctx.http, message_play_command()).await?;
+            }
+            CommandSyncAction::Edit(KnownCommand::MessagePlay, id) => {
+                let _ = Command::edit_global_command(
+                    &ctx.http,
+                    serenity::all::CommandId::new(id),
+                    message_play_command(),
+                )
+                .await?;
+            }
         }
-
-        let _ = Command::edit_global_command(&ctx.http, command.id, play_command()).await?;
-    } else {
-        let _ = Command::create_global_command(&ctx.http, play_command()).await?;
     }
     Ok(())
 }
@@ -2356,15 +2688,22 @@ fn matches_play_command(command: &Command) -> bool {
         && command.description == PLAY_COMMAND_DESCRIPTION
         && command.kind == serenity::all::CommandType::ChatInput
         && !command.nsfw
-        && command.options.len() == 1
-        && matches_play_option(&command.options[0])
+        && command.options.len() == 2
+        && command
+            .options
+            .iter()
+            .any(|option| option.name == PLAY_COMMAND_URL_OPTION && matches_play_option(option))
+        && command
+            .options
+            .iter()
+            .any(|option| option.name == PLAY_COMMAND_FILE_OPTION && matches_file_option(option))
 }
 
 fn matches_play_option(option: &serenity::all::CommandOption) -> bool {
     option.name == PLAY_COMMAND_URL_OPTION
         && option.description == "URL"
         && option.kind == CommandOptionType::String
-        && option.required
+        && !option.required
         && option.choices.is_empty()
         && option.options.is_empty()
         && option.channel_types.is_empty()
@@ -2375,21 +2714,85 @@ fn matches_play_option(option: &serenity::all::CommandOption) -> bool {
         && !option.autocomplete
 }
 
+fn matches_file_option(option: &serenity::all::CommandOption) -> bool {
+    option.name == PLAY_COMMAND_FILE_OPTION
+        && option.description == "音声ファイル"
+        && option.kind == CommandOptionType::Attachment
+        && !option.required
+        && option.choices.is_empty()
+        && option.options.is_empty()
+        && option.channel_types.is_empty()
+        && option.min_value.is_none()
+        && option.max_value.is_none()
+        && option.min_length.is_none()
+        && option.max_length.is_none()
+        && !option.autocomplete
+}
+
+fn matches_message_play_command(command: &Command) -> bool {
+    command.name == MESSAGE_PLAY_COMMAND_NAME
+        && command.description.is_empty()
+        && command.kind == CommandType::Message
+        && !command.nsfw
+        && command.options.is_empty()
+}
+
 fn play_command() -> CreateCommand {
     CreateCommand::new(PLAY_COMMAND_NAME)
         .description(PLAY_COMMAND_DESCRIPTION)
         .add_option(
             CreateCommandOption::new(CommandOptionType::String, PLAY_COMMAND_URL_OPTION, "URL")
-                .required(true)
+                .required(false)
                 .min_length(1)
                 .max_length(PLAY_COMMAND_URL_MAX_LENGTH),
         )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::Attachment,
+                PLAY_COMMAND_FILE_OPTION,
+                "音声ファイル",
+            )
+            .required(false),
+        )
+}
+
+fn message_play_command() -> CreateCommand {
+    CreateCommand::new(MESSAGE_PLAY_COMMAND_NAME).kind(CommandType::Message)
 }
 
 fn error_embed(message: &str) -> CreateEmbed {
     CreateEmbed::new()
         .description(message)
         .color(Colour::new(COLOR_ERROR))
+}
+
+fn direct_play_input_error_message(error: DirectPlayInputError) -> &'static str {
+    match error {
+        DirectPlayInputError::ChooseOne => "url か file のどちらか一方だけ指定してください。",
+        DirectPlayInputError::UnsupportedUrl => MSG_UNSUPPORTED_PLAY_SOURCE,
+        DirectPlayInputError::UnsupportedFile => "対応している音声ファイルを指定してください。",
+        DirectPlayInputError::ExpiredAttachment => {
+            "添付ファイルのリンク期限が切れています。ファイルを再投稿してください。"
+        }
+    }
+}
+
+fn message_play_summary(added: usize, failed: usize, omitted: usize, expired: usize) -> String {
+    let mut summary = format!("{added}件をキューに追加しました（失敗: {failed}件）");
+    if omitted > 0 {
+        summary.push_str(&format!("。上限のため{omitted}件は追加していません"));
+    }
+    if expired > 0 {
+        summary.push_str("。期限切れの添付ファイルは再投稿してください");
+    }
+    summary
+}
+
+fn unix_now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn component_action(custom_id: &str) -> Option<ComponentAction> {
@@ -2627,12 +3030,14 @@ fn sanitize_display_text(text: &str) -> String {
 mod tests {
     use super::{
         BOT_BASE_NICKNAME, BUILD_VERSION, DISCORD_NICKNAME_MAX_CHARS, EMBED_FIELD_LIMIT,
-        ModeNicknameState, PanelFinalizationDecision, component_action, deferred_play_response,
-        matches_play_option, panel_finalization_decision, play_command, queue_addition_reply,
-        queue_lines, render_mode_nickname, reply_title, should_send_version_activity,
-        truncate_embed_text, version_activity,
+        MESSAGE_PLAY_COMMAND_NAME, ModeNicknameState, PLAY_COMMAND_FILE_OPTION,
+        PLAY_COMMAND_URL_OPTION, PanelFinalizationDecision, component_action,
+        deferred_play_response, matches_file_option, matches_message_play_command,
+        matches_play_option, message_play_command, panel_finalization_decision, play_command,
+        queue_addition_reply, queue_lines, render_mode_nickname, reply_title,
+        should_send_version_activity, truncate_embed_text, version_activity,
     };
-    use serenity::all::{ActivityType, MessageFlags};
+    use serenity::all::{ActivityType, Command, MessageFlags};
     use wotoha_control::ComponentAction;
     use wotoha_core::{
         GuildPlayerState, PreparedSource, TrackMetadata, TrackRequest,
@@ -2789,10 +3194,33 @@ mod tests {
     #[test]
     fn play_command_declares_bounded_url_option() {
         let value = serde_json::to_value(play_command()).expect("command serializes");
-        let option = &value["options"][0];
-        assert_eq!(option["required"], true);
-        assert_eq!(option["min_length"], 1);
-        assert_eq!(option["max_length"], 2048);
+        assert_eq!(value["options"].as_array().unwrap().len(), 2);
+        let url = value["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["name"] == PLAY_COMMAND_URL_OPTION)
+            .unwrap();
+        let file = value["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["name"] == PLAY_COMMAND_FILE_OPTION)
+            .unwrap();
+        assert_eq!(url["required"], false);
+        assert_eq!(url["min_length"], 1);
+        assert_eq!(url["max_length"], 2048);
+        assert_eq!(file["type"], 11);
+        assert_eq!(file["required"], false);
+        let file_option: serenity::all::CommandOption =
+            serde_json::from_value(file.clone()).expect("file option deserializes");
+        assert!(matches_file_option(&file_option));
+
+        let message = serde_json::to_value(message_play_command()).unwrap();
+        assert_eq!(message["name"], MESSAGE_PLAY_COMMAND_NAME);
+        assert_eq!(message["type"], 3);
+        assert!(message.get("description").is_none());
+        assert!(message["options"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -2804,7 +3232,7 @@ mod tests {
                 "name_localizations": null,
                 "description": "URL",
                 "description_localizations": null,
-                "required": true,
+                "required": false,
                 "choices": [],
                 "options": [],
                 "channel_types": [],
@@ -2820,6 +3248,30 @@ mod tests {
         assert!(matches_play_option(&option(serde_json::json!(2048))));
         assert!(!matches_play_option(&option(serde_json::json!(2047))));
         assert!(!matches_play_option(&option(serde_json::Value::Null)));
+    }
+
+    #[test]
+    fn message_command_matcher_rejects_definition_drift() {
+        let mut command: Command = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "type": 3,
+            "application_id": "2",
+            "guild_id": null,
+            "name": MESSAGE_PLAY_COMMAND_NAME,
+            "description": "",
+            "options": [],
+            "default_member_permissions": null,
+            "dm_permission": null,
+            "nsfw": false,
+            "integration_types": [],
+            "contexts": null,
+            "version": "3",
+            "handler": null
+        }))
+        .expect("message command deserializes");
+        assert!(matches_message_play_command(&command));
+        command.description = "unexpected".to_owned();
+        assert!(!matches_message_play_command(&command));
     }
 
     fn track(title: String, index: usize) -> TrackRequest {

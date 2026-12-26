@@ -9,6 +9,7 @@ mod embedded_rten;
 mod hls_security;
 mod neural_resampler;
 mod niconico_hls;
+mod play_request;
 mod player_panel;
 mod ranged_http;
 mod reconnect;

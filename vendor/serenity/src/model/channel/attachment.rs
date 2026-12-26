@@ -38,6 +38,9 @@ pub struct Attachment {
     /// The filename of the file that was uploaded. This is equivalent to what the uploader had
     /// their file named.
     pub filename: String,
+    /// The original title for this attachment, when supplied by Discord.
+    #[serde(default)]
+    pub title: Option<String>,
     /// Description for the file (max 1024 characters).
     pub description: Option<String>,
     /// If the attachment is an image, then the height of the image is provided.

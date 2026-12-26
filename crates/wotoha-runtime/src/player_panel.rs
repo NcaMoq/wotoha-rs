@@ -610,10 +610,20 @@ pub(crate) fn escape_markdown(text: &str) -> String {
 }
 
 fn escape_line_start_marker(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let digit_count = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let numbered_marker_len = (digit_count > 0
+        && bytes
+            .get(digit_count..digit_count + 2)
+            .is_some_and(|marker| matches!(marker, [b'.' | b')', b' '])))
+    .then_some(digit_count + 1);
     let marker_len = if text.starts_with("-#") {
         Some(1)
-    } else if text.starts_with("1.") {
-        Some(2)
+    } else if let Some(numbered_marker_len) = numbered_marker_len {
+        Some(numbered_marker_len)
     } else if matches!(text.chars().next(), Some('#' | '-' | '+' | '>')) {
         Some(1)
     } else {
@@ -699,6 +709,7 @@ fn player_icon_button(
 
 fn provider_display_name(provider_id: &str, track_uri: &str) -> &'static str {
     match provider_id.to_ascii_lowercase().as_str() {
+        "discord" => "添付ファイル",
         "bandcamp" => "Bandcamp",
         "niconico" => "Niconico",
         "youtube" => "YouTube",
@@ -929,6 +940,30 @@ mod tests {
         assert!(payload.contains("キューは空です"));
         assert!(!payload.contains(" ・ "));
         assert_no_removed_queue_counts(&payload);
+    }
+
+    #[test]
+    fn attachment_sources_have_a_private_non_linked_label_without_provider_emoji() {
+        let signed =
+            "https://cdn.discordapp.com/attachments/1/2/private.mp3?ex=ffffffff&hm=private";
+        let line = provider_display_line("discord", signed);
+        assert_eq!(line, "**添付ファイル**");
+        assert!(!line.contains("cdn.discordapp.com"));
+        assert!(!line.contains("<:"));
+
+        let current = TrackRequest::new(
+            "discord",
+            "discord:attachment:2",
+            signed,
+            "https://cdn.discordapp.com/attachments/1/2/private.mp3",
+            signed,
+            PreparedSource::http(signed, Vec::new(), None, None),
+            TrackMetadata::new("private", "", signed, None, None),
+        );
+        let payload = view(&GuildPlayerState::default(), current, 0);
+        assert!(payload.contains("添付ファイル"));
+        assert!(!payload.contains("cdn.discordapp.com"));
+        assert!(!payload.contains("hm=private"));
     }
 
     #[test]
@@ -1178,6 +1213,8 @@ mod tests {
             ("+ list", r"\\+ list"),
             ("> quote", r"\\> quote"),
             ("1. list", r"\\1. list"),
+            ("12. list", r"\\12. list"),
+            ("8) list", r"\\8) list"),
             ("-# subtext", r"\\-# subtext"),
         ] {
             let current = request("title", artist, 0);
@@ -1190,6 +1227,9 @@ mod tests {
 
         assert_eq!(escape_markdown("a.b-c+d!(e)"), "a.b-c+d!(e)");
         assert_eq!(escape_line_start_marker("artist # - + !"), "artist # - + !");
+        assert_eq!(escape_line_start_marker("3.14"), "3.14");
+        assert_eq!(escape_line_start_marker("50 Cent"), "50 Cent");
+        assert_eq!(escape_line_start_marker("1."), "1.");
     }
 
     #[test]
