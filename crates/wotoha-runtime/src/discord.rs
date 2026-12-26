@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -8,7 +9,10 @@ use std::{
 };
 
 use dashmap::DashMap;
-use futures::future::join_all;
+use futures::{
+    future::join_all,
+    stream::{self, StreamExt},
+};
 use serenity::{
     all::{
         ActivityData, ChannelId, Colour, Command, CommandDataOptionValue, CommandInteraction,
@@ -81,6 +85,9 @@ const PLAYER_PANEL_END_FOLLOWUP_INTERVAL: Duration = Duration::from_secs(1);
 const PLAYER_PANEL_END_FOLLOWUP_LIMIT: usize = 15;
 const UPDATE_NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY: Duration = Duration::from_secs(5);
+// One-second lookups and four concurrent probes keep ten attachment checks
+// to about three seconds of added wait.
+const MAX_ATTACHMENT_PREFLIGHT_CONCURRENCY: usize = 4;
 const SILENT_PLAY_ACK: &str = "\u{200B}";
 const EMBED_FIELD_LIMIT: usize = 1024;
 const EMBED_TITLE_LIMIT: usize = 180;
@@ -2322,17 +2329,38 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let mut failure_count = batch.map_or(0, |batch| batch.failed_before_play);
         let mut expired_count = batch.map_or(0, |batch| batch.expired_before_play);
         let mut last_failure_message = None;
+        let control = self.control.clone();
+        let preflight_inputs = sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| source.is_attachment)
+            .map(|(index, source)| (index, source.url.clone()))
+            .collect();
+        let preflight_results = ordered_bounded_map(
+            preflight_inputs,
+            MAX_ATTACHMENT_PREFLIGHT_CONCURRENCY,
+            move |url| {
+                let control = control.clone();
+                async move { control.preflight_source(&url).await }
+            },
+        )
+        .await
+        .into_iter()
+        .collect::<HashMap<_, _>>();
         let mut playable_sources = Vec::with_capacity(sources.len());
-        for source in sources {
+        for (index, source) in sources.into_iter().enumerate() {
             if !source.is_attachment {
                 playable_sources.push(source);
                 continue;
             }
-            match self.control.preflight_source(&source.url).await {
+            match preflight_results
+                .get(&index)
+                .expect("each attachment has a preflight result")
+            {
                 Ok(()) => playable_sources.push(source),
                 Err(error) => {
                     failure_count += 1;
-                    let failure_kind = self.control.playback_failure_kind(&error);
+                    let failure_kind = self.control.playback_failure_kind(error);
                     if failure_kind == Some(PlaybackFailureKind::AttachmentUnavailable) {
                         expired_count += 1;
                     }
@@ -3277,6 +3305,27 @@ fn unix_now_seconds() -> u64 {
         .as_secs()
 }
 
+async fn ordered_bounded_map<T, U, E, F, Fut>(
+    items: Vec<(usize, T)>,
+    concurrency: usize,
+    operation: F,
+) -> Vec<(usize, Result<U, E>)>
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    E: Send + 'static,
+    F: Fn(T) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Result<U, E>> + Send + 'static,
+{
+    stream::iter(items.into_iter().map(move |(index, item)| {
+        let operation = operation.clone();
+        async move { (index, operation(item).await) }
+    }))
+    .buffered(concurrency.max(1))
+    .collect()
+    .await
+}
+
 fn component_action(custom_id: &str) -> Option<ComponentAction> {
     // This handler remains for old cards already posted in Discord. Their
     // controls are guild-scoped and still target the current playback state.
@@ -3603,6 +3652,14 @@ fn sanitize_display_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
     use super::{
         BOT_BASE_NICKNAME, BUILD_VERSION, DISCORD_NICKNAME_MAX_CHARS, EMBED_FIELD_LIMIT,
         EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY, EphemeralReplyCleanup, MESSAGE_PLAY_COMMAND_NAME,
@@ -3610,9 +3667,9 @@ mod tests {
         PanelFinalizationDecision, batch_private_reply, component_action, deferred_play_response,
         ephemeral_reply_cleanup, guild_delete_is_removal, matches_file_option,
         matches_message_play_command, matches_play_option, message_play_command,
-        message_play_summary, panel_finalization_decision, play_command, queue_addition_reply,
-        queue_lines, render_mode_nickname, reply_title, should_send_version_activity,
-        truncate_embed_text, update_notice_message, version_activity,
+        message_play_summary, ordered_bounded_map, panel_finalization_decision, play_command,
+        queue_addition_reply, queue_lines, render_mode_nickname, reply_title,
+        should_send_version_activity, truncate_embed_text, update_notice_message, version_activity,
     };
     use serenity::all::{ActivityType, Command, MessageFlags};
     use wotoha_control::ComponentAction;
@@ -3639,6 +3696,28 @@ mod tests {
         let output = truncate_embed_text(&"a".repeat(300), 32);
         assert!(output.chars().count() <= 32);
         assert!(output.ends_with("..."));
+    }
+
+    #[tokio::test]
+    async fn attachment_preflight_keeps_batch_order_while_bounded() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active_for_operation = active.clone();
+        let peak_for_operation = peak.clone();
+        let results = ordered_bounded_map(vec![(0, 30_u64), (1, 5), (2, 15)], 2, move |delay| {
+            let active = active_for_operation.clone();
+            let peak = peak_for_operation.clone();
+            async move {
+                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now_active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, ()>(delay)
+            }
+        })
+        .await;
+        assert_eq!(results, vec![(0, Ok(30)), (1, Ok(5)), (2, Ok(15))]);
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
     }
 
     #[test]

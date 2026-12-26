@@ -1,3 +1,4 @@
+mod attachment_duration;
 mod bandcamp;
 mod discord;
 mod niconico;

@@ -355,23 +355,34 @@ fn render_player_panel_with_title_link(
     let metadata = &view.now_playing.metadata;
     let title = display_text(&metadata.title, 120);
     let artist = display_text(&metadata.author, 80);
-    let provider =
-        provider_display_line(view.now_playing.provider_id.as_ref(), metadata.uri.as_ref());
+    let attachment = view.now_playing.provider_id.as_ref() == "discord";
+    let provider = if attachment {
+        String::new()
+    } else {
+        provider_display_line(view.now_playing.provider_id.as_ref(), metadata.uri.as_ref())
+    };
     let escaped_url = include_title_link
         .then(|| public_display_url(metadata.uri.as_ref()))
         .flatten()
         .map(|uri| escape_markdown_url(&uri))
         .filter(|uri| uri.chars().count() <= MAX_DISPLAY_URL_CHARS);
-    let title_text = (!title.is_empty()).then(|| match escaped_url {
-        Some(uri) => {
-            format!("**[{}]({})**", escape_markdown(&title), uri)
-        }
-        _ => format!("**{}**", escape_markdown(&title)),
-    });
+    let title_text = if title.is_empty() && attachment {
+        Some("**添付ファイル**".to_owned())
+    } else {
+        (!title.is_empty()).then(|| match escaped_url {
+            Some(uri) => {
+                format!("**[{}]({})**", escape_markdown(&title), uri)
+            }
+            _ => format!("**{}**", escape_markdown(&title)),
+        })
+    };
     let artist_duration = artist_duration_text(&artist, metadata.duration);
     let requester_line = requester_line_text(view.requested_by, view.requested_avatar);
 
-    let mut track_displays = vec![CreateComponentV2::text_display(provider)];
+    let mut track_displays = Vec::with_capacity(3);
+    if !provider.is_empty() {
+        track_displays.push(CreateComponentV2::text_display(provider));
+    }
     if let Some(title_text) = title_text {
         track_displays.push(CreateComponentV2::text_display(escape_line_start_marker(
             &title_text,
@@ -702,7 +713,6 @@ fn player_icon_button(
 
 fn provider_display_name(provider_id: &str, track_uri: &str) -> &'static str {
     match provider_id.to_ascii_lowercase().as_str() {
-        "discord" => "添付ファイル",
         "bandcamp" => "Bandcamp",
         "niconico" => "Niconico",
         "youtube" => "YouTube",
@@ -731,6 +741,9 @@ fn provider_display_name(provider_id: &str, track_uri: &str) -> &'static str {
 }
 
 fn provider_display_line(provider_id: &str, track_uri: &str) -> String {
+    if provider_id.eq_ignore_ascii_case("discord") {
+        return String::new();
+    }
     let provider = provider_display_name(provider_id, track_uri);
     let emoji = match provider {
         "Bandcamp" => Some(("bandcamp", "1563933089778892817")),
@@ -1001,11 +1014,11 @@ mod tests {
     }
 
     #[test]
-    fn attachment_sources_have_a_private_non_linked_label_without_provider_emoji() {
+    fn attachment_sources_have_no_provider_line_and_show_duration() {
         let signed =
             "https://cdn.discordapp.com/attachments/1/2/private.mp3?ex=ffffffff&hm=private";
         let line = provider_display_line("discord", signed);
-        assert_eq!(line, "**添付ファイル**");
+        assert!(line.is_empty());
         assert!(!line.contains("cdn.discordapp.com"));
         assert!(!line.contains("<:"));
 
@@ -1016,12 +1029,35 @@ mod tests {
             "https://cdn.discordapp.com/attachments/1/2/private.mp3",
             signed,
             PreparedSource::http(signed, Vec::new(), None, None),
-            TrackMetadata::new("private", "", signed, None, None),
+            TrackMetadata::new("private", "", signed, None, Some(Duration::from_secs(222))),
         );
         let payload = view(&GuildPlayerState::default(), current, 0);
-        assert!(payload.contains("添付ファイル"));
+        assert!(payload.contains("**private**"));
+        assert!(payload.contains("`3:42`"));
+        assert!(!payload.contains("添付ファイル"));
         assert!(!payload.contains("cdn.discordapp.com"));
         assert!(!payload.contains("hm=private"));
+    }
+
+    #[test]
+    fn attachment_without_a_title_gets_a_track_block_fallback() {
+        let attachment = TrackRequest::new(
+            "discord",
+            "discord:attachment:2",
+            "https://cdn.discordapp.com/attachments/1/2/file.wav",
+            "https://cdn.discordapp.com/attachments/1/2/file.wav",
+            "https://cdn.discordapp.com/attachments/1/2/file.wav",
+            PreparedSource::http(
+                "https://cdn.discordapp.com/attachments/1/2/file.wav",
+                Vec::new(),
+                None,
+                None,
+            ),
+            TrackMetadata::new("", "", "", None, None),
+        );
+        let payload = view(&GuildPlayerState::default(), attachment, 0);
+        assert!(payload.contains("**添付ファイル**"));
+        assert_eq!(payload.matches("添付ファイル").count(), 1);
     }
 
     #[test]

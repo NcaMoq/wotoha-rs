@@ -1391,8 +1391,7 @@ fn analysis_source_supported(request: &TrackRequest) -> bool {
     match request.prepared {
         PreparedSource::Http { .. } => true,
         PreparedSource::Hls { .. } => request
-            .metadata
-            .duration
+            .automix_duration()
             .is_some_and(|duration| !duration.is_zero() && duration <= MAX_ANALYSIS_DURATION),
     }
 }

@@ -206,6 +206,19 @@ impl TrackRequest {
         self.request_id = request_id;
         self
     }
+
+    /// Duration safe to use for AutoMix scheduling and analysis.
+    ///
+    /// Discord attachment durations are useful for display, but are estimates
+    /// from container metadata. Keep the historical unknown-duration behavior
+    /// for AutoMix so an estimate can never schedule or cut playback early.
+    pub fn automix_duration(&self) -> Option<Duration> {
+        if self.provider_id.as_ref() == "discord" {
+            None
+        } else {
+            self.metadata.duration
+        }
+    }
 }
 
 #[cfg(test)]
@@ -269,5 +282,37 @@ mod tests {
             request.request_id,
             requeued.with_request_id(request.request_id).request_id
         );
+    }
+
+    #[test]
+    fn discord_duration_is_display_only_for_automix() {
+        let duration = Duration::from_secs(222);
+        let attachment = TrackRequest::new(
+            "discord",
+            "discord:attachment:1",
+            "https://cdn.discordapp.com/attachments/1/1/a.wav",
+            "https://cdn.discordapp.com/attachments/1/1/a.wav",
+            "https://cdn.discordapp.com/attachments/1/1/a.wav",
+            PreparedSource::http(
+                "https://cdn.discordapp.com/attachments/1/1/a.wav",
+                Vec::new(),
+                None,
+                None,
+            ),
+            TrackMetadata::new("a", "", "", None, Some(duration)),
+        );
+        let regular_track = TrackRequest::new(
+            "youtube",
+            "youtube:1",
+            "https://youtube.com/watch?v=1",
+            "https://youtube.com/watch?v=1",
+            "https://cdn.example/audio",
+            PreparedSource::http("https://cdn.example/audio", Vec::new(), None, None),
+            TrackMetadata::new("a", "", "", None, Some(duration)),
+        );
+
+        assert_eq!(attachment.metadata.duration, Some(duration));
+        assert_eq!(attachment.automix_duration(), None);
+        assert_eq!(regular_track.automix_duration(), Some(duration));
     }
 }

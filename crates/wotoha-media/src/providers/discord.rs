@@ -5,6 +5,7 @@ use reqwest::{
     Client, StatusCode,
     header::{CONTENT_RANGE, CONTENT_TYPE, RANGE},
 };
+use tracing::debug;
 use wotoha_core::{
     PreparedRangeMode, PreparedSource, TrackMetadata, TrackRequest,
     attachment::{
@@ -13,6 +14,7 @@ use wotoha_core::{
     },
 };
 
+use super::attachment_duration::lookup_attachment_duration;
 use crate::{ResolveError, provider::MediaProvider};
 
 const RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
@@ -60,7 +62,22 @@ impl MediaProvider for DiscordAttachmentProvider {
             header(CONTENT_TYPE),
             header(CONTENT_RANGE),
         )?;
-        Ok(attachment_request(raw_url, &attachment, content_length))
+        drop(response);
+        let duration = lookup_attachment_duration(
+            raw_url.to_owned(),
+            attachment.file_name.clone(),
+            content_length,
+        )
+        .await;
+        if duration.is_none() {
+            debug!("Discord attachment duration is unavailable");
+        }
+        Ok(attachment_request(
+            raw_url,
+            &attachment,
+            content_length,
+            duration,
+        ))
     }
 }
 
@@ -99,6 +116,7 @@ fn attachment_request(
     raw_url: &str,
     attachment: &DiscordAttachment,
     content_length: u64,
+    duration: Option<std::time::Duration>,
 ) -> TrackRequest {
     TrackRequest::new(
         DISCORD_ATTACHMENT_PROVIDER_ID,
@@ -116,7 +134,7 @@ fn attachment_request(
             attachment.expires_at_unix,
         ),
         // The page URL stays empty: a link would expose the signature or be dead.
-        TrackMetadata::new(attachment.title(), "", "", None, None),
+        TrackMetadata::new(attachment.title(), "", "", None, duration),
     )
 }
 
@@ -142,12 +160,21 @@ mod tests {
     #[test]
     fn builds_a_seekable_request_without_exposing_the_signature() {
         let attachment = DiscordAttachment::parse(SIGNED).unwrap();
-        let request = attachment_request(SIGNED, &attachment, 1_000);
+        let request = attachment_request(
+            SIGNED,
+            &attachment,
+            1_000,
+            Some(std::time::Duration::from_secs(180)),
+        );
 
         assert_eq!(request.provider_id.as_ref(), "discord");
         assert_eq!(request.canonical_key.as_ref(), "discord:attachment:456");
         assert_eq!(request.source_url.as_ref(), SIGNED);
         assert_eq!(request.metadata.title.as_ref(), "My Song");
+        assert_eq!(
+            request.metadata.duration,
+            Some(std::time::Duration::from_secs(180))
+        );
         assert!(request.metadata.uri.is_empty());
         assert!(!request.canonical_url.contains("secret"));
         let PreparedSource::Http {

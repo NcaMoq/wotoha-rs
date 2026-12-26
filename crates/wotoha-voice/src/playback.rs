@@ -118,7 +118,10 @@ fn track_analysis_key(request: &TrackRequest) -> String {
     };
     format!(
         "{}\0{}\0{:?}\0{:?}",
-        request.provider_id, request.canonical_key, content_length, request.metadata.duration
+        request.provider_id,
+        request.canonical_key,
+        content_length,
+        request.automix_duration()
     )
 }
 
@@ -1473,7 +1476,7 @@ where
                 playback
                     .logical
                     .current()
-                    .and_then(|track| track.metadata.duration),
+                    .and_then(TrackRequest::automix_duration),
             ) else {
                 return;
             };
@@ -2303,14 +2306,14 @@ where
             let Some(outgoing_duration) = playback
                 .logical
                 .current()
-                .and_then(|track| track.metadata.duration)
+                .and_then(TrackRequest::automix_duration)
             else {
                 return;
             };
             let Some(next) = playback.logical.peek_next_track().cloned() else {
                 return;
             };
-            let Some(incoming_duration) = next.metadata.duration else {
+            let Some(incoming_duration) = next.automix_duration() else {
                 return;
             };
             let Some(timing) = plan_transition_timing(
@@ -2397,7 +2400,8 @@ where
         let outgoing_gain =
             loudness_normalization_gain(&self.inner.loudness, outgoing_analysis.as_ref());
         let mut outgoing_equalizer_transition = None;
-        let mut options = track_start_options(&self.inner.automix, prepared.metadata.duration, 0.0);
+        let mut options =
+            track_start_options(&self.inner.automix, prepared.automix_duration(), 0.0);
         let mut playback_refresh_attempted = false;
         let mut guarded_plan = outgoing_analysis
             .as_ref()
@@ -3006,7 +3010,7 @@ where
 
         let outgoing_duration = outgoing_request
             .as_ref()
-            .and_then(|request| request.metadata.duration);
+            .and_then(TrackRequest::automix_duration);
         let mut incoming = Some(incoming);
         let mut expected_end_changed = false;
         {
@@ -3479,7 +3483,7 @@ where
         };
         let mut options = track_start_options(
             &self.inner.automix,
-            fallback.next.metadata.duration,
+            fallback.next.automix_duration(),
             fallback.incoming_gain,
         );
         let mut fallback_outgoing_equalizer_transition = None;
@@ -3791,7 +3795,7 @@ where
                 self.inner.events.clone(),
                 track_start_options(
                     &self.inner.automix,
-                    prepared.metadata.duration,
+                    prepared.automix_duration(),
                     effective_initial_gain,
                 ),
             )
@@ -4996,6 +5000,26 @@ mod tests {
         assert_eq!(long.transition_after, Some(Duration::from_secs(112)));
         assert!(long.equalizer_enabled);
         assert!(long.equalizer_transition.is_none());
+    }
+
+    #[test]
+    fn attachment_duration_does_not_enable_automix_scheduling() {
+        let config = automix_config(Duration::from_secs(8));
+        let duration = Duration::from_secs(180);
+        let mut attachment = track_request_with_duration("attachment", Some(duration));
+        attachment.provider_id = Arc::from("discord");
+
+        assert_eq!(attachment.metadata.duration, Some(duration));
+        assert!(attachment.automix_duration().is_none());
+        assert_eq!(
+            track_start_options(&config, attachment.automix_duration(), 1.0).transition_after,
+            None
+        );
+        assert!(
+            track_start_options(&config, Some(duration), 1.0)
+                .transition_after
+                .is_some()
+        );
     }
 
     #[test]
