@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -913,11 +913,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 .await;
         };
         let preview = queue.as_ref();
+        let requesters = self.panel_requesters(guild_key, preview);
         let requested_by = self.control.requester_for(guild_key, snapshot.request_id);
         let requested_avatar = requested_by.and_then(|user| self.avatar_emojis.lookup(user.get()));
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &snapshot,
             queue: preview,
+            requesters: &requesters,
             requested_by,
             requested_avatar: requested_avatar.as_ref(),
             looping: self.control.loop_enabled(guild_key),
@@ -1161,6 +1163,22 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         }
     }
 
+    fn panel_requesters(
+        &self,
+        guild_key: GuildKey,
+        queue: Option<&QueuePreview>,
+    ) -> HashMap<wotoha_core::TrackRequestId, UserKey> {
+        queue
+            .into_iter()
+            .flat_map(|queue| queue.upcoming())
+            .filter_map(|track| {
+                self.control
+                    .requester_for(guild_key, track.request_id)
+                    .map(|requester| (track.request_id, requester))
+            })
+            .collect()
+    }
+
     async fn respond_to_play_panel_failure(
         &self,
         ctx: &Context,
@@ -1378,11 +1396,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         );
         let queue = self.control.queue_preview(guild_key, usize::MAX);
         let queue_ref = queue.as_ref();
+        let requesters = self.panel_requesters(guild_key, queue_ref);
         let requested_by = self.control.requester_for(guild_key, snapshot.request_id);
         let requested_avatar = requested_by.and_then(|user| self.avatar_emojis.lookup(user.get()));
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &snapshot,
             queue: queue_ref,
+            requesters: &requesters,
             requested_by,
             requested_avatar: requested_avatar.as_ref(),
             looping: self.control.loop_enabled(guild_key),
