@@ -60,6 +60,12 @@ pub(crate) struct PlayerPanelEntry {
     pub generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IdlePlayerPanel {
+    pub channel_id: ChannelId,
+    pub message_id: MessageId,
+}
+
 struct EndFollowupState {
     request_id: TrackRequestId,
     generation: u64,
@@ -69,6 +75,7 @@ struct EndFollowupState {
 #[derive(Default)]
 pub(crate) struct PlayerPanelRegistry {
     entries: DashMap<GuildKey, PlayerPanelEntry>,
+    idle_entries: DashMap<GuildKey, IdlePlayerPanel>,
     locks: DashMap<GuildKey, Arc<Mutex<()>>>,
     epochs: DashMap<GuildKey, Arc<AtomicU64>>,
     end_followups: DashMap<GuildKey, EndFollowupState>,
@@ -91,6 +98,25 @@ impl PlayerPanelRegistry {
 
     pub fn contains(&self, guild_id: GuildKey) -> bool {
         self.entries.contains_key(&guild_id)
+    }
+
+    #[cfg(test)]
+    pub fn idle(&self, guild_id: GuildKey) -> Option<IdlePlayerPanel> {
+        self.idle_entries.get(&guild_id).map(|entry| *entry)
+    }
+
+    pub fn set_idle(&self, guild_id: GuildKey, panel: IdlePlayerPanel) {
+        self.idle_entries.insert(guild_id, panel);
+    }
+
+    pub fn remove_idle(&self, guild_id: GuildKey) -> Option<IdlePlayerPanel> {
+        self.idle_entries.remove(&guild_id).map(|(_, panel)| panel)
+    }
+
+    pub fn remove_idle_message(&self, guild_id: GuildKey, message_id: MessageId) -> bool {
+        self.idle_entries
+            .remove_if(&guild_id, |_, panel| panel.message_id == message_id)
+            .is_some()
     }
 
     pub fn register_if_absent(
@@ -419,9 +445,9 @@ fn render_player_panel_with_title_link(
     )]
 }
 
-pub(crate) fn ended_panel_components() -> Vec<CreateComponentV2> {
+pub(crate) fn idle_panel_components() -> Vec<CreateComponentV2> {
     vec![CreateComponentV2::container_with_accent(
-        vec![CreateComponentV2::text_display("再生を終了しました")],
+        vec![CreateComponentV2::text_display("再生中の曲はありません")],
         COLOR_INFO,
     )]
 }
@@ -449,8 +475,8 @@ pub(crate) fn player_panel_edit(components: Vec<CreateComponentV2>) -> EditMessa
         .components_v2(components)
 }
 
-pub(crate) fn player_panel_ended_edit() -> EditMessage {
-    player_panel_edit(ended_panel_components())
+pub(crate) fn player_panel_idle_edit() -> EditMessage {
+    player_panel_edit(idle_panel_components())
 }
 
 fn timeline_text(
@@ -982,6 +1008,20 @@ mod tests {
     }
 
     #[test]
+    fn idle_panel_has_only_the_idle_text_in_the_container() {
+        let components = idle_panel_components();
+        let payload = serde_json::to_value(&components).unwrap();
+        let serialized = payload.to_string();
+
+        assert_eq!(component_count(&components), 2);
+        assert!(serialized.contains("再生中の曲はありません"));
+        assert!(!serialized.contains("再生を終了しました"));
+        assert!(!serialized.contains("buttons"));
+        assert!(!serialized.contains("thumbnail"));
+        assert!(!serialized.contains("次に再生"));
+    }
+
+    #[test]
     fn renders_one_to_five_queue_tracks_and_keeps_latest_addition_until_queued() {
         for count in 1..=5 {
             let current = request("current", "artist", 0);
@@ -1288,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_send_edit_and_end_messages_disable_allowed_mentions() {
+    fn panel_send_edit_and_idle_messages_disable_allowed_mentions() {
         let current = request("title", "artist", 0);
         let now_playing = NowPlayingSnapshot {
             playback_id: PlaybackId::new(1),
@@ -1313,7 +1353,7 @@ mod tests {
             serde_json::to_value(player_panel_followup(components.clone())).unwrap(),
             serde_json::to_value(player_panel_message(components.clone())).unwrap(),
             serde_json::to_value(player_panel_edit(components)).unwrap(),
-            serde_json::to_value(player_panel_ended_edit()).unwrap(),
+            serde_json::to_value(player_panel_idle_edit()).unwrap(),
         ];
         for payload in payloads {
             assert!(
@@ -1442,6 +1482,39 @@ mod tests {
             true,
         ));
         assert!(!registry.contains(guild_id));
+    }
+
+    #[tokio::test]
+    async fn idle_panel_is_separate_and_removed_after_live_registration() {
+        let registry = PlayerPanelRegistry::default();
+        let guild_id = GuildKey::new(73);
+        let idle = IdlePlayerPanel {
+            channel_id: ChannelId::new(10),
+            message_id: MessageId::new(30),
+        };
+        registry.set_idle(guild_id, idle);
+
+        assert!(!registry.contains(guild_id));
+        assert_eq!(registry.idle(guild_id), Some(idle));
+        let _guard = registry.lock(guild_id).await;
+        assert!(
+            registry
+                .register_if_absent(
+                    guild_id,
+                    PlayerPanelEntry {
+                        channel_id: ChannelId::new(10),
+                        message_id: MessageId::new(31),
+                        request_id: None,
+                        latest_addition: None,
+                        last_payload: String::new(),
+                        generation: 0,
+                    },
+                )
+                .is_some()
+        );
+        assert_eq!(registry.remove_idle(guild_id), Some(idle));
+        assert!(registry.contains(guild_id));
+        assert_eq!(registry.idle(guild_id), None);
     }
 
     trait Pipe: Sized {

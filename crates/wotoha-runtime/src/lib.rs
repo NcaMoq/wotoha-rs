@@ -18,6 +18,7 @@ mod songbird;
 mod stream_error;
 mod tempo_stretch;
 mod transition_dsp;
+mod update_notes;
 mod validated_hls;
 
 pub use audio_decode::{

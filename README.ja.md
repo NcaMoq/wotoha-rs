@@ -6,7 +6,7 @@ Rust製のDiscord音楽Botです。
 
 Web: https://wotoha.ncamoq.com
 
-Discordで再生できるURLまたは音声ファイルを追加します。
+Discordで再生できるURLまたは音声・動画ファイルを追加します。
 
 ~~~text
 /play url:https://example.com/music

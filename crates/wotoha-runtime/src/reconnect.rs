@@ -89,6 +89,14 @@ impl ReconnectStore {
         Self { path }
     }
 
+    pub(crate) fn sidecar_path(&self, file_name: &str) -> PathBuf {
+        self.path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(file_name)
+    }
+
     pub(crate) fn save(&self, connections: &[ReconnectEntry]) -> io::Result<()> {
         if connections.is_empty() {
             return remove_if_exists(&self.path);
@@ -360,6 +368,17 @@ mod tests {
         store.save(&[]).unwrap();
 
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn update_notice_sidecar_uses_the_reconnect_data_directory() {
+        let path = test_path("sidecar");
+        let store = ReconnectStore::new(path.clone());
+
+        assert_eq!(
+            store.sidecar_path("update-notices.json"),
+            path.parent().unwrap().join("update-notices.json")
+        );
     }
 
     #[test]

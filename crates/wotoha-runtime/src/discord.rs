@@ -15,8 +15,8 @@ use serenity::{
         CommandOptionType, CommandType, ComponentInteraction, Context, CreateAllowedMentions,
         CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponse,
         CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
-        EditInteractionResponse, Guild, Interaction, MessageFlags, Ready, ResolvedTarget,
-        UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
+        EditInteractionResponse, Guild, Interaction, MessageFlags, Permissions, Ready,
+        ResolvedTarget, UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
     },
     async_trait,
     builder::CreateMessage,
@@ -45,6 +45,7 @@ use wotoha_core::{
         PLAY_COMMAND_DESCRIPTION, PLAY_COMMAND_FILE_OPTION, PLAY_COMMAND_NAME,
         PLAY_COMMAND_URL_MAX_LENGTH, PLAY_COMMAND_URL_OPTION,
     },
+    url::summarize_url_for_logs,
 };
 
 use crate::{
@@ -59,13 +60,15 @@ use crate::{
         command_sync_plan, select_message_payload,
     },
     player_panel::{
-        LatestAddition, PanelEditDecision, PanelHttpFailureAction, PlayReplyVisibility,
-        PlayerPanelEntry, PlayerPanelRegistry, PlayerPanelView, display_text, edit_or_repost,
-        escape_markdown, live_latest_addition, panel_http_failure_action, play_reply_visibility,
-        player_panel_edit, player_panel_ended_edit, player_panel_message, publication_is_current,
-        render_player_panel, repost_failure_should_edit_old_panel, track_changed,
+        IdlePlayerPanel, LatestAddition, PanelEditDecision, PanelHttpFailureAction,
+        PlayReplyVisibility, PlayerPanelEntry, PlayerPanelRegistry, PlayerPanelView, display_text,
+        edit_or_repost, escape_markdown, live_latest_addition, panel_http_failure_action,
+        play_reply_visibility, player_panel_edit, player_panel_idle_edit, player_panel_message,
+        publication_is_current, render_player_panel, repost_failure_should_edit_old_panel,
+        track_changed,
     },
     reconnect::{ReconnectStore, SavedPlayerPanel},
+    update_notes::{UpdateNotes, should_mention_here},
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -77,6 +80,7 @@ const PLAYER_PANEL_DEBOUNCE: Duration = Duration::from_secs(1);
 const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_millis(1_500);
 const PLAYER_PANEL_END_FOLLOWUP_INTERVAL: Duration = Duration::from_secs(1);
 const PLAYER_PANEL_END_FOLLOWUP_LIMIT: usize = 15;
+const UPDATE_NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const SILENT_PLAY_ACK: &str = "\u{200B}";
 const EMBED_FIELD_LIMIT: usize = 1024;
 const EMBED_TITLE_LIMIT: usize = 180;
@@ -96,6 +100,22 @@ const BUILD_VERSION: &str = match option_env!("WOTOHA_BUILD_VERSION") {
 fn version_activity(guild_count: usize) -> ActivityData {
     let version = BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION);
     ActivityData::playing(format!("v{version} | in {guild_count} servers"))
+}
+
+fn update_notice_message(summary: &str, can_mention: bool) -> CreateMessage {
+    let content = if can_mention {
+        format!("@here\n{summary}")
+    } else {
+        summary.to_owned()
+    };
+    let allowed_mentions = if can_mention {
+        CreateAllowedMentions::new().everyone(true)
+    } else {
+        CreateAllowedMentions::new()
+    };
+    CreateMessage::new()
+        .content(content)
+        .allowed_mentions(allowed_mentions)
 }
 
 fn should_send_version_activity(
@@ -159,6 +179,8 @@ pub struct DiscordGateway<P: PlaybackService, R: VoiceGatewayRuntime> {
     player_panel_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
     reconnect_store: ReconnectStore,
     avatar_emojis: AvatarEmojiManager,
+    update_notes: UpdateNotes,
+    update_notice_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -219,6 +241,8 @@ struct PlayPanelRequest<'a> {
     public_defer: bool,
     reported_now_playing: bool,
     private_reply: Option<String>,
+    original_defer_deleted: bool,
+    update_summary_sent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -226,6 +250,7 @@ struct BatchReply {
     failed_before_play: usize,
     expired_before_play: usize,
     omitted_count: usize,
+    single_playable_attachment: bool,
 }
 
 fn panel_request_failure(
@@ -278,8 +303,8 @@ fn reply_title(request: &TrackRequest) -> String {
     escape_markdown(&display_text(&request.metadata.title, 120))
 }
 
-fn queue_addition_reply(title: &str) -> String {
-    format!("「{title}」をキューに追加しました")
+fn queue_addition_reply() -> &'static str {
+    "キューに追加しました"
 }
 
 fn update_restart_embed() -> CreateEmbed {
@@ -302,7 +327,7 @@ fn playback_failure_message(kind: Option<PlaybackFailureKind>) -> &'static str {
             "ファイルのリンクの有効期限が切れたか、ファイルが削除されています。もう一度アップロードしてください。"
         }
         Some(PlaybackFailureKind::UnsupportedAttachment) => {
-            "このファイルは再生できません。音声または動画のファイルを選んでください。"
+            "このファイルは再生できません。音声・動画ファイルを選んでください。"
         }
         Some(PlaybackFailureKind::TemporarySource) | None => {
             "音声の取得に失敗しました。しばらくしてから再試行してください。"
@@ -328,6 +353,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         mode_nickname_updates: broadcast::Receiver<GuildKey>,
         player_panel_updates: broadcast::Receiver<GuildKey>,
     ) -> Self {
+        let reconnect_store = ReconnectStore::from_env();
+        let update_notes = UpdateNotes::new(
+            reconnect_store.sidecar_path("update-notices.json"),
+            option_env!("WOTOHA_BUILD_VERSION"),
+        );
         Self {
             control,
             runtime,
@@ -346,8 +376,10 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             mode_nickname_locks: Arc::default(),
             mode_nickname_updates: Arc::new(tokio::sync::Mutex::new(Some(mode_nickname_updates))),
             player_panel_updates: Arc::new(tokio::sync::Mutex::new(Some(player_panel_updates))),
-            reconnect_store: ReconnectStore::from_env(),
+            reconnect_store,
             avatar_emojis: AvatarEmojiManager::default(),
+            update_notes,
+            update_notice_locks: Arc::default(),
         }
     }
 
@@ -861,29 +893,44 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let default_reply = if now_playing {
             format!("「{}」を再生中です", reply_title(play.request))
         } else {
-            queue_addition_reply(&reply_title(play.request))
+            queue_addition_reply().to_owned()
         };
         let reply = play.private_reply.as_deref().unwrap_or(&default_reply);
 
         if let Some(mut current_panel) = existing_panel {
+            self.schedule_idle_panel_delete(ctx, guild_key, current_panel.message_id);
             let addition_changed = current_panel.latest_addition != latest_addition;
             current_panel.latest_addition = latest_addition.clone();
             if self.player_panels.update(guild_key, current_panel) {
                 if addition_changed {
                     self.control.notify_state_update(guild_key);
                 }
-                if play.public_defer {
-                    return respond_to_public_play_defer_content(ctx, command, reply).await;
+                drop(_panel_guard);
+                let response = if play.public_defer && !play.original_defer_deleted {
+                    respond_to_public_play_defer_content(ctx, command, reply).await
+                } else if play.original_defer_deleted {
+                    respond_to_ephemeral_play_followup(ctx, command, reply).await
+                } else {
+                    command
+                        .edit_response(
+                            &ctx.http,
+                            EditInteractionResponse::new()
+                                .content(reply)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await
+                        .map(|_| ())
+                };
+                if play.update_summary_sent {
+                    let gateway = self.clone();
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move {
+                        gateway
+                            .refresh_player_panel_reposting(&ctx, guild_key)
+                            .await;
+                    });
                 }
-                command
-                    .edit_response(
-                        &ctx.http,
-                        EditInteractionResponse::new()
-                            .content(reply)
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await?;
-                return Ok(());
+                return response;
             }
         }
 
@@ -894,6 +941,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     play.public_defer,
                     play.private_reply.as_deref(),
+                    play.original_defer_deleted,
                 )
                 .await;
         };
@@ -946,6 +994,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         command,
                         play.public_defer,
                         play.private_reply.as_deref(),
+                        play.original_defer_deleted,
                     )
                     .await;
             }
@@ -965,13 +1014,22 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 .await;
             }
             let _ = message.delete(&ctx.http).await;
-            return respond_to_deferred_play_message(
-                ctx,
-                command,
-                false,
-                "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
-            )
-            .await;
+            return if play.original_defer_deleted {
+                respond_to_ephemeral_play_followup(
+                    ctx,
+                    command,
+                    "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                )
+                .await
+            } else {
+                respond_to_deferred_play_message(
+                    ctx,
+                    command,
+                    false,
+                    "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                )
+                .await
+            };
         }
 
         let Some(generation) = self.player_panels.register_if_absent(
@@ -988,14 +1046,18 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             self.control.notify_state_update(guild_key);
             if !play.public_defer {
                 let _ = message.delete(&ctx.http).await;
-                command
-                    .edit_response(
-                        &ctx.http,
-                        EditInteractionResponse::new()
-                            .content(reply)
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await?;
+                if play.original_defer_deleted {
+                    respond_to_ephemeral_play_followup(ctx, command, reply).await?;
+                } else {
+                    command
+                        .edit_response(
+                            &ctx.http,
+                            EditInteractionResponse::new()
+                                .content(reply)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await?;
+                }
             } else {
                 return respond_to_deleted_public_play_defer_content(ctx, command, reply).await;
             }
@@ -1016,16 +1078,26 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 .await;
             }
             let _ = message.delete(&ctx.http).await;
-            return respond_to_deferred_play_message(
-                ctx,
-                command,
-                false,
-                "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
-            )
-            .await;
+            return if play.original_defer_deleted {
+                respond_to_ephemeral_play_followup(
+                    ctx,
+                    command,
+                    "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                )
+                .await
+            } else {
+                respond_to_deferred_play_message(
+                    ctx,
+                    command,
+                    false,
+                    "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                )
+                .await
+            };
         }
 
-        if !play.public_defer {
+        self.schedule_idle_panel_delete(ctx, guild_key, message.id);
+        if !play.public_defer && !play.original_defer_deleted {
             command
                 .edit_response(
                     &ctx.http,
@@ -1047,6 +1119,83 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         }
         self.control.notify_state_update(guild_key);
         Ok(())
+    }
+
+    fn schedule_idle_panel_delete(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        current_message_id: serenity::all::MessageId,
+    ) {
+        let Some(idle) = self.player_panels.remove_idle(guild_key) else {
+            return;
+        };
+        if idle.message_id == current_message_id {
+            return;
+        }
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            if let Err(error) = idle
+                .channel_id
+                .delete_message(&ctx.http, idle.message_id)
+                .await
+            {
+                if is_unknown_message(&error) {
+                    return;
+                }
+                warn!(
+                    guild_id = guild_key.get(),
+                    message_id = idle.message_id.get(),
+                    error = %sanitize_log_message(&error.to_string()),
+                    "failed to delete old idle player panel"
+                );
+            }
+        });
+    }
+
+    async fn send_update_summary_if_needed(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        guild_key: GuildKey,
+    ) -> bool {
+        let Some(claim) = self.update_notes.claim(guild_key.get()).await else {
+            return false;
+        };
+        let can_mention = command.app_permissions.is_some_and(|permissions| {
+            should_mention_here(
+                permissions.contains(Permissions::ADMINISTRATOR),
+                permissions.contains(Permissions::MENTION_EVERYONE),
+            )
+        });
+        let result = tokio::time::timeout(
+            UPDATE_NOTICE_SEND_TIMEOUT,
+            command.channel_id.send_message(
+                &ctx.http,
+                update_notice_message(&claim.content, can_mention),
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(_)) => {
+                self.update_notes.sent(claim).await;
+                true
+            }
+            Ok(Err(error)) => {
+                self.update_notes.failed(claim).await;
+                warn!(
+                    guild_id = guild_key.get(),
+                    error = %sanitize_log_message(&error.to_string()),
+                    "failed to send update summary"
+                );
+                false
+            }
+            Err(_) => {
+                self.update_notes.failed(claim).await;
+                warn!(guild_id = guild_key.get(), "update summary send timed out");
+                false
+            }
+        }
     }
 
     fn panel_requesters(
@@ -1071,6 +1220,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         command: &CommandInteraction,
         public_defer: bool,
         private_reply: Option<&str>,
+        original_defer_deleted: bool,
     ) -> serenity::Result<()> {
         let message = private_reply
             .map(|reply| format!("{reply} プレイヤーパネルを送信できませんでした。"))
@@ -1079,6 +1229,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             });
         if public_defer {
             respond_to_public_play_defer(ctx, command, error_embed(&message)).await
+        } else if original_defer_deleted {
+            respond_to_ephemeral_play_followup(ctx, command, &message).await
         } else {
             respond_to_deferred_play_message(ctx, command, false, &message).await
         }
@@ -1143,10 +1295,24 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
     }
 
     async fn refresh_player_panel(&self, ctx: &Context, guild_key: GuildKey) {
+        self.refresh_player_panel_with_repost(ctx, guild_key, false)
+            .await;
+    }
+
+    async fn refresh_player_panel_reposting(&self, ctx: &Context, guild_key: GuildKey) {
+        self.refresh_player_panel_with_repost(ctx, guild_key, true)
+            .await;
+    }
+
+    async fn refresh_player_panel_with_repost(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        mut force_repost: bool,
+    ) {
         if self.startup.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let mut force_repost = false;
         let mut message_missing = false;
         for attempt in 0..4 {
             if self.startup.shutting_down.load(Ordering::Acquire) {
@@ -1285,7 +1451,10 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             automix: self.control.automix_enabled(guild_key),
         });
         let payload = serde_json::to_string(&components).unwrap_or_default();
-        if payload == panel.last_payload && panel.request_id == Some(snapshot.request_id) {
+        if !force_repost
+            && payload == panel.last_payload
+            && panel.request_id == Some(snapshot.request_id)
+        {
             return PanelRefreshResult::Unchanged;
         }
 
@@ -1423,6 +1592,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             return;
         }
 
+        let mut idle_edit_succeeded = false;
+        let mut idle_message_missing = false;
         for attempt in 0..3 {
             match self.panel_finalization_decision(guild_key, generation) {
                 PanelFinalizationDecision::Skip => return,
@@ -1434,7 +1605,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             }
             let result = panel
                 .channel_id
-                .edit_message(&ctx.http, panel.message_id, player_panel_ended_edit())
+                .edit_message(&ctx.http, panel.message_id, player_panel_idle_edit())
                 .await;
 
             match self.panel_finalization_decision(guild_key, generation) {
@@ -1447,8 +1618,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             }
 
             match result {
-                Ok(_) => break,
-                Err(error) if is_unknown_message(&error) => break,
+                Ok(_) => {
+                    idle_edit_succeeded = true;
+                    break;
+                }
+                Err(error) if is_unknown_message(&error) => {
+                    idle_message_missing = true;
+                    break;
+                }
                 Err(error) if is_temporary_discord_error(&error) && attempt < 2 => {
                     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                 }
@@ -1457,7 +1634,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         guild_id = guild_key.get(),
                         message_id = panel.message_id.get(),
                         error = %sanitize_log_message(&error.to_string()),
-                        "failed to finalize ended player panel"
+                        "failed to finalize idle player panel"
                     );
                     break;
                 }
@@ -1465,7 +1642,18 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         }
         match self.panel_finalization_decision(guild_key, generation) {
             PanelFinalizationDecision::Finalize => {
-                self.player_panels.remove_generation(guild_key, generation);
+                if self.player_panels.remove_generation(guild_key, generation)
+                    && idle_edit_succeeded
+                    && !idle_message_missing
+                {
+                    self.player_panels.set_idle(
+                        guild_key,
+                        IdlePlayerPanel {
+                            channel_id: panel.channel_id,
+                            message_id: panel.message_id,
+                        },
+                    );
+                }
             }
             PanelFinalizationDecision::Refresh => {
                 self.invalidate_and_refresh_panel(ctx, guild_key, panel);
@@ -1522,17 +1710,70 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         if self.startup.shutting_down.load(Ordering::Acquire) {
             return;
         }
+        if let Some(current) = self.player_panels.get(guild_key) {
+            if current.message_id != panel.message_id || current.channel_id != panel.channel_id {
+                self.schedule_superseded_panel_delete(
+                    ctx,
+                    guild_key,
+                    panel.channel_id,
+                    panel.message_id,
+                );
+            }
+            return;
+        }
         for attempt in 0..3 {
             if self.startup.shutting_down.load(Ordering::Acquire) {
                 return;
             }
+            if let Some(current) = self.player_panels.get(guild_key) {
+                if current.message_id != panel.message_id || current.channel_id != panel.channel_id
+                {
+                    self.schedule_superseded_panel_delete(
+                        ctx,
+                        guild_key,
+                        panel.channel_id,
+                        panel.message_id,
+                    );
+                }
+                return;
+            }
             match panel
                 .channel_id
-                .edit_message(&ctx.http, panel.message_id, player_panel_ended_edit())
+                .edit_message(&ctx.http, panel.message_id, player_panel_idle_edit())
                 .await
             {
-                Ok(_) => return,
-                Err(error) if is_unknown_message(&error) => return,
+                Ok(_) => {
+                    if self.startup.shutting_down.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match self.player_panels.get(guild_key) {
+                        Some(current)
+                            if current.message_id != panel.message_id
+                                || current.channel_id != panel.channel_id =>
+                        {
+                            self.schedule_superseded_panel_delete(
+                                ctx,
+                                guild_key,
+                                panel.channel_id,
+                                panel.message_id,
+                            );
+                        }
+                        Some(_) => {}
+                        None => self.player_panels.set_idle(
+                            guild_key,
+                            IdlePlayerPanel {
+                                channel_id: panel.channel_id,
+                                message_id: panel.message_id,
+                            },
+                        ),
+                    }
+                    return;
+                }
+                Err(error) if is_unknown_message(&error) => {
+                    self.player_panels
+                        .remove_idle_message(guild_key, panel.message_id);
+                    return;
+                }
                 Err(error) if is_temporary_discord_error(&error) && attempt < 2 => {
                     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                 }
@@ -1543,10 +1784,62 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         error = %sanitize_log_message(&error.to_string()),
                         "failed to finalize disconnected player panel"
                     );
+                    if !self.startup.shutting_down.load(Ordering::Acquire) {
+                        match self.player_panels.get(guild_key) {
+                            Some(current)
+                                if current.message_id != panel.message_id
+                                    || current.channel_id != panel.channel_id =>
+                            {
+                                self.schedule_superseded_panel_delete(
+                                    ctx,
+                                    guild_key,
+                                    panel.channel_id,
+                                    panel.message_id,
+                                );
+                            }
+                            Some(_) => {}
+                            None => self.player_panels.set_idle(
+                                guild_key,
+                                IdlePlayerPanel {
+                                    channel_id: panel.channel_id,
+                                    message_id: panel.message_id,
+                                },
+                            ),
+                        }
+                    }
                     return;
                 }
             }
         }
+    }
+
+    fn schedule_superseded_panel_delete(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        channel_id: ChannelId,
+        message_id: serenity::all::MessageId,
+    ) {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            if let Err(delete_error) = channel_id.delete_message(&ctx.http, message_id).await {
+                if is_unknown_message(&delete_error) {
+                    return;
+                }
+                if let Err(edit_error) = channel_id
+                    .edit_message(&ctx.http, message_id, player_panel_idle_edit())
+                    .await
+                {
+                    warn!(
+                        guild_id = guild_key.get(),
+                        message_id = message_id.get(),
+                        delete_error = %sanitize_log_message(&delete_error.to_string()),
+                        edit_error = %sanitize_log_message(&edit_error.to_string()),
+                        "failed to remove or finalize superseded player panel"
+                    );
+                }
+            }
+        });
     }
 
     fn restore_saved_panel(
@@ -1872,6 +2165,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             .iter()
             .map(|snapshot| snapshot.content.as_str())
             .collect::<Vec<_>>();
+        let guild_name = command
+            .guild_id
+            .and_then(|guild_id| ctx.cache.guild(guild_id))
+            .map(|guild| sanitize_log_message(guild.name.as_str()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
         let selection = select_message_payload(
             &primary_inputs,
             &message.content,
@@ -1880,6 +2178,9 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             unix_now_seconds(),
         );
         info!(
+            guild_id = command.guild_id.map_or(0, |guild_id| guild_id.get()),
+            guild_name = guild_name.as_str(),
+            user_id = command.user.id.get(),
             attachment_count = selection.attachment_count,
             playable_attachment_count = selection.playable_attachment_count,
             text_empty = message.content.trim().is_empty(),
@@ -1895,7 +2196,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     selection.expired_count,
                 )
             } else {
-                "対応する音声ファイルまたは対応URLが見つかりませんでした。".to_owned()
+                "対応する音声・動画ファイルまたは対応URLが見つかりませんでした。".to_owned()
             };
             return command
                 .create_response(
@@ -1913,6 +2214,9 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             failed_before_play: selection.failed_count,
             expired_before_play: selection.expired_count,
             omitted_count: selection.omitted_count,
+            single_playable_attachment: selection.playable_attachment_count == 1
+                && selection.sources.len() == 1
+                && selection.sources[0].is_attachment,
         };
         self.handle_play_sources(ctx, command, selection.sources, Some(batch))
             .await
@@ -1930,17 +2234,29 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             return Ok(());
         };
         let guild_key = GuildKey::new(guild_id.get());
-        if batch.is_none() {
+        let guild_name = ctx
+            .cache
+            .guild(guild_id)
+            .map(|guild| sanitize_log_message(guild.name.as_str()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let source_summary = sources
+            .iter()
+            .find(|source| !source.is_attachment)
+            .map(|source| summarize_url_for_logs(&source.url));
+        if batch.is_none() || source_summary.is_some() {
+            let source_summary = source_summary.as_deref().unwrap_or("<attachment>");
             append_debug_log(format!(
-                "discord: play request received guild_id={} user_id={} source_count={}",
+                "discord: play request received guild_id={} guild={} user_id={} source={}",
                 guild_id.get(),
+                guild_name,
                 command.user.id.get(),
-                sources.len()
+                source_summary
             ));
             info!(
                 guild_id = guild_id.get(),
+                guild_name = guild_name.as_str(),
                 user_id = command.user.id.get(),
-                source_count = sources.len(),
+                source = source_summary,
                 "received play request"
             );
         }
@@ -2000,7 +2316,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         operational_metrics().observe_interaction_ack(interaction_started.elapsed());
 
         let mut failure_count = batch.map_or(0, |batch| batch.failed_before_play);
-        let expired_count = batch.map_or(0, |batch| batch.expired_before_play);
+        let mut expired_count = batch.map_or(0, |batch| batch.expired_before_play);
         let mut last_failure_message = None;
         let mut playable_sources = Vec::with_capacity(sources.len());
         for source in sources {
@@ -2012,11 +2328,18 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 Ok(()) => playable_sources.push(source),
                 Err(error) => {
                     failure_count += 1;
-                    last_failure_message = Some(
-                        playback_failure_message(self.control.playback_failure_kind(&error))
-                            .to_owned(),
+                    let failure_kind = self.control.playback_failure_kind(&error);
+                    if failure_kind == Some(PlaybackFailureKind::AttachmentUnavailable) {
+                        expired_count += 1;
+                    }
+                    last_failure_message = Some(playback_failure_message(failure_kind).to_owned());
+                    warn!(
+                        guild_id = guild_id.get(),
+                        guild_name = guild_name.as_str(),
+                        user_id = command.user.id.get(),
+                        failure_kind = ?failure_kind,
+                        "Discord attachment preflight failed"
                     );
-                    warn!("Discord attachment preflight failed");
                 }
             }
         }
@@ -2029,12 +2352,24 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         .unwrap_or("再生できる音源を確認できませんでした。")
                         .to_owned()
                 },
-                |batch| message_play_summary(0, failure_count, batch.omitted_count, expired_count),
+                |batch| {
+                    if batch.single_playable_attachment {
+                        last_failure_message
+                            .as_deref()
+                            .unwrap_or("再生できる音源を確認できませんでした。")
+                            .to_owned()
+                    } else {
+                        message_play_summary(0, failure_count, batch.omitted_count, expired_count)
+                    }
+                },
             );
             respond_to_deferred_play_message(ctx, command, public_defer, &message).await?;
             return Ok(());
         }
 
+        // Serialize the active-channel check and connection reservation per guild. A second
+        // request must re-read the caller's voice state after acquiring this lock because its
+        // initial check may have raced with another join or disconnect.
         let voice_operation_lock = self
             .voice_operation_locks
             .entry(guild_key)
@@ -2106,6 +2441,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 .await?;
             return Ok(());
         }
+        // The connection and voice index are committed now, so later requests can validate their
+        // channel while this request resolves and queues media.
         drop(_voice_operation);
 
         let requested_by = UserKey::new(command.user.id.get());
@@ -2119,15 +2456,27 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(error) => {
                     failure_count += 1;
-                    let failure =
-                        playback_failure_message(self.control.playback_failure_kind(&error));
+                    let failure_kind = self.control.playback_failure_kind(&error);
+                    if failure_kind == Some(PlaybackFailureKind::AttachmentUnavailable) {
+                        expired_count += 1;
+                    }
+                    let failure = playback_failure_message(failure_kind);
                     last_failure_message = Some(failure.to_owned());
-                    if source.is_attachment || batch.is_some() {
-                        warn!("message play source request failed");
-                    } else {
-                        let safe_error = sanitize_log_message(&error.to_string());
+                    if source.is_attachment {
                         warn!(
                             guild_id = guild_id.get(),
+                            guild_name = guild_name.as_str(),
+                            user_id = command.user.id.get(),
+                            failure_kind = ?failure_kind,
+                            "attachment play source request failed"
+                        );
+                    } else {
+                        let safe_error = sanitize_log_message(&error.to_string());
+                        error!(
+                            guild_id = guild_id.get(),
+                            guild_name = guild_name.as_str(),
+                            user_id = command.user.id.get(),
+                            source = summarize_url_for_logs(&source.url),
                             error = safe_error.as_str(),
                             "play request failed"
                         );
@@ -2150,7 +2499,16 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         .unwrap_or("再生できる音源を確認できませんでした。")
                         .to_owned()
                 },
-                |batch| message_play_summary(0, failure_count, batch.omitted_count, expired_count),
+                |batch| {
+                    if batch.single_playable_attachment {
+                        last_failure_message
+                            .as_deref()
+                            .unwrap_or("再生できる音源を確認できませんでした。")
+                            .to_owned()
+                    } else {
+                        message_play_summary(0, failure_count, batch.omitted_count, expired_count)
+                    }
+                },
             );
             respond_to_deferred_play_message(ctx, command, public_defer, &message).await?;
             return Ok(());
@@ -2160,6 +2518,36 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             .insert(guild_key, command.channel_id);
         self.control.notify_state_update(guild_key);
         let last_outcome = outcomes.last().expect("successful play outcome");
+        let update_notice_lock = self
+            .update_notice_locks
+            .entry(guild_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .value()
+            .clone();
+        let _update_notice_guard = update_notice_lock.lock().await;
+        let update_summary_sent = self
+            .send_update_summary_if_needed(ctx, command, guild_key)
+            .await;
+        let mut original_defer_deleted = false;
+        let publish_public_defer = if update_summary_sent && public_defer {
+            match command.delete_response(&ctx.http).await {
+                Ok(()) => original_defer_deleted = true,
+                Err(error) => {
+                    original_defer_deleted = true;
+                    if let Err(retry_error) = command.delete_response(&ctx.http).await {
+                        warn!(
+                            guild_id = guild_id.get(),
+                            first_error = %sanitize_log_message(&error.to_string()),
+                            retry_error = %sanitize_log_message(&retry_error.to_string()),
+                            "failed to remove public play defer before update panel"
+                        );
+                    }
+                }
+            }
+            false
+        } else {
+            public_defer
+        };
         let safe_canonical_key = sanitize_log_message(last_outcome.request.canonical_key.as_ref());
         let (safe_title, safe_artist) = if last_outcome.request.provider_id.as_ref() == "discord" {
             (String::new(), String::new())
@@ -2170,17 +2558,27 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             )
         };
         if batch.is_some() {
-            info!("message play request resolved successfully");
+            info!(
+                guild_id = guild_id.get(),
+                guild_name = guild_name.as_str(),
+                user_id = command.user.id.get(),
+                added = outcomes.len(),
+                "message play request resolved successfully"
+            );
         } else {
             append_debug_log(format!(
-                "discord: control.play ok guild_id={} provider={} key={} now_playing={}",
+                "discord: control.play ok guild_id={} guild={} user_id={} provider={} key={} now_playing={}",
                 guild_key.get(),
+                guild_name,
+                command.user.id.get(),
                 last_outcome.request.provider_id.as_ref(),
                 safe_canonical_key,
                 last_outcome.now_playing
             ));
             info!(
                 guild_id = guild_id.get(),
+                guild_name = guild_name.as_str(),
+                user_id = command.user.id.get(),
                 provider_id = last_outcome.request.provider_id.as_ref(),
                 canonical_key = safe_canonical_key.as_str(),
                 title = safe_title.as_str(),
@@ -2190,8 +2588,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             );
         }
 
-        let private_reply = batch.map(|batch| {
-            message_play_summary(
+        let private_reply = batch.and_then(|batch| {
+            batch_private_reply(
                 outcomes.len(),
                 failure_count,
                 batch.omitted_count,
@@ -2213,12 +2611,15 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 PlayPanelRequest {
                     request: &last_outcome.request,
                     requested_by,
-                    public_defer,
-                    reported_now_playing: outcomes.iter().any(|outcome| outcome.now_playing),
+                    public_defer: publish_public_defer,
+                    reported_now_playing: outcomes.len() == 1 && last_outcome.now_playing,
                     private_reply,
+                    original_defer_deleted,
+                    update_summary_sent,
                 },
             )
             .await;
+        drop(_update_notice_guard);
         self.schedule_avatar_emoji_request(ctx, requested_by, avatar_source);
         if let Err(error) = panel_result {
             error!(
@@ -2460,6 +2861,9 @@ where
         operational_metrics().set_active_guilds(self.active_voice_channels.len());
         operational_metrics().set_active_voice_sessions(self.active_voice_channels.len());
         update_version_activity(&ctx, &self.startup, true);
+        self.update_notes
+            .initialize_ready(ready.guilds.iter().map(|guild| guild.id.get()))
+            .await;
         self.start_mode_nickname_updates(&ctx).await;
         self.start_player_panel_updates(&ctx).await;
         self.schedule_avatar_emoji_load(&ctx);
@@ -2515,16 +2919,20 @@ where
         }
     }
 
-    async fn guild_create(&self, ctx: Context, _guild: Guild, _is_new: Option<bool>) {
+    async fn guild_create(&self, ctx: Context, guild: Guild, is_new: Option<bool>) {
+        if is_new == Some(true) {
+            self.update_notes.record_new_guild(guild.id.get()).await;
+        }
         update_version_activity(&ctx, &self.startup, false);
     }
 
-    async fn guild_delete(
-        &self,
-        ctx: Context,
-        _incomplete: UnavailableGuild,
-        _full: Option<Guild>,
-    ) {
+    async fn guild_delete(&self, ctx: Context, incomplete: UnavailableGuild, _full: Option<Guild>) {
+        let guild_key = GuildKey::new(incomplete.id.get());
+        if guild_delete_is_removal(incomplete.unavailable) {
+            self.player_panels.remove_idle(guild_key);
+            self.update_notice_locks.remove(&guild_key);
+            self.update_notes.remove_guild(incomplete.id.get()).await;
+        }
         update_version_activity(&ctx, &self.startup, false);
     }
 
@@ -2716,7 +3124,7 @@ fn matches_play_option(option: &serenity::all::CommandOption) -> bool {
 
 fn matches_file_option(option: &serenity::all::CommandOption) -> bool {
     option.name == PLAY_COMMAND_FILE_OPTION
-        && option.description == "音声ファイル"
+        && option.description == "音声・動画ファイル"
         && option.kind == CommandOptionType::Attachment
         && !option.required
         && option.choices.is_empty()
@@ -2750,7 +3158,7 @@ fn play_command() -> CreateCommand {
             CreateCommandOption::new(
                 CommandOptionType::Attachment,
                 PLAY_COMMAND_FILE_OPTION,
-                "音声ファイル",
+                "音声・動画ファイル",
             )
             .required(false),
         )
@@ -2770,7 +3178,9 @@ fn direct_play_input_error_message(error: DirectPlayInputError) -> &'static str 
     match error {
         DirectPlayInputError::ChooseOne => "url か file のどちらか一方だけ指定してください。",
         DirectPlayInputError::UnsupportedUrl => MSG_UNSUPPORTED_PLAY_SOURCE,
-        DirectPlayInputError::UnsupportedFile => "対応している音声ファイルを指定してください。",
+        DirectPlayInputError::UnsupportedFile => {
+            "対応している音声・動画ファイルを指定してください。"
+        }
         DirectPlayInputError::ExpiredAttachment => {
             "添付ファイルのリンク期限が切れています。ファイルを再投稿してください。"
         }
@@ -2778,14 +3188,42 @@ fn direct_play_input_error_message(error: DirectPlayInputError) -> &'static str 
 }
 
 fn message_play_summary(added: usize, failed: usize, omitted: usize, expired: usize) -> String {
-    let mut summary = format!("{added}件をキューに追加しました（失敗: {failed}件）");
+    if added == 0 && failed > 0 && failed == expired {
+        return playback_failure_message(Some(PlaybackFailureKind::AttachmentUnavailable))
+            .to_owned();
+    }
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{failed}曲は再生できませんでした"));
+    }
     if omitted > 0 {
-        summary.push_str(&format!("。上限のため{omitted}件は追加していません"));
+        parts.push(format!("上限のため{omitted}曲は追加されませんでした"));
     }
-    if expired > 0 {
-        summary.push_str("。期限切れの添付ファイルは再投稿してください");
+    let details = parts.join("、");
+    if added > 0 {
+        if details.is_empty() {
+            "キューに追加しました".to_owned()
+        } else {
+            format!("キューに追加しました。{details}。")
+        }
+    } else if details.is_empty() {
+        "再生できる音源を確認できませんでした。".to_owned()
+    } else {
+        format!("{details}。")
     }
-    summary
+}
+
+fn batch_private_reply(
+    added: usize,
+    failed: usize,
+    omitted: usize,
+    expired: usize,
+) -> Option<String> {
+    (failed > 0 || omitted > 0).then(|| message_play_summary(added, failed, omitted, expired))
+}
+
+fn guild_delete_is_removal(unavailable: bool) -> bool {
+    !unavailable
 }
 
 fn unix_now_seconds() -> u64 {
@@ -2841,6 +3279,23 @@ async fn respond_to_deferred_play_message(
             .await
             .map(|_| ())
     }
+}
+
+async fn respond_to_ephemeral_play_followup(
+    ctx: &Context,
+    command: &CommandInteraction,
+    message: &str,
+) -> serenity::Result<()> {
+    command
+        .create_followup(
+            &ctx.http,
+            CreateInteractionResponseFollowup::new()
+                .flags(MessageFlags::EPHEMERAL)
+                .allowed_mentions(CreateAllowedMentions::new())
+                .content(message),
+        )
+        .await
+        .map(|_| ())
 }
 
 async fn clear_public_play_defer(
@@ -3031,11 +3486,12 @@ mod tests {
     use super::{
         BOT_BASE_NICKNAME, BUILD_VERSION, DISCORD_NICKNAME_MAX_CHARS, EMBED_FIELD_LIMIT,
         MESSAGE_PLAY_COMMAND_NAME, ModeNicknameState, PLAY_COMMAND_FILE_OPTION,
-        PLAY_COMMAND_URL_OPTION, PanelFinalizationDecision, component_action,
-        deferred_play_response, matches_file_option, matches_message_play_command,
-        matches_play_option, message_play_command, panel_finalization_decision, play_command,
-        queue_addition_reply, queue_lines, render_mode_nickname, reply_title,
-        should_send_version_activity, truncate_embed_text, version_activity,
+        PLAY_COMMAND_URL_OPTION, PanelFinalizationDecision, batch_private_reply, component_action,
+        deferred_play_response, guild_delete_is_removal, matches_file_option,
+        matches_message_play_command, matches_play_option, message_play_command,
+        message_play_summary, panel_finalization_decision, play_command, queue_addition_reply,
+        queue_lines, render_mode_nickname, reply_title, should_send_version_activity,
+        truncate_embed_text, update_notice_message, version_activity,
     };
     use serenity::all::{ActivityType, Command, MessageFlags};
     use wotoha_control::ComponentAction;
@@ -3092,6 +3548,76 @@ mod tests {
     }
 
     #[test]
+    fn update_summary_message_allows_only_the_here_mention_when_permitted() {
+        let permitted = serde_json::to_value(update_notice_message("Summary", true)).unwrap();
+        assert_eq!(permitted["content"], "@here\nSummary");
+        assert_eq!(
+            permitted["allowed_mentions"]["parse"],
+            serde_json::json!(["everyone"])
+        );
+        assert!(
+            permitted["allowed_mentions"]["users"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            permitted["allowed_mentions"]["roles"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let ordinary = serde_json::to_value(update_notice_message("Summary", false)).unwrap();
+        assert_eq!(ordinary["content"], "Summary");
+        assert!(
+            ordinary["allowed_mentions"]["parse"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ordinary["allowed_mentions"]["users"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ordinary["allowed_mentions"]["roles"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn file_menu_reply_uses_generic_queue_text_and_counts_only_failures() {
+        assert_eq!(message_play_summary(1, 0, 0, 0), "キューに追加しました");
+        assert_eq!(
+            message_play_summary(3, 1, 0, 0),
+            "キューに追加しました。1曲は再生できませんでした。"
+        );
+        assert_eq!(
+            message_play_summary(2, 1, 2, 1),
+            "キューに追加しました。1曲は再生できませんでした、上限のため2曲は追加されませんでした。"
+        );
+        assert_eq!(
+            message_play_summary(0, 2, 0, 2),
+            "ファイルのリンクの有効期限が切れたか、ファイルが削除されています。もう一度アップロードしてください。"
+        );
+        assert_eq!(
+            message_play_summary(0, 1, 2, 0),
+            "1曲は再生できませんでした、上限のため2曲は追加されませんでした。"
+        );
+        assert_eq!(batch_private_reply(1, 0, 0, 0), None);
+        assert_eq!(batch_private_reply(5, 0, 0, 0), None);
+        assert_eq!(
+            batch_private_reply(3, 1, 0, 0).as_deref(),
+            Some("キューに追加しました。1曲は再生できませんでした。")
+        );
+    }
+
+    #[test]
     fn status_sends_on_ready_and_only_after_count_changes_otherwise() {
         assert!(should_send_version_activity(None, 4, false));
         assert!(should_send_version_activity(Some(4), 4, true));
@@ -3117,10 +3643,14 @@ mod tests {
     }
 
     #[test]
-    fn queued_play_reply_has_no_position() {
-        let reply = queue_addition_reply("Title");
-        assert_eq!(reply, "「Title」をキューに追加しました");
-        assert!(!reply.contains("番目"));
+    fn queued_play_reply_is_generic() {
+        assert_eq!(queue_addition_reply(), "キューに追加しました");
+    }
+
+    #[test]
+    fn guild_outage_does_not_count_as_removal() {
+        assert!(!guild_delete_is_removal(true));
+        assert!(guild_delete_is_removal(false));
     }
 
     #[test]
@@ -3211,6 +3741,7 @@ mod tests {
         assert_eq!(url["min_length"], 1);
         assert_eq!(url["max_length"], 2048);
         assert_eq!(file["type"], 11);
+        assert_eq!(file["description"], "音声・動画ファイル");
         assert_eq!(file["required"], false);
         let file_option: serenity::all::CommandOption =
             serde_json::from_value(file.clone()).expect("file option deserializes");
