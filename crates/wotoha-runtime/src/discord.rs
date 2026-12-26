@@ -15,7 +15,7 @@ use serenity::{
         CommandOptionType, CommandType, ComponentInteraction, Context, CreateAllowedMentions,
         CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponse,
         CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
-        EditInteractionResponse, Guild, Interaction, MessageFlags, Permissions, Ready,
+        EditInteractionResponse, Guild, Interaction, MessageFlags, MessageId, Permissions, Ready,
         ResolvedTarget, UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
     },
     async_trait,
@@ -27,7 +27,7 @@ use serenity::{
 };
 use songbird::{SerenityInit, Songbird};
 use tokio::sync::broadcast;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use wotoha_contracts::{
     ChannelKey, GuildKey, PlaybackFailureKind, PlaybackService, UserKey, VoiceActionAccess,
     VoiceGatewayEvent, VoiceGatewayRuntime, VoiceGatewayServerUpdate, VoiceGatewayStateUpdate,
@@ -80,6 +80,7 @@ const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_millis(1_500);
 const PLAYER_PANEL_END_FOLLOWUP_INTERVAL: Duration = Duration::from_secs(1);
 const PLAYER_PANEL_END_FOLLOWUP_LIMIT: usize = 15;
 const UPDATE_NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+const EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY: Duration = Duration::from_secs(5);
 const SILENT_PLAY_ACK: &str = "\u{200B}";
 const EMBED_FIELD_LIMIT: usize = 1024;
 const EMBED_TITLE_LIMIT: usize = 180;
@@ -241,6 +242,26 @@ struct PlayPanelRequest<'a> {
     private_reply: Option<String>,
     original_defer_deleted: bool,
     update_summary_sent: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EphemeralReplyCleanup {
+    Keep,
+    DeleteAfterDelay,
+}
+
+fn ephemeral_reply_cleanup(has_additional_failure_sentence: bool) -> EphemeralReplyCleanup {
+    if has_additional_failure_sentence {
+        EphemeralReplyCleanup::Keep
+    } else {
+        EphemeralReplyCleanup::DeleteAfterDelay
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EphemeralReplyDeleteTarget {
+    Original,
+    Followup(MessageId),
 }
 
 #[derive(Clone, Copy)]
@@ -868,6 +889,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         } else {
             queue_addition_reply().to_owned()
         };
+        let cleanup = ephemeral_reply_cleanup(play.private_reply.is_some());
         let reply = play.private_reply.as_deref().unwrap_or(&default_reply);
 
         if let Some(current_panel) = existing_panel {
@@ -875,19 +897,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             self.schedule_idle_panel_delete(ctx, guild_key, current_panel.message_id);
             drop(_panel_guard);
             let response = if play.public_defer && !play.original_defer_deleted {
-                respond_to_public_play_defer_content(ctx, command, reply).await
-            } else if play.original_defer_deleted {
-                respond_to_ephemeral_play_followup(ctx, command, reply).await
-            } else {
-                command
-                    .edit_response(
-                        &ctx.http,
-                        EditInteractionResponse::new()
-                            .content(reply)
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
+                respond_to_public_play_defer_content(ctx, command, reply, cleanup, &self.startup)
                     .await
-                    .map(|_| ())
+            } else if play.original_defer_deleted {
+                respond_to_ephemeral_play_followup(ctx, command, reply, cleanup, &self.startup)
+                    .await
+            } else {
+                respond_to_deferred_play_message(ctx, command, false, reply, cleanup, &self.startup)
+                    .await
             };
             if play.update_summary_sent {
                 let gateway = self.clone();
@@ -976,6 +993,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await;
             }
@@ -985,6 +1004,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await
             } else {
@@ -993,6 +1014,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     false,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await
             };
@@ -1012,19 +1035,28 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             if !play.public_defer {
                 let _ = message.delete(&ctx.http).await;
                 if play.original_defer_deleted {
-                    respond_to_ephemeral_play_followup(ctx, command, reply).await?;
-                } else {
-                    command
-                        .edit_response(
-                            &ctx.http,
-                            EditInteractionResponse::new()
-                                .content(reply)
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        )
+                    respond_to_ephemeral_play_followup(ctx, command, reply, cleanup, &self.startup)
                         .await?;
+                } else {
+                    respond_to_deferred_play_message(
+                        ctx,
+                        command,
+                        false,
+                        reply,
+                        cleanup,
+                        &self.startup,
+                    )
+                    .await?;
                 }
             } else {
-                return respond_to_deleted_public_play_defer_content(ctx, command, reply).await;
+                return respond_to_deleted_public_play_defer_content(
+                    ctx,
+                    command,
+                    reply,
+                    cleanup,
+                    &self.startup,
+                )
+                .await;
             }
             return Ok(());
         };
@@ -1039,6 +1071,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await;
             }
@@ -1048,6 +1082,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await
             } else {
@@ -1056,6 +1092,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     false,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await
             };
@@ -1063,24 +1101,17 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
 
         self.schedule_idle_panel_delete(ctx, guild_key, message.id);
         if !play.public_defer && !play.original_defer_deleted {
-            command
-                .edit_response(
-                    &ctx.http,
-                    EditInteractionResponse::new()
-                        .content(reply)
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
+            respond_to_deferred_play_message(ctx, command, false, reply, cleanup, &self.startup)
                 .await?;
         } else if let Some(private_reply) = play.private_reply.as_deref() {
-            command
-                .create_followup(
-                    &ctx.http,
-                    CreateInteractionResponseFollowup::new()
-                        .flags(MessageFlags::EPHEMERAL)
-                        .allowed_mentions(CreateAllowedMentions::new())
-                        .content(private_reply),
-                )
-                .await?;
+            respond_to_ephemeral_play_followup(
+                ctx,
+                command,
+                private_reply,
+                EphemeralReplyCleanup::Keep,
+                &self.startup,
+            )
+            .await?;
         }
         self.control.notify_state_update(guild_key);
         Ok(())
@@ -1195,9 +1226,24 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         if public_defer {
             respond_to_public_play_defer(ctx, command, error_embed(&message)).await
         } else if original_defer_deleted {
-            respond_to_ephemeral_play_followup(ctx, command, &message).await
+            respond_to_ephemeral_play_followup(
+                ctx,
+                command,
+                &message,
+                EphemeralReplyCleanup::Keep,
+                &self.startup,
+            )
+            .await
         } else {
-            respond_to_deferred_play_message(ctx, command, false, &message).await
+            respond_to_deferred_play_message(
+                ctx,
+                command,
+                false,
+                &message,
+                EphemeralReplyCleanup::Keep,
+                &self.startup,
+            )
+            .await
         }
     }
 
@@ -2321,7 +2367,15 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     }
                 },
             );
-            respond_to_deferred_play_message(ctx, command, public_defer, &message).await?;
+            respond_to_deferred_play_message(
+                ctx,
+                command,
+                public_defer,
+                &message,
+                EphemeralReplyCleanup::Keep,
+                &self.startup,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -2336,8 +2390,15 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             .clone();
         let _voice_operation = voice_operation_lock.lock().await;
         let Some(user_channel) = self.user_voice_channel(ctx, guild_id, command.user.id) else {
-            respond_to_deferred_play_message(ctx, command, public_defer, MSG_JOIN_VOICE_FIRST)
-                .await?;
+            respond_to_deferred_play_message(
+                ctx,
+                command,
+                public_defer,
+                MSG_JOIN_VOICE_FIRST,
+                EphemeralReplyCleanup::Keep,
+                &self.startup,
+            )
+            .await?;
             return Ok(());
         };
         let user_channel_key = ChannelKey::new(user_channel.get());
@@ -2352,13 +2413,22 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     public_defer,
                     MSG_PLAYING_IN_ANOTHER_VOICE,
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await?;
                 return Ok(());
             }
             VoiceActionAccess::UserNotInVoice => {
-                respond_to_deferred_play_message(ctx, command, public_defer, MSG_JOIN_VOICE_FIRST)
-                    .await?;
+                respond_to_deferred_play_message(
+                    ctx,
+                    command,
+                    public_defer,
+                    MSG_JOIN_VOICE_FIRST,
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
+                )
+                .await?;
                 return Ok(());
             }
         }
@@ -2376,6 +2446,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     public_defer,
                     "接続に失敗しました。しばらくしてから再試行してください。",
+                    EphemeralReplyCleanup::Keep,
+                    &self.startup,
                 )
                 .await?;
                 return Ok(());
@@ -2395,8 +2467,15 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             self.record_active_voice_counts();
             self.reset_disconnected_guild(ctx, guild_id, guild_key)
                 .await;
-            respond_to_deferred_play_message(ctx, command, public_defer, MSG_JOIN_ACTIVE_VOICE)
-                .await?;
+            respond_to_deferred_play_message(
+                ctx,
+                command,
+                public_defer,
+                MSG_JOIN_ACTIVE_VOICE,
+                EphemeralReplyCleanup::Keep,
+                &self.startup,
+            )
+            .await?;
             return Ok(());
         }
         // The connection and voice index are committed now, so later requests can validate their
@@ -2468,7 +2547,15 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     }
                 },
             );
-            respond_to_deferred_play_message(ctx, command, public_defer, &message).await?;
+            respond_to_deferred_play_message(
+                ctx,
+                command,
+                public_defer,
+                &message,
+                EphemeralReplyCleanup::Keep,
+                &self.startup,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -3222,6 +3309,8 @@ async fn respond_to_deferred_play_message(
     command: &CommandInteraction,
     public_defer: bool,
     message: &str,
+    cleanup: EphemeralReplyCleanup,
+    startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
     if public_defer {
         respond_to_public_play_defer(ctx, command, error_embed(message)).await
@@ -3233,8 +3322,16 @@ async fn respond_to_deferred_play_message(
                     .content(message)
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
-            .await
-            .map(|_| ())
+            .await?;
+        if cleanup == EphemeralReplyCleanup::DeleteAfterDelay {
+            schedule_ephemeral_reply_delete(
+                startup.clone(),
+                ctx,
+                command,
+                EphemeralReplyDeleteTarget::Original,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -3242,8 +3339,10 @@ async fn respond_to_ephemeral_play_followup(
     ctx: &Context,
     command: &CommandInteraction,
     message: &str,
+    cleanup: EphemeralReplyCleanup,
+    startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
-    command
+    let response = command
         .create_followup(
             &ctx.http,
             CreateInteractionResponseFollowup::new()
@@ -3251,8 +3350,51 @@ async fn respond_to_ephemeral_play_followup(
                 .allowed_mentions(CreateAllowedMentions::new())
                 .content(message),
         )
-        .await
-        .map(|_| ())
+        .await?;
+    if cleanup == EphemeralReplyCleanup::DeleteAfterDelay {
+        schedule_ephemeral_reply_delete(
+            startup.clone(),
+            ctx,
+            command,
+            EphemeralReplyDeleteTarget::Followup(response.id),
+        );
+    }
+    Ok(())
+}
+
+fn schedule_ephemeral_reply_delete(
+    startup: Arc<StartupState>,
+    ctx: &Context,
+    command: &CommandInteraction,
+    target: EphemeralReplyDeleteTarget,
+) {
+    if startup.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let ctx = ctx.clone();
+    let command = command.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY).await;
+        if startup.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let result = match target {
+            EphemeralReplyDeleteTarget::Original => command.delete_response(&ctx.http).await,
+            EphemeralReplyDeleteTarget::Followup(message_id) => {
+                command.delete_followup(&ctx.http, message_id).await
+            }
+        };
+        if let Err(error) = result {
+            if is_unknown_message(&error) {
+                debug!("ephemeral successful play reply was already deleted");
+            } else {
+                warn!(
+                    error = %sanitize_log_message(&error.to_string()),
+                    "failed to delete ephemeral successful play reply"
+                );
+            }
+        }
+    });
 }
 
 async fn clear_public_play_defer(
@@ -3317,6 +3459,8 @@ async fn respond_to_public_play_defer_content(
     ctx: &Context,
     command: &CommandInteraction,
     content: &str,
+    cleanup: EphemeralReplyCleanup,
+    startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
     let original_deleted = clear_public_play_defer(ctx, command).await?;
     let followup_result = command
@@ -3334,16 +3478,27 @@ async fn respond_to_public_play_defer_content(
             "failed to remove raced public play response after private reply"
         );
     }
-    followup_result.map(|_| ())
+    let followup = followup_result?;
+    if cleanup == EphemeralReplyCleanup::DeleteAfterDelay {
+        schedule_ephemeral_reply_delete(
+            startup.clone(),
+            ctx,
+            command,
+            EphemeralReplyDeleteTarget::Followup(followup.id),
+        );
+    }
+    Ok(())
 }
 
 async fn respond_to_deleted_public_play_defer_content(
     ctx: &Context,
     command: &CommandInteraction,
     content: &str,
+    cleanup: EphemeralReplyCleanup,
+    startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
     let _ = command.delete_response(&ctx.http).await;
-    command
+    let followup = command
         .create_followup(
             &ctx.http,
             CreateInteractionResponseFollowup::new()
@@ -3351,8 +3506,16 @@ async fn respond_to_deleted_public_play_defer_content(
                 .allowed_mentions(CreateAllowedMentions::new())
                 .content(content),
         )
-        .await
-        .map(|_| ())
+        .await?;
+    if cleanup == EphemeralReplyCleanup::DeleteAfterDelay {
+        schedule_ephemeral_reply_delete(
+            startup.clone(),
+            ctx,
+            command,
+            EphemeralReplyDeleteTarget::Followup(followup.id),
+        );
+    }
+    Ok(())
 }
 
 fn queue_embed(preview: &QueuePreview) -> CreateEmbed {
@@ -3442,9 +3605,10 @@ fn sanitize_display_text(text: &str) -> String {
 mod tests {
     use super::{
         BOT_BASE_NICKNAME, BUILD_VERSION, DISCORD_NICKNAME_MAX_CHARS, EMBED_FIELD_LIMIT,
-        MESSAGE_PLAY_COMMAND_NAME, ModeNicknameState, PLAY_COMMAND_FILE_OPTION,
-        PLAY_COMMAND_URL_OPTION, PanelFinalizationDecision, batch_private_reply, component_action,
-        deferred_play_response, guild_delete_is_removal, matches_file_option,
+        EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY, EphemeralReplyCleanup, MESSAGE_PLAY_COMMAND_NAME,
+        ModeNicknameState, PLAY_COMMAND_FILE_OPTION, PLAY_COMMAND_URL_OPTION,
+        PanelFinalizationDecision, batch_private_reply, component_action, deferred_play_response,
+        ephemeral_reply_cleanup, guild_delete_is_removal, matches_file_option,
         matches_message_play_command, matches_play_option, message_play_command,
         message_play_summary, panel_finalization_decision, play_command, queue_addition_reply,
         queue_lines, render_mode_nickname, reply_title, should_send_version_activity,
@@ -3456,6 +3620,19 @@ mod tests {
         GuildPlayerState, PreparedSource, TrackMetadata, TrackRequest,
         ui::{BUTTON_AUTOMIX, BUTTON_LOOP, BUTTON_QUEUE, BUTTON_SHUFFLE, BUTTON_SKIP},
     };
+
+    #[test]
+    fn only_success_only_private_play_replies_are_auto_deleted() {
+        assert_eq!(
+            ephemeral_reply_cleanup(false),
+            EphemeralReplyCleanup::DeleteAfterDelay
+        );
+        assert_eq!(ephemeral_reply_cleanup(true), EphemeralReplyCleanup::Keep);
+        assert_eq!(
+            EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY,
+            std::time::Duration::from_secs(5)
+        );
+    }
 
     #[test]
     fn truncate_embed_text_enforces_limit() {
