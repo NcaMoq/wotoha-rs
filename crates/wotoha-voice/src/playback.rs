@@ -1105,12 +1105,13 @@ where
 
     pub async fn now_playing_snapshot(&self, guild_id: GuildKey) -> Option<NowPlayingSnapshot> {
         let session = self.get_session(guild_id)?;
-        let (playback_id, request, handle) = {
+        let (playback_id, request, handle, current_tempo) = {
             let playback = session.playback.lock();
             (
                 playback.current_playback_id?,
                 playback.logical.current()?.clone(),
                 playback.active_handle.clone(),
+                playback.current_tempo,
             )
         };
 
@@ -1131,6 +1132,7 @@ where
             unix_now_seconds(),
             request.metadata.duration,
             position,
+            current_tempo,
         );
 
         Some(NowPlayingSnapshot {
@@ -4473,6 +4475,7 @@ fn expected_end_for_snapshot(
     now_unix_seconds: i64,
     duration: Option<Duration>,
     position: Option<Duration>,
+    current_tempo: Option<(Duration, TempoEnvelope)>,
 ) -> Option<i64> {
     let duration = duration?;
     let override_end = committed_override
@@ -4480,7 +4483,17 @@ fn expected_end_for_snapshot(
         .map(|(_, end)| end);
     let stable = match position {
         Some(position) => {
-            let end = unix_after_duration(now_unix_seconds, duration.saturating_sub(position));
+            let remaining = current_tempo.map_or_else(
+                || duration.saturating_sub(position),
+                |(source_start, envelope)| {
+                    envelope
+                        .output_elapsed(duration.saturating_sub(source_start))
+                        .saturating_sub(
+                            envelope.output_elapsed(position.saturating_sub(source_start)),
+                        )
+                },
+            );
+            let end = unix_after_duration(now_unix_seconds, remaining);
             match *stable_end {
                 Some((current_id, stable))
                     if current_id == playback_id
@@ -4610,9 +4623,9 @@ where
 mod tests {
     use super::{
         GuildVoiceIndex, MAX_CRITICAL_EVENT_OVERFLOW, MAX_PENDING_ENQUEUES, PlaybackCoordinator,
-        PlaybackError, commit_earlier_expected_end, compensate_trimmed_source_events,
-        expected_end_after_transition, expected_end_for_snapshot, queue_critical_overflow,
-        run_automix_fade, track_start_options,
+        PlaybackError, TempoEnvelope, commit_earlier_expected_end,
+        compensate_trimmed_source_events, expected_end_after_transition, expected_end_for_snapshot,
+        queue_critical_overflow, run_automix_fade, track_start_options,
     };
     use async_trait::async_trait;
     use parking_lot::Mutex;
@@ -4656,6 +4669,7 @@ mod tests {
             1_800_000_000,
             Some(Duration::from_secs(300)),
             Some(Duration::from_secs(41)),
+            None,
         );
         let jittered = expected_end_for_snapshot(
             &mut stable_end,
@@ -4664,6 +4678,7 @@ mod tests {
             1_800_000_003,
             Some(Duration::from_secs(300)),
             Some(Duration::from_secs(45)),
+            None,
         );
 
         assert_eq!(first, Some(1_800_000_259));
@@ -4682,6 +4697,7 @@ mod tests {
                 1_800_000_000,
                 Some(Duration::from_secs(300)),
                 None,
+                None,
             ),
             None
         );
@@ -4695,6 +4711,7 @@ mod tests {
                 1_800_000_000,
                 Some(Duration::from_secs(300)),
                 Some(Duration::from_secs(120)),
+                None,
             ),
             Some(1_800_000_180)
         );
@@ -4712,6 +4729,7 @@ mod tests {
             1_800_000_000,
             Some(Duration::from_secs(300)),
             Some(Duration::from_secs(60)),
+            None,
         );
         let jittered = expected_end_for_snapshot(
             &mut stable_end,
@@ -4720,6 +4738,7 @@ mod tests {
             1_800_000_003,
             Some(Duration::from_secs(300)),
             Some(Duration::from_secs(61)),
+            None,
         );
         let drifted = expected_end_for_snapshot(
             &mut stable_end,
@@ -4728,11 +4747,112 @@ mod tests {
             1_800_000_010,
             Some(Duration::from_secs(300)),
             Some(Duration::from_secs(61)),
+            None,
         );
 
         assert_eq!(first, Some(1_800_000_240));
         assert_eq!(jittered, first);
         assert_eq!(drifted, Some(1_800_000_249));
+    }
+
+    #[test]
+    fn expected_end_uses_tempo_adjusted_wall_clock_and_stays_stable() {
+        let playback_id = PlaybackId::new(74);
+        let tempo = Some((
+            Duration::from_secs(40),
+            TempoEnvelope::new(0.5, 0.5, Duration::from_secs(1_000), Duration::ZERO),
+        ));
+        let mut stable_end = None;
+        let first = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_000,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(50)),
+            tempo,
+        );
+        let later = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_010,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(55)),
+            tempo,
+        );
+
+        assert_eq!(first, Some(1_800_000_500));
+        assert_eq!(later, first);
+    }
+
+    #[test]
+    fn expected_end_without_tempo_uses_source_time_unchanged() {
+        let playback_id = PlaybackId::new(73);
+        let mut stable_end = None;
+
+        let end = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_000,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(50)),
+            None,
+        );
+
+        assert_eq!(end, Some(1_800_000_250));
+    }
+
+    #[test]
+    fn committed_transition_shortens_a_tempo_adjusted_end_once() {
+        let playback_id = PlaybackId::new(72);
+        let tempo = Some((
+            Duration::from_secs(40),
+            TempoEnvelope::new(0.5, 0.5, Duration::from_secs(1_000), Duration::ZERO),
+        ));
+        let mut stable_end = None;
+        let natural_end = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_000,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(50)),
+            tempo,
+        )
+        .expect("tempo-adjusted natural end");
+        let transition_end = expected_end_after_transition(
+            natural_end,
+            Duration::from_secs(300),
+            Duration::from_secs(250),
+            Duration::from_secs(20),
+            tempo,
+        )
+        .expect("transition ends before the natural end");
+        let mut committed_override = None;
+
+        assert_eq!(natural_end, 1_800_000_500);
+        assert_eq!(transition_end, 1_800_000_420);
+        assert!(commit_earlier_expected_end(
+            &mut committed_override,
+            playback_id,
+            natural_end,
+            Some(natural_end),
+            transition_end,
+        ));
+        assert_eq!(
+            expected_end_for_snapshot(
+                &mut stable_end,
+                committed_override,
+                playback_id,
+                1_800_000_010,
+                Some(Duration::from_secs(300)),
+                Some(Duration::from_secs(55)),
+                tempo,
+            ),
+            Some(transition_end)
+        );
     }
 
     #[test]
