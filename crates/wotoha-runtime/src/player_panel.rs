@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,35 +26,11 @@ const WOTOHA_INVITE_URL: &str =
 const MAX_PANEL_TEXT_CHARS: usize = 4_000;
 const MAX_DISPLAY_URL_CHARS: usize = 2_048;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LatestAddition {
-    pub request_id: TrackRequestId,
-    pub requested_by: UserKey,
-    pub title: String,
-}
-
-pub(crate) fn live_latest_addition(
-    addition: Option<&LatestAddition>,
-    current_request_id: TrackRequestId,
-    queue: Option<&QueuePreview>,
-) -> Option<LatestAddition> {
-    let addition = addition?;
-    if addition.request_id == current_request_id {
-        return None;
-    }
-    queue?
-        .upcoming()
-        .iter()
-        .any(|track| track.request_id == addition.request_id)
-        .then(|| addition.clone())
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct PlayerPanelEntry {
     pub channel_id: ChannelId,
     pub message_id: MessageId,
     pub request_id: Option<TrackRequestId>,
-    pub latest_addition: Option<LatestAddition>,
     pub last_payload: String,
     pub generation: u64,
 }
@@ -322,10 +297,8 @@ pub(crate) fn publication_is_current(
 pub(crate) struct PlayerPanelView<'a> {
     pub now_playing: &'a NowPlayingSnapshot,
     pub queue: Option<&'a QueuePreview>,
-    pub requesters: &'a HashMap<TrackRequestId, UserKey>,
     pub requested_by: Option<UserKey>,
     pub requested_avatar: Option<&'a AvatarEmoji>,
-    pub latest_addition: Option<&'a LatestAddition>,
     pub looping: bool,
     pub shuffle: bool,
     pub automix: bool,
@@ -342,33 +315,23 @@ pub(crate) fn render_player_panel(view: &PlayerPanelView<'_>) -> Vec<CreateCompo
         return unlinked;
     }
 
-    last_resort_panel_components(
-        view.queue.is_none_or(|queue| queue.total_queued() == 0),
-        view.looping,
-        view.shuffle,
-        view.automix,
-    )
+    last_resort_panel_components(view.queue, view.looping, view.shuffle, view.automix)
 }
 
 fn last_resort_panel_components(
-    queue_empty: bool,
+    queue: Option<&QueuePreview>,
     looping: bool,
     shuffle: bool,
     automix: bool,
 ) -> Vec<CreateComponentV2> {
-    let queue = if queue_empty {
-        "次に再生\nキューは空です".to_owned()
-    } else {
-        "次に再生".to_owned()
-    };
+    let mut components = vec![CreateComponentV2::text_display("再生中")];
+    if let Some(queue) = queue_text(queue) {
+        components.push(CreateComponentV2::separator(true, 1));
+        components.push(CreateComponentV2::text_display(queue));
+    }
+    components.push(player_action_row(looping, shuffle, automix));
     vec![CreateComponentV2::container_with_accent(
-        vec![
-            CreateComponentV2::text_display("再生中"),
-            CreateComponentV2::separator(true, 1),
-            CreateComponentV2::text_display(queue),
-            player_action_row(looping, shuffle, automix),
-        ],
-        COLOR_INFO,
+        components, COLOR_INFO,
     )]
 }
 
@@ -392,20 +355,33 @@ fn render_player_panel_with_title_link(
         }
         _ => format!("**{}**", escape_markdown(&title)),
     });
-    let mut track_text = vec![CreateComponentV2::text_display(provider.clone())];
-    if let Some(title_text) = title_text.as_ref() {
-        track_text.push(CreateComponentV2::text_display(title_text.clone()));
+    let artist_duration = artist_duration_text(&artist, metadata.duration);
+    let requester_line = requester_line_text(
+        view.now_playing.expected_end_unix_seconds,
+        view.requested_by,
+        view.requested_avatar,
+    );
+    let mut detail_lines = Vec::with_capacity(2);
+    if !artist_duration.is_empty() {
+        detail_lines.push(artist_duration);
     }
-    if !artist.is_empty() {
-        track_text.push(CreateComponentV2::text_display(escape_line_start_marker(
-            &escape_markdown(&artist),
-        )));
+    if !requester_line.is_empty() {
+        detail_lines.push(requester_line);
     }
+    let details_text = detail_lines.join("\n");
+
     let track_section = if let Some(thumbnail_url) = metadata
         .thumbnail_url
         .as_deref()
         .and_then(safe_thumbnail_url)
     {
+        let mut track_text = vec![CreateComponentV2::text_display(provider.clone())];
+        if let Some(title_text) = title_text.as_ref() {
+            track_text.push(CreateComponentV2::text_display(title_text.clone()));
+        }
+        if !details_text.is_empty() {
+            track_text.push(CreateComponentV2::text_display(details_text.clone()));
+        }
         CreateComponentV2::section(
             track_text,
             CreateSectionAccessory::thumbnail(thumbnail_url, (!title.is_empty()).then_some(title)),
@@ -415,28 +391,16 @@ fn render_player_panel_with_title_link(
         if let Some(title_text) = title_text {
             track_lines.push(escape_line_start_marker(&title_text));
         }
-        if !artist.is_empty() {
-            track_lines.push(escape_line_start_marker(&escape_markdown(&artist)));
+        if !details_text.is_empty() {
+            track_lines.push(details_text);
         }
         CreateComponentV2::text_display(track_lines.join("\n"))
     };
 
-    let timeline = timeline_text(
-        metadata.duration,
-        view.now_playing.expected_end_unix_seconds,
-        view.requested_by,
-        view.requested_avatar,
-    );
-    let queue = queue_text(view.queue, view.requesters);
-    let addition = latest_addition_text(view.latest_addition);
     let mut components = vec![track_section];
-    if !timeline.is_empty() {
-        components.push(CreateComponentV2::text_display(timeline));
-    }
-    components.push(CreateComponentV2::separator(true, 1));
-    components.push(CreateComponentV2::text_display(queue));
-    if let Some(addition) = addition {
-        components.push(CreateComponentV2::text_display(addition));
+    if let Some(queue) = queue_text(view.queue) {
+        components.push(CreateComponentV2::separator(true, 1));
+        components.push(CreateComponentV2::text_display(queue));
     }
     components.push(player_action_row(view.looping, view.shuffle, view.automix));
 
@@ -479,19 +443,26 @@ pub(crate) fn player_panel_idle_edit() -> EditMessage {
     player_panel_edit(idle_panel_components())
 }
 
-fn timeline_text(
-    duration: Option<Duration>,
+fn artist_duration_text(artist: &str, duration: Option<Duration>) -> String {
+    let artist = if artist.is_empty() {
+        String::new()
+    } else {
+        escape_line_start_marker(&escape_markdown(artist))
+    };
+    match (artist.is_empty(), duration) {
+        (false, Some(duration)) => format!("{artist} ・ {}", format_duration(duration)),
+        (false, None) => artist,
+        (true, Some(duration)) => format_duration(duration),
+        (true, None) => String::new(),
+    }
+}
+
+fn requester_line_text(
     expected_end_unix_seconds: Option<i64>,
     requested_by: Option<UserKey>,
     requested_avatar: Option<&AvatarEmoji>,
 ) -> String {
     let mut parts = Vec::with_capacity(3);
-    if let Some(duration) = duration {
-        parts.push(format_duration(duration));
-    }
-    if let Some(end) = expected_end_unix_seconds {
-        parts.push(format!("<t:{end}:R>"));
-    }
     if let Some(user) = requested_by {
         let avatar = requested_avatar
             .filter(|emoji| parse_avatar_emoji_name(&emoji.name).is_some())
@@ -499,84 +470,59 @@ fn timeline_text(
             .unwrap_or_default();
         parts.push(format!("{avatar}Requested by <@{}>", user.get()));
     }
-    parts.join(" ・ ")
+    if let Some(end) = expected_end_unix_seconds {
+        parts.push(format!("<t:{end}:R>に終了"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("-# {}", parts.join(" ・ "))
+    }
 }
 
-fn queue_text(
-    queue: Option<&QueuePreview>,
-    requesters: &HashMap<TrackRequestId, UserKey>,
-) -> String {
-    let heading = "次に再生";
-    let Some(queue) = queue.filter(|queue| queue.total_queued() > 0) else {
-        return format!("{heading}\nキューは空です");
-    };
+fn queue_text(queue: Option<&QueuePreview>) -> Option<String> {
+    let queue = queue.filter(|queue| queue.total_queued() > 0)?;
 
-    let mut lines = queue
-        .upcoming()
+    let tracks = queue.upcoming().iter().take(5).collect::<Vec<_>>();
+    let shown = tracks.len();
+    let mut lines = tracks
         .iter()
-        .take(5)
         .enumerate()
-        .map(|(index, track)| {
-            queue_track_line(
-                index + 1,
-                &track.metadata,
-                queue_requester(track.request_id, requesters),
-            )
-        })
+        .map(|(index, track)| queue_track_line(index + 1, &track.metadata))
         .collect::<Vec<_>>();
-    if queue.total_queued() > 5 {
-        lines.push(format!("…ほか{}曲", queue.total_queued() - 5));
+    if queue.total_queued() > shown {
+        lines.push(format!("-# ほか{}曲", queue.total_queued() - shown));
     }
-    format!("{heading}\n{}", lines.join("\n"))
+    Some(lines.join("\n"))
 }
 
-fn latest_addition_text(addition: Option<&LatestAddition>) -> Option<String> {
-    let addition = addition?;
-    let title = display_text(&addition.title, 80);
-    if title.is_empty() {
-        return None;
-    }
-    let title = escape_markdown(&title);
-    Some(format!(
-        "-# ＋ {title} を <@{}> が追加",
-        addition.requested_by.get(),
-    ))
-}
-
-fn queue_track_line(
-    index: usize,
-    metadata: &TrackMetadata,
-    requested_by: Option<UserKey>,
-) -> String {
+fn queue_track_line(index: usize, metadata: &TrackMetadata) -> String {
     let mut parts = Vec::with_capacity(2);
     let title = display_text(&metadata.title, 45);
     if !title.is_empty() {
-        parts.push(escape_markdown(&title));
+        let title = escape_markdown(&title);
+        parts.push(if index == 1 {
+            format!("**{title}**")
+        } else {
+            title
+        });
     }
     let artist = display_text(&metadata.author, 24);
     if !artist.is_empty() {
         parts.push(escape_markdown(&artist));
     }
-    let mut line = format!("{index}.");
-    if !parts.is_empty() {
-        line.push(' ');
-        line.push_str(&parts.join(" — "));
+    let content = parts.join(" — ");
+    if index == 1 {
+        if content.is_empty() {
+            "次は".to_owned()
+        } else {
+            format!("次は {content}")
+        }
+    } else if content.is_empty() {
+        format!("-# {index}")
+    } else {
+        format!("-# {index}  {content}")
     }
-    if let Some(duration) = metadata.duration {
-        line.push('　');
-        line.push_str(&format_duration(duration));
-    }
-    if let Some(user) = requested_by {
-        line.push_str(&format!("　<@{}>", user.get()));
-    }
-    line
-}
-
-fn queue_requester(
-    request_id: TrackRequestId,
-    requesters: &HashMap<TrackRequestId, UserKey>,
-) -> Option<UserKey> {
-    requesters.get(&request_id).copied()
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -871,6 +817,16 @@ mod tests {
     use super::*;
 
     fn request(title: &str, artist: &str, index: usize) -> TrackRequest {
+        request_with_details(title, artist, index, Some(Duration::from_secs(213)), None)
+    }
+
+    fn request_with_details(
+        title: &str,
+        artist: &str,
+        index: usize,
+        duration: Option<Duration>,
+        thumbnail_url: Option<&str>,
+    ) -> TrackRequest {
         TrackRequest::new(
             "test",
             format!("key-{index}"),
@@ -887,36 +843,48 @@ mod tests {
                 title,
                 artist,
                 format!("https://www.youtube.com/watch?v=track{index}"),
-                None,
-                Some(Duration::from_secs(213)),
+                thumbnail_url.map(Into::into),
+                duration,
             ),
         )
     }
 
-    fn view(state: &GuildPlayerState, current: TrackRequest, queue_limit: usize) -> String {
-        NowPlayingSnapshot {
+    fn panel_components(
+        current: &TrackRequest,
+        queue: Option<&QueuePreview>,
+        requested_by: Option<UserKey>,
+        requested_avatar: Option<&AvatarEmoji>,
+        expected_end_unix_seconds: Option<i64>,
+    ) -> Vec<CreateComponentV2> {
+        let now_playing = NowPlayingSnapshot {
             playback_id: wotoha_contracts::PlaybackId::new(1),
             request_id: current.request_id,
-            provider_id: current.provider_id,
-            metadata: current.metadata,
+            provider_id: current.provider_id.clone(),
+            metadata: current.metadata.clone(),
             position: None,
-            expected_end_unix_seconds: Some(1_800_000_000),
-        }
-        .pipe(|now_playing| {
-            let queue = state.queue_preview(queue_limit);
-            let rendered = render_player_panel(&PlayerPanelView {
-                now_playing: &now_playing,
-                queue: Some(&queue),
-                requesters: &HashMap::new(),
-                requested_by: Some(UserKey::new(123)),
-                requested_avatar: None,
-                latest_addition: None,
-                looping: false,
-                shuffle: false,
-                automix: false,
-            });
-            serde_json::to_string(&rendered).expect("panel renders")
+            expected_end_unix_seconds,
+        };
+        render_player_panel(&PlayerPanelView {
+            now_playing: &now_playing,
+            queue,
+            requested_by,
+            requested_avatar,
+            looping: false,
+            shuffle: false,
+            automix: false,
         })
+    }
+
+    fn view(state: &GuildPlayerState, current: TrackRequest, queue_limit: usize) -> String {
+        let queue = state.queue_preview(queue_limit);
+        serde_json::to_string(&panel_components(
+            &current,
+            Some(&queue),
+            Some(UserKey::new(123)),
+            None,
+            Some(1_800_000_000),
+        ))
+        .expect("panel renders")
     }
 
     fn assert_no_removed_queue_counts(payload: &str) {
@@ -935,37 +903,38 @@ mod tests {
     }
 
     #[test]
-    fn renders_empty_queue_and_timeline_parts_without_empty_separators() {
+    fn empty_queue_omits_queue_block_and_places_buttons_directly_after_track() {
         let current = request("title", "artist", 0);
         let state = GuildPlayerState::default();
-        let output = view(&state, current.clone(), 5);
-        assert!(output.contains("次に再生\\nキューは空です"));
-        assert!(output.contains("03:33 ・ <t:1800000000:R> ・ Requested by <@123>"));
-        assert_no_removed_queue_counts(&output);
-
-        let snapshot = NowPlayingSnapshot {
-            playback_id: PlaybackId::new(1),
-            request_id: current.request_id,
-            provider_id: current.provider_id,
-            metadata: TrackMetadata::new("title", "artist", "https://example.com/a", None, None),
-            position: None,
-            expected_end_unix_seconds: None,
-        };
-        let rendered = render_player_panel(&PlayerPanelView {
-            now_playing: &snapshot,
-            queue: None,
-            requesters: &HashMap::new(),
-            requested_by: None,
-            requested_avatar: None,
-            latest_addition: None,
-            looping: false,
-            shuffle: false,
-            automix: false,
-        });
-        let payload = serde_json::to_string(&rendered).unwrap();
-        assert!(payload.contains("キューは空です"));
-        assert!(!payload.contains(" ・ "));
+        let queue = state.queue_preview(5);
+        let components = panel_components(
+            &current,
+            Some(&queue),
+            Some(UserKey::new(123)),
+            None,
+            Some(1_800_000_000),
+        );
+        let payload = serde_json::to_string(&components).unwrap();
+        assert!(
+            payload.contains("artist ・ 03:33\\n-# Requested by <@123> ・ <t:1800000000:R>に終了")
+        );
+        assert!(!payload.contains("次は"));
+        assert!(!payload.contains("キューは空です"));
         assert_no_removed_queue_counts(&payload);
+
+        let CreateComponentV2::Container {
+            components: children,
+            ..
+        } = &components[0]
+        else {
+            panic!("panel should contain a container")
+        };
+        assert_eq!(children.len(), 2);
+        assert!(matches!(
+            &children[0],
+            CreateComponentV2::TextDisplay { .. }
+        ));
+        assert!(matches!(&children[1], CreateComponentV2::ActionRow(_)));
     }
 
     #[test]
@@ -993,15 +962,24 @@ mod tests {
     }
 
     #[test]
-    fn last_resort_panel_reports_empty_state_without_counts() {
-        let empty = serde_json::to_string(&last_resort_panel_components(true, false, false, false))
+    fn last_resort_panel_uses_the_queue_block_only_when_nonempty() {
+        let empty = serde_json::to_string(&last_resort_panel_components(None, false, false, false))
             .unwrap();
-        let queued =
-            serde_json::to_string(&last_resort_panel_components(false, false, false, false))
-                .unwrap();
+        let mut state = GuildPlayerState::default();
+        state.enqueue(request("current", "artist", 0));
+        state.enqueue(request("queued", "artist", 1));
+        let queue = state.queue_preview(5);
+        let queued = serde_json::to_string(&last_resort_panel_components(
+            Some(&queue),
+            false,
+            false,
+            false,
+        ))
+        .unwrap();
 
-        assert!(empty.contains("次に再生\\nキューは空です"));
-        assert!(queued.contains("次に再生"));
+        assert!(!empty.contains("次は"));
+        assert!(!empty.contains("キューは空です"));
+        assert!(queued.contains("次は **queued** — artist"));
         assert!(!queued.contains("キューは空です"));
         assert_no_removed_queue_counts(&empty);
         assert_no_removed_queue_counts(&queued);
@@ -1022,89 +1000,63 @@ mod tests {
     }
 
     #[test]
-    fn renders_one_to_five_queue_tracks_and_keeps_latest_addition_until_queued() {
+    fn renders_one_two_and_five_queue_tracks_without_mentions_or_durations() {
         for count in 1..=5 {
+            if count == 3 || count == 4 {
+                continue;
+            }
             let current = request("current", "artist", 0);
             let mut state = GuildPlayerState::default();
             state.enqueue(current.clone());
-            let mut last = None;
             for index in 1..=count {
-                let queued = request(&format!("queued {index}"), "artist", index);
-                state.enqueue(queued.clone());
-                last = Some(queued.request_id);
+                state.enqueue(request(&format!("queued {index}"), "artist", index));
             }
             let queue = state.queue_preview(5);
-            let now_playing = NowPlayingSnapshot {
-                playback_id: PlaybackId::new(1),
-                request_id: current.request_id,
-                provider_id: current.provider_id,
-                metadata: current.metadata,
-                position: None,
-                expected_end_unix_seconds: None,
-            };
-            let addition = LatestAddition {
-                request_id: last.unwrap(),
-                requested_by: UserKey::new(456),
-                title: format!("queued {count}"),
-            };
-            let payload = serde_json::to_string(&render_player_panel(&PlayerPanelView {
-                now_playing: &now_playing,
-                queue: Some(&queue),
-                requesters: &HashMap::new(),
-                requested_by: Some(UserKey::new(123)),
-                requested_avatar: None,
-                latest_addition: Some(&addition),
-                looping: false,
-                shuffle: false,
-                automix: false,
-            }))
-            .unwrap();
-            assert!(payload.contains(&format!("queued {count}")));
-            assert!(payload.contains("を <@456> が追加"));
-            assert_no_removed_queue_counts(&payload);
+            let text = queue_text(Some(&queue)).unwrap();
+            assert!(text.starts_with("次は **queued 1** — artist"));
+            assert_eq!(text.lines().count(), count);
+            assert!(!text.contains("03:33"));
+            assert!(!text.contains("<@"));
+            if count >= 2 {
+                assert!(text.contains("\n-# 2  queued 2 — artist"));
+            }
+            if count == 5 {
+                assert!(text.contains("\n-# 5  queued 5 — artist"));
+            }
+            if count == 2 {
+                let components = panel_components(&current, Some(&queue), None, None, None);
+                let CreateComponentV2::Container {
+                    components: children,
+                    ..
+                } = &components[0]
+                else {
+                    panic!("panel should contain a container")
+                };
+                assert_eq!(children.len(), 4);
+                assert!(matches!(&children[1], CreateComponentV2::Separator { .. }));
+                assert!(matches!(
+                    &children[2],
+                    CreateComponentV2::TextDisplay { content } if content == &text
+                ));
+                assert!(matches!(&children[3], CreateComponentV2::ActionRow(_)));
+            }
+            assert_no_removed_queue_counts(&text);
         }
     }
 
     #[test]
-    fn latest_addition_drops_when_its_track_starts_or_leaves_the_queue() {
-        let current = request("current", "artist", 0);
-        let addition_request = request("queued", "artist", 1);
-        let addition = LatestAddition {
-            request_id: addition_request.request_id,
-            requested_by: UserKey::new(456),
-            title: "queued".to_owned(),
-        };
+    fn queue_titles_keep_markdown_escaped_and_numbers_inside_subtext_rows() {
         let mut state = GuildPlayerState::default();
-        state.enqueue(current.clone());
-        state.enqueue(addition_request.clone());
+        state.enqueue(request("current", "artist", 0));
+        state.enqueue(request("1. *First*", "", 1));
+        state.enqueue(request("2  [Second]", "#Artist", 2));
+        let text = queue_text(Some(&state.queue_preview(5))).unwrap();
 
         assert_eq!(
-            live_latest_addition(
-                Some(&addition),
-                current.request_id,
-                Some(&state.queue_preview(5)),
-            ),
-            Some(addition.clone())
+            text,
+            "次は **1. \\*First\\***\n-# 2  2 \\[Second\\] — #Artist"
         );
-        assert_eq!(
-            live_latest_addition(
-                Some(&addition),
-                addition_request.request_id,
-                Some(&state.queue_preview(5)),
-            ),
-            None
-        );
-
-        let mut removed_state = GuildPlayerState::default();
-        removed_state.enqueue(current.clone());
-        assert_eq!(
-            live_latest_addition(
-                Some(&addition),
-                current.request_id,
-                Some(&removed_state.queue_preview(5)),
-            ),
-            None
-        );
+        assert!(!text.contains("]("));
     }
 
     #[test]
@@ -1128,16 +1080,14 @@ mod tests {
             let payload = serde_json::to_string(&render_player_panel(&PlayerPanelView {
                 now_playing: &now_playing,
                 queue: Some(&queue),
-                requesters: &HashMap::new(),
                 requested_by: None,
                 requested_avatar: None,
-                latest_addition: None,
                 looping: false,
                 shuffle: true,
                 automix: true,
             }))
             .unwrap();
-            assert!(payload.contains(&format!("…ほか{}曲", count - 5)));
+            assert!(payload.contains(&format!("-# ほか{}曲", count - 5)));
             assert!(payload.contains("queued 5"));
             assert!(!payload.contains("queued 6\\n"));
             assert_no_removed_queue_counts(&payload);
@@ -1181,10 +1131,8 @@ mod tests {
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &now_playing,
             queue: Some(&state.queue_preview(5)),
-            requesters: &HashMap::new(),
             requested_by: Some(UserKey::new(123)),
             requested_avatar: None,
-            latest_addition: None,
             looping: true,
             shuffle: false,
             automix: true,
@@ -1204,29 +1152,130 @@ mod tests {
     }
 
     #[test]
-    fn timeline_shows_optional_requester_avatar() {
-        let without = timeline_text(
-            Some(Duration::from_secs(229)),
-            Some(1_800_000_000),
-            Some(UserKey::new(123)),
-            None,
-        );
-        assert_eq!(without, "03:49 ・ <t:1800000000:R> ・ Requested by <@123>");
-
+    fn thumbnail_section_has_at_most_three_text_displays_and_keeps_avatar_in_payload() {
         let emoji = AvatarEmoji {
             name: "u_123_abcdef01".to_owned(),
             id: 456,
         };
-        let with = timeline_text(
-            Some(Duration::from_secs(229)),
-            Some(1_800_000_000),
+        let current = request_with_details(
+            "Title",
+            "Artist",
+            8,
+            Some(Duration::from_secs(131)),
+            Some("https://example.com/thumbnail.jpg"),
+        );
+        let components = panel_components(
+            &current,
+            None,
             Some(UserKey::new(123)),
             Some(&emoji),
+            Some(1_800_000_000),
         );
+        let CreateComponentV2::Container {
+            components: children,
+            ..
+        } = &components[0]
+        else {
+            panic!("panel should contain a container")
+        };
+        let CreateComponentV2::Section {
+            components: texts,
+            accessory,
+        } = &children[0]
+        else {
+            panic!("thumbnail track should use a section")
+        };
+        assert!(matches!(
+            accessory,
+            serenity::builder::CreateSectionAccessory::Thumbnail(_)
+        ));
+        assert_eq!(texts.len(), 3);
+        let CreateComponentV2::TextDisplay { content } = &texts[2] else {
+            panic!("track details should be a text display")
+        };
         assert_eq!(
-            with,
-            "03:49 ・ <t:1800000000:R> ・ <:u_123_abcdef01:456> Requested by <@123>"
+            content,
+            "Artist ・ 02:11\n-# <:u_123_abcdef01:456> Requested by <@123> ・ <t:1800000000:R>に終了"
         );
+        let payload = serde_json::to_string(&components).unwrap();
+        assert!(payload.contains("<:u_123_abcdef01:456>"));
+        assert!(payload.contains("https://example.com/thumbnail.jpg"));
+    }
+
+    #[test]
+    fn all_optional_artist_duration_end_and_requester_combinations_render_without_gaps() {
+        for has_artist in [false, true] {
+            for has_duration in [false, true] {
+                for has_end in [false, true] {
+                    for has_requester in [false, true] {
+                        let artist = if has_artist { "Artist" } else { "" };
+                        let duration = has_duration.then_some(Duration::from_secs(131));
+                        let current = request_with_details("title", artist, 0, duration, None);
+                        let artist_line = artist_duration_text(artist, duration);
+                        let requester_line = requester_line_text(
+                            has_end.then_some(1_800_000_000),
+                            has_requester.then_some(UserKey::new(123)),
+                            None,
+                        );
+                        let expected_artist = match (has_artist, has_duration) {
+                            (true, true) => "Artist ・ 02:11",
+                            (true, false) => "Artist",
+                            (false, true) => "02:11",
+                            (false, false) => "",
+                        };
+                        let expected_requester = match (has_requester, has_end) {
+                            (true, true) => "-# Requested by <@123> ・ <t:1800000000:R>に終了",
+                            (true, false) => "-# Requested by <@123>",
+                            (false, true) => "-# <t:1800000000:R>に終了",
+                            (false, false) => "",
+                        };
+                        assert_eq!(artist_line, expected_artist);
+                        assert_eq!(requester_line, expected_requester);
+                        let lines = [artist_line, requester_line]
+                            .into_iter()
+                            .filter(|line| !line.is_empty())
+                            .collect::<Vec<_>>();
+                        let expected = lines.join("\\n");
+                        let components = panel_components(
+                            &current,
+                            None,
+                            has_requester.then_some(UserKey::new(123)),
+                            None,
+                            has_end.then_some(1_800_000_000),
+                        );
+                        let payload = serde_json::to_string(&components).unwrap();
+                        if expected.is_empty() {
+                            assert!(!payload.contains("-#"));
+                            assert!(!payload.contains("Artist"));
+                            assert!(!payload.contains("02:11"));
+                        } else {
+                            assert!(payload.contains(&expected), "missing {expected:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_thumbnail_uses_one_text_display_for_all_track_lines() {
+        let current =
+            request_with_details("Title", "Artist", 9, Some(Duration::from_secs(131)), None);
+        let components = panel_components(&current, None, Some(UserKey::new(123)), None, None);
+        let CreateComponentV2::Container {
+            components: children,
+            ..
+        } = &components[0]
+        else {
+            panic!("panel should contain a container")
+        };
+        assert_eq!(children.len(), 2);
+        assert!(matches!(
+            &children[0],
+            CreateComponentV2::TextDisplay { content }
+                if content.contains("**YouTube**\n**[Title]")
+                    && content.contains("\nArtist ・ 02:11\n-# Requested by <@123>")
+        ));
     }
 
     #[test]
@@ -1289,10 +1338,8 @@ mod tests {
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &now_playing,
             queue: None,
-            requesters: &HashMap::new(),
             requested_by: None,
             requested_avatar: None,
-            latest_addition: None,
             looping: false,
             shuffle: false,
             automix: false,
@@ -1307,15 +1354,11 @@ mod tests {
     #[test]
     fn unknown_track_parts_leave_no_empty_separators() {
         let metadata = TrackMetadata::new("", "", "https://example.com/track", None, None);
-        let addition = LatestAddition {
-            request_id: request("current", "artist", 0).request_id,
-            requested_by: UserKey::new(123),
-            title: "  \n  ".to_owned(),
-        };
-
-        assert_eq!(queue_track_line(1, &metadata, None), "1.");
-        assert!(timeline_text(None, None, None, None).is_empty());
-        assert!(latest_addition_text(Some(&addition)).is_none());
+        assert_eq!(queue_track_line(1, &metadata), "次は");
+        assert_eq!(queue_track_line(2, &metadata), "-# 2");
+        assert!(queue_text(None).is_none());
+        assert!(artist_duration_text("", None).is_empty());
+        assert!(requester_line_text(None, None, None).is_empty());
     }
 
     #[test]
@@ -1341,10 +1384,8 @@ mod tests {
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &now_playing,
             queue: None,
-            requesters: &HashMap::new(),
             requested_by: None,
             requested_avatar: None,
-            latest_addition: None,
             looping: false,
             shuffle: false,
             automix: false,
@@ -1450,7 +1491,6 @@ mod tests {
                         channel_id: ChannelId::new(10),
                         message_id: MessageId::new(index + 20),
                         request_id: None,
-                        latest_addition: None,
                         last_payload: String::new(),
                         generation: 0,
                     },
@@ -1505,7 +1545,6 @@ mod tests {
                         channel_id: ChannelId::new(10),
                         message_id: MessageId::new(31),
                         request_id: None,
-                        latest_addition: None,
                         last_payload: String::new(),
                         generation: 0,
                     },
@@ -1516,11 +1555,4 @@ mod tests {
         assert!(registry.contains(guild_id));
         assert_eq!(registry.idle(guild_id), None);
     }
-
-    trait Pipe: Sized {
-        fn pipe<T>(self, function: impl FnOnce(Self) -> T) -> T {
-            function(self)
-        }
-    }
-    impl<T> Pipe for T {}
 }

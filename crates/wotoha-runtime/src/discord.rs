@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -60,12 +60,11 @@ use crate::{
         command_sync_plan, select_message_payload,
     },
     player_panel::{
-        IdlePlayerPanel, LatestAddition, PanelEditDecision, PanelHttpFailureAction,
-        PlayReplyVisibility, PlayerPanelEntry, PlayerPanelRegistry, PlayerPanelView, display_text,
-        edit_or_repost, escape_markdown, live_latest_addition, panel_http_failure_action,
-        play_reply_visibility, player_panel_edit, player_panel_idle_edit, player_panel_message,
-        publication_is_current, render_player_panel, repost_failure_should_edit_old_panel,
-        track_changed,
+        IdlePlayerPanel, PanelEditDecision, PanelHttpFailureAction, PlayReplyVisibility,
+        PlayerPanelEntry, PlayerPanelRegistry, PlayerPanelView, display_text, edit_or_repost,
+        escape_markdown, panel_http_failure_action, play_reply_visibility, player_panel_edit,
+        player_panel_idle_edit, player_panel_message, publication_is_current, render_player_panel,
+        repost_failure_should_edit_old_panel, track_changed,
     },
     reconnect::{ReconnectStore, SavedPlayerPanel},
     update_notes::{UpdateNotes, should_mention_here},
@@ -237,7 +236,6 @@ async fn wait_for_gateway_shutdown(startup: Arc<StartupState>) {
 
 struct PlayPanelRequest<'a> {
     request: &'a TrackRequest,
-    requested_by: UserKey,
     public_defer: bool,
     reported_now_playing: bool,
     private_reply: Option<String>,
@@ -865,31 +863,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             || play.reported_now_playing;
         let queue = self.control.queue_preview(guild_key, usize::MAX);
         let existing_panel = self.player_panels.get(guild_key);
-        let live_existing_addition = existing_panel.as_ref().and_then(|panel| {
-            snapshot.as_ref().and_then(|snapshot| {
-                live_latest_addition(
-                    panel.latest_addition.as_ref(),
-                    snapshot.request_id,
-                    queue.as_ref(),
-                )
-            })
-        });
-        let requested_addition = if now_playing {
-            None
-        } else {
-            queue.as_ref().and_then(|queue| {
-                queue
-                    .upcoming()
-                    .iter()
-                    .any(|track| track.request_id == play.request.request_id)
-                    .then(|| LatestAddition {
-                        request_id: play.request.request_id,
-                        requested_by: play.requested_by,
-                        title: play.request.metadata.title.to_string(),
-                    })
-            })
-        };
-        let latest_addition = requested_addition.or(live_existing_addition);
         let default_reply = if now_playing {
             format!("「{}」を再生中です", reply_title(play.request))
         } else {
@@ -897,41 +870,35 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         };
         let reply = play.private_reply.as_deref().unwrap_or(&default_reply);
 
-        if let Some(mut current_panel) = existing_panel {
+        if let Some(current_panel) = existing_panel {
+            self.control.notify_state_update(guild_key);
             self.schedule_idle_panel_delete(ctx, guild_key, current_panel.message_id);
-            let addition_changed = current_panel.latest_addition != latest_addition;
-            current_panel.latest_addition = latest_addition.clone();
-            if self.player_panels.update(guild_key, current_panel) {
-                if addition_changed {
-                    self.control.notify_state_update(guild_key);
-                }
-                drop(_panel_guard);
-                let response = if play.public_defer && !play.original_defer_deleted {
-                    respond_to_public_play_defer_content(ctx, command, reply).await
-                } else if play.original_defer_deleted {
-                    respond_to_ephemeral_play_followup(ctx, command, reply).await
-                } else {
-                    command
-                        .edit_response(
-                            &ctx.http,
-                            EditInteractionResponse::new()
-                                .content(reply)
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        )
-                        .await
-                        .map(|_| ())
-                };
-                if play.update_summary_sent {
-                    let gateway = self.clone();
-                    let ctx = ctx.clone();
-                    tokio::spawn(async move {
-                        gateway
-                            .refresh_player_panel_reposting(&ctx, guild_key)
-                            .await;
-                    });
-                }
-                return response;
+            drop(_panel_guard);
+            let response = if play.public_defer && !play.original_defer_deleted {
+                respond_to_public_play_defer_content(ctx, command, reply).await
+            } else if play.original_defer_deleted {
+                respond_to_ephemeral_play_followup(ctx, command, reply).await
+            } else {
+                command
+                    .edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new()
+                            .content(reply)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+                    .map(|_| ())
+            };
+            if play.update_summary_sent {
+                let gateway = self.clone();
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    gateway
+                        .refresh_player_panel_reposting(&ctx, guild_key)
+                        .await;
+                });
             }
+            return response;
         }
 
         let Some(snapshot) = snapshot else {
@@ -946,16 +913,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 .await;
         };
         let preview = queue.as_ref();
-        let requesters = self.panel_requesters(guild_key, preview);
         let requested_by = self.control.requester_for(guild_key, snapshot.request_id);
         let requested_avatar = requested_by.and_then(|user| self.avatar_emojis.lookup(user.get()));
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &snapshot,
             queue: preview,
-            requesters: &requesters,
             requested_by,
             requested_avatar: requested_avatar.as_ref(),
-            latest_addition: latest_addition.as_ref(),
             looping: self.control.loop_enabled(guild_key),
             shuffle: self.control.shuffle_enabled(guild_key),
             automix: self.control.automix_enabled(guild_key),
@@ -1038,7 +1002,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 channel_id: message.channel_id,
                 message_id: message.id,
                 request_id: Some(snapshot.request_id),
-                latest_addition,
                 last_payload,
                 generation: 0,
             },
@@ -1196,22 +1159,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 false
             }
         }
-    }
-
-    fn panel_requesters(
-        &self,
-        guild_key: GuildKey,
-        queue: Option<&wotoha_core::QueuePreview>,
-    ) -> HashMap<wotoha_core::TrackRequestId, UserKey> {
-        queue
-            .into_iter()
-            .flat_map(|queue| queue.upcoming())
-            .filter_map(|track| {
-                self.control
-                    .requester_for(guild_key, track.request_id)
-                    .map(|requester| (track.request_id, requester))
-            })
-            .collect()
     }
 
     async fn respond_to_play_panel_failure(
@@ -1431,21 +1378,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         );
         let queue = self.control.queue_preview(guild_key, usize::MAX);
         let queue_ref = queue.as_ref();
-        panel.latest_addition = live_latest_addition(
-            panel.latest_addition.as_ref(),
-            snapshot.request_id,
-            queue_ref,
-        );
-        let requesters = self.panel_requesters(guild_key, queue_ref);
         let requested_by = self.control.requester_for(guild_key, snapshot.request_id);
         let requested_avatar = requested_by.and_then(|user| self.avatar_emojis.lookup(user.get()));
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &snapshot,
             queue: queue_ref,
-            requesters: &requesters,
             requested_by,
             requested_avatar: requested_avatar.as_ref(),
-            latest_addition: panel.latest_addition.as_ref(),
             looping: self.control.loop_enabled(guild_key),
             shuffle: self.control.shuffle_enabled(guild_key),
             automix: self.control.automix_enabled(guild_key),
@@ -1856,7 +1795,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             channel_id: ChannelId::new(saved_panel.channel_id),
             message_id: serenity::all::MessageId::new(saved_panel.message_id),
             request_id: None,
-            latest_addition: None,
             last_payload: String::new(),
             generation: 0,
         };
@@ -2610,7 +2548,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 guild_key,
                 PlayPanelRequest {
                     request: &last_outcome.request,
-                    requested_by,
                     public_defer: publish_public_defer,
                     reported_now_playing: outcomes.len() == 1 && last_outcome.now_playing,
                     private_reply,
