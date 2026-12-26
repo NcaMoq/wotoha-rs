@@ -1,6 +1,7 @@
 mod audio_decode;
 mod automix_cache;
 mod automix_preview;
+mod avatar_emoji;
 mod beat_this_analysis;
 mod cancellable_http;
 mod discord;

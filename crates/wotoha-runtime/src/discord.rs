@@ -49,6 +49,10 @@ use wotoha_core::{
 
 use crate::{
     SongbirdRuntime,
+    avatar_emoji::{
+        AvatarEmojiApi, AvatarEmojiManager, AvatarRequestSource, SerenityAvatarEmojiApi,
+        now_unix_millis,
+    },
     player_panel::{
         LatestAddition, PanelEditDecision, PanelHttpFailureAction, PlayReplyVisibility,
         PlayerPanelEntry, PlayerPanelRegistry, PlayerPanelView, display_text, edit_or_repost,
@@ -149,6 +153,7 @@ pub struct DiscordGateway<P: PlaybackService, R: VoiceGatewayRuntime> {
     mode_nickname_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
     player_panel_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
     reconnect_store: ReconnectStore,
+    avatar_emojis: AvatarEmojiManager,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -161,6 +166,7 @@ struct ModeNicknameState {
 #[derive(Default)]
 struct StartupState {
     boot_tasks_done: AtomicBool,
+    restore_finished: AtomicBool,
     last_status_guild_count: AtomicUsize,
     shutting_down: AtomicBool,
 }
@@ -301,6 +307,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             runtime,
             startup: Arc::new(StartupState {
                 boot_tasks_done: AtomicBool::new(false),
+                restore_finished: AtomicBool::new(false),
                 last_status_guild_count: AtomicUsize::new(usize::MAX),
                 shutting_down: AtomicBool::new(false),
             }),
@@ -313,6 +320,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             mode_nickname_updates: Arc::new(tokio::sync::Mutex::new(Some(mode_nickname_updates))),
             player_panel_updates: Arc::new(tokio::sync::Mutex::new(Some(player_panel_updates))),
             reconnect_store: ReconnectStore::from_env(),
+            avatar_emojis: AvatarEmojiManager::default(),
         }
     }
 
@@ -552,6 +560,151 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         });
     }
 
+    fn schedule_avatar_emoji_load(&self, ctx: &Context) {
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            if gateway.startup.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let api = match SerenityAvatarEmojiApi::new(ctx.clone()) {
+                Ok(api) => api,
+                Err(_) => {
+                    warn!("failed to initialize player avatar emoji service");
+                    return;
+                }
+            };
+            if !gateway.avatar_emojis.load_after_ready(&api).await {
+                return;
+            }
+            while !gateway.startup.restore_finished.load(Ordering::Acquire)
+                && !gateway.startup.shutting_down.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if gateway.startup.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            gateway.refresh_panels_with_known_avatars().await;
+            gateway.cleanup_avatar_emojis(&api).await;
+        });
+    }
+
+    fn schedule_avatar_emoji_request(
+        &self,
+        ctx: &Context,
+        user_id: UserKey,
+        source: AvatarRequestSource,
+    ) {
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            if gateway.startup.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let api = match SerenityAvatarEmojiApi::new(ctx) {
+                Ok(api) => api,
+                Err(_) => {
+                    warn!("failed to initialize player avatar emoji service");
+                    return;
+                }
+            };
+            let Some(emoji) = gateway
+                .avatar_emojis
+                .ensure_for_request(&api, user_id.get(), source)
+                .await
+            else {
+                return;
+            };
+            gateway.notify_panels_for_requester(user_id).await;
+            let old_emojis = gateway
+                .avatar_emojis
+                .emojis_for_user_except(user_id.get(), emoji.id);
+            if !old_emojis.is_empty() {
+                tokio::time::sleep(PLAYER_PANEL_DEBOUNCE + Duration::from_millis(200)).await;
+                for old_emoji in old_emojis {
+                    gateway
+                        .delete_avatar_emoji_if_unused(&api, old_emoji.id)
+                        .await;
+                }
+            }
+            gateway.cleanup_avatar_emojis(&api).await;
+        });
+    }
+
+    async fn refresh_panels_with_known_avatars(&self) {
+        for guild_key in self.player_panels.guild_ids() {
+            let Some(snapshot) = self.control.now_playing_snapshot(guild_key).await else {
+                continue;
+            };
+            let Some(requester) = self.control.requester_for(guild_key, snapshot.request_id) else {
+                continue;
+            };
+            if self.avatar_emojis.lookup(requester.get()).is_some() {
+                self.control.notify_state_update(guild_key);
+            }
+        }
+    }
+
+    async fn notify_panels_for_requester(&self, user_id: UserKey) {
+        for guild_key in self.player_panels.guild_ids() {
+            let Some(snapshot) = self.control.now_playing_snapshot(guild_key).await else {
+                continue;
+            };
+            if self.control.requester_for(guild_key, snapshot.request_id) == Some(user_id) {
+                self.control.notify_state_update(guild_key);
+            }
+        }
+    }
+
+    async fn panel_uses_avatar_emoji(&self, id: u64, name: &str) -> bool {
+        let marker = format!("<:{name}:{id}>");
+        for guild_key in self.player_panels.guild_ids() {
+            let _panel_guard = self.player_panels.lock(guild_key).await;
+            if self
+                .player_panels
+                .get(guild_key)
+                .is_some_and(|panel| panel.last_payload.contains(&marker))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn delete_avatar_emoji_if_unused(&self, api: &dyn AvatarEmojiApi, id: u64) {
+        let Some(emoji) = self.avatar_emojis.hide_for_delete(id) else {
+            return;
+        };
+        if self.panel_uses_avatar_emoji(id, &emoji.name).await {
+            self.avatar_emojis.restore_lookup(emoji);
+            return;
+        }
+        if api.delete_emoji(id).await.is_err() {
+            self.avatar_emojis.restore_lookup(emoji);
+            warn!("failed to delete old player avatar emoji");
+        }
+    }
+
+    async fn cleanup_avatar_emojis(&self, api: &dyn AvatarEmojiApi) {
+        if !self.avatar_emojis.cleanup_due() {
+            return;
+        }
+        let registered = self.avatar_emojis.registered_emojis();
+        let mut in_use = HashSet::new();
+        for emoji in &registered {
+            if self.panel_uses_avatar_emoji(emoji.id, &emoji.name).await {
+                in_use.insert(emoji.id);
+            }
+        }
+        let candidates = self
+            .avatar_emojis
+            .cleanup_candidates(&in_use, now_unix_millis());
+        for id in candidates {
+            self.delete_avatar_emoji_if_unused(api, id).await;
+        }
+    }
+
     async fn publish_or_reply_player_panel(
         &self,
         ctx: &Context,
@@ -636,11 +789,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         };
         let preview = queue.as_ref();
         let requesters = self.panel_requesters(guild_key, preview);
+        let requested_by = self.control.requester_for(guild_key, snapshot.request_id);
+        let requested_avatar = requested_by.and_then(|user| self.avatar_emojis.lookup(user.get()));
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &snapshot,
             queue: preview,
             requesters: &requesters,
-            requested_by: self.control.requester_for(guild_key, snapshot.request_id),
+            requested_by,
+            requested_avatar: requested_avatar.as_ref(),
             latest_addition: latest_addition.as_ref(),
             looping: self.control.loop_enabled(guild_key),
             shuffle: self.control.shuffle_enabled(guild_key),
@@ -985,11 +1141,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             queue_ref,
         );
         let requesters = self.panel_requesters(guild_key, queue_ref);
+        let requested_by = self.control.requester_for(guild_key, snapshot.request_id);
+        let requested_avatar = requested_by.and_then(|user| self.avatar_emojis.lookup(user.get()));
         let components = render_player_panel(&PlayerPanelView {
             now_playing: &snapshot,
             queue: queue_ref,
             requesters: &requesters,
-            requested_by: self.control.requester_for(guild_key, snapshot.request_id),
+            requested_by,
+            requested_avatar: requested_avatar.as_ref(),
             latest_addition: panel.latest_addition.as_ref(),
             looping: self.control.loop_enabled(guild_key),
             shuffle: self.control.shuffle_enabled(guild_key),
@@ -1720,7 +1879,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     "play command resolved successfully"
                 );
                 let requested_by = UserKey::new(command.user.id.get());
-                if let Err(error) = self
+                let avatar_source = command
+                    .user
+                    .avatar
+                    .as_ref()
+                    .map_or(AvatarRequestSource::Default, |hash| {
+                        AvatarRequestSource::Hash(hash.to_string())
+                    });
+                let panel_result = self
                     .publish_or_reply_player_panel(
                         ctx,
                         command,
@@ -1732,8 +1898,9 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                             reported_now_playing: outcome.now_playing,
                         },
                     )
-                    .await
-                {
+                    .await;
+                self.schedule_avatar_emoji_request(ctx, requested_by, avatar_source);
+                if let Err(error) = panel_result {
                     error!(
                         guild_id = guild_id.get(),
                         request_id = outcome.request.request_id.get(),
@@ -2002,6 +2169,7 @@ where
         update_version_activity(&ctx, &self.startup, true);
         self.start_mode_nickname_updates(&ctx).await;
         self.start_player_panel_updates(&ctx).await;
+        self.schedule_avatar_emoji_load(&ctx);
         if self.startup.boot_tasks_done.swap(true, Ordering::AcqRel) {
             info!("Gateway ready received again; skipping boot-only tasks");
             return;
@@ -2015,6 +2183,7 @@ where
         }
 
         self.restore_voice_connections(&ctx).await;
+        self.startup.restore_finished.store(true, Ordering::Release);
 
         if let Err(error) = ensure_global_commands(&ctx).await {
             error!(error = %error, "failed to synchronize slash commands");

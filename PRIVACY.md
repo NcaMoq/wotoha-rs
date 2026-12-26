@@ -6,6 +6,8 @@ Wotoha does not store voice audio or message bodies.
 
 To operate playback, the Bot processes Discord identifiers, requested track URLs and metadata, and voice-membership state in memory. Its reconnect state file (`reconnect.json` by default) stores guild and voice channel IDs, player-panel text channel and message IDs, current and queued source URLs, playback position, and loop, shuffle, and AutoMix settings. Logs can include guild IDs, guild names, track titles, and artists.
 
+When someone requests a track, the Bot stores a small copy of that person's global avatar as an emoji of its Discord application. The emoji name contains the person's Discord user ID so the Bot can show the avatar in the player panel after a restart. It removes the emoji after 30 days or when the avatar is replaced and no live panel uses the old one.
+
 When Cloudflare bridge settings are configured, the Bot sends live room state to that environment's Worker even when telemetry is disabled. The snapshot includes the guild ID, current and queued tracks, requester IDs, current voice member IDs, playback position, and mode settings.
 
 ## When playback telemetry is enabled

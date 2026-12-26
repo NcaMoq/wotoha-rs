@@ -20,6 +20,8 @@ use tokio::task::AbortHandle;
 use wotoha_contracts::{GuildKey, NowPlayingSnapshot, UserKey};
 use wotoha_core::{QueuePreview, TrackMetadata, TrackRequestId, ui::*};
 
+use crate::avatar_emoji::{AvatarEmoji, parse_avatar_emoji_name};
+
 const WOTOHA_INVITE_URL: &str =
     "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
 const MAX_PANEL_TEXT_CHARS: usize = 4_000;
@@ -296,6 +298,7 @@ pub(crate) struct PlayerPanelView<'a> {
     pub queue: Option<&'a QueuePreview>,
     pub requesters: &'a HashMap<TrackRequestId, UserKey>,
     pub requested_by: Option<UserKey>,
+    pub requested_avatar: Option<&'a AvatarEmoji>,
     pub latest_addition: Option<&'a LatestAddition>,
     pub looping: bool,
     pub shuffle: bool,
@@ -368,7 +371,9 @@ fn render_player_panel_with_title_link(
         track_text.push(CreateComponentV2::text_display(title_text.clone()));
     }
     if !artist.is_empty() {
-        track_text.push(CreateComponentV2::text_display(escape_markdown(&artist)));
+        track_text.push(CreateComponentV2::text_display(escape_line_start_marker(
+            &escape_markdown(&artist),
+        )));
     }
     let track_section = if let Some(thumbnail_url) = metadata
         .thumbnail_url
@@ -382,10 +387,10 @@ fn render_player_panel_with_title_link(
     } else {
         let mut track_lines = vec![provider];
         if let Some(title_text) = title_text {
-            track_lines.push(title_text);
+            track_lines.push(escape_line_start_marker(&title_text));
         }
         if !artist.is_empty() {
-            track_lines.push(escape_markdown(&artist));
+            track_lines.push(escape_line_start_marker(&escape_markdown(&artist)));
         }
         CreateComponentV2::text_display(track_lines.join("\n"))
     };
@@ -394,6 +399,7 @@ fn render_player_panel_with_title_link(
         metadata.duration,
         view.now_playing.expected_end_unix_seconds,
         view.requested_by,
+        view.requested_avatar,
     );
     let queue = queue_text(view.queue, view.requesters);
     let addition = latest_addition_text(view.latest_addition);
@@ -451,6 +457,7 @@ fn timeline_text(
     duration: Option<Duration>,
     expected_end_unix_seconds: Option<i64>,
     requested_by: Option<UserKey>,
+    requested_avatar: Option<&AvatarEmoji>,
 ) -> String {
     let mut parts = Vec::with_capacity(3);
     if let Some(duration) = duration {
@@ -460,7 +467,11 @@ fn timeline_text(
         parts.push(format!("<t:{end}:R>"));
     }
     if let Some(user) = requested_by {
-        parts.push(format!("<@{}>", user.get()));
+        let avatar = requested_avatar
+            .filter(|emoji| parse_avatar_emoji_name(&emoji.name).is_some())
+            .map(|emoji| format!("<:{}:{}> ", emoji.name, emoji.id))
+            .unwrap_or_default();
+        parts.push(format!("{avatar}Requested by <@{}>", user.get()));
     }
     parts.join(" ・ ")
 }
@@ -589,29 +600,30 @@ pub(crate) fn escape_markdown(text: &str) -> String {
     for character in text.chars() {
         if matches!(
             character,
-            '\\' | '`'
-                | '*'
-                | '_'
-                | '{'
-                | '}'
-                | '['
-                | ']'
-                | '('
-                | ')'
-                | '#'
-                | '+'
-                | '-'
-                | '.'
-                | '!'
-                | '|'
-                | '>'
-                | '~'
+            '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '[' | ']'
         ) {
             escaped.push('\\');
         }
         escaped.push(character);
     }
     escaped
+}
+
+fn escape_line_start_marker(text: &str) -> String {
+    let marker_len = if text.starts_with("-#") {
+        Some(1)
+    } else if text.starts_with("1.") {
+        Some(2)
+    } else if matches!(text.chars().next(), Some('#' | '-' | '+' | '>')) {
+        Some(1)
+    } else {
+        None
+    };
+    let Some(marker_len) = marker_len else {
+        return text.to_owned();
+    };
+    let (marker, rest) = text.split_at(marker_len);
+    format!("\\{marker}{rest}")
 }
 
 fn escape_markdown_url(url: &str) -> String {
@@ -860,6 +872,7 @@ mod tests {
                 queue: Some(&queue),
                 requesters: &HashMap::new(),
                 requested_by: Some(UserKey::new(123)),
+                requested_avatar: None,
                 latest_addition: None,
                 looping: false,
                 shuffle: false,
@@ -890,7 +903,7 @@ mod tests {
         let state = GuildPlayerState::default();
         let output = view(&state, current.clone(), 5);
         assert!(output.contains("次に再生\\nキューは空です"));
-        assert!(output.contains("03:33 ・ <t:1800000000:R> ・ <@123>"));
+        assert!(output.contains("03:33 ・ <t:1800000000:R> ・ Requested by <@123>"));
         assert_no_removed_queue_counts(&output);
 
         let snapshot = NowPlayingSnapshot {
@@ -906,6 +919,7 @@ mod tests {
             queue: None,
             requesters: &HashMap::new(),
             requested_by: None,
+            requested_avatar: None,
             latest_addition: None,
             looping: false,
             shuffle: false,
@@ -963,6 +977,7 @@ mod tests {
                 queue: Some(&queue),
                 requesters: &HashMap::new(),
                 requested_by: Some(UserKey::new(123)),
+                requested_avatar: None,
                 latest_addition: Some(&addition),
                 looping: false,
                 shuffle: false,
@@ -1040,6 +1055,7 @@ mod tests {
                 queue: Some(&queue),
                 requesters: &HashMap::new(),
                 requested_by: None,
+                requested_avatar: None,
                 latest_addition: None,
                 looping: false,
                 shuffle: true,
@@ -1092,6 +1108,7 @@ mod tests {
             queue: Some(&state.queue_preview(5)),
             requesters: &HashMap::new(),
             requested_by: Some(UserKey::new(123)),
+            requested_avatar: None,
             latest_addition: None,
             looping: true,
             shuffle: false,
@@ -1109,6 +1126,70 @@ mod tests {
             escape_markdown_url("https://example.com/a_(b)[c]"),
             "https://example.com/a_%28b%29%5Bc%5D"
         );
+    }
+
+    #[test]
+    fn timeline_shows_optional_requester_avatar() {
+        let without = timeline_text(
+            Some(Duration::from_secs(229)),
+            Some(1_800_000_000),
+            Some(UserKey::new(123)),
+            None,
+        );
+        assert_eq!(without, "03:49 ・ <t:1800000000:R> ・ Requested by <@123>");
+
+        let emoji = AvatarEmoji {
+            name: "u_123_abcdef01".to_owned(),
+            id: 456,
+        };
+        let with = timeline_text(
+            Some(Duration::from_secs(229)),
+            Some(1_800_000_000),
+            Some(UserKey::new(123)),
+            Some(&emoji),
+        );
+        assert_eq!(
+            with,
+            "03:49 ・ <t:1800000000:R> ・ <:u_123_abcdef01:456> Requested by <@123>"
+        );
+    }
+
+    #[test]
+    fn title_punctuation_is_not_escaped_and_artist_line_markers_are_protected() {
+        for title in [
+            "Jingle Bells (Remix)",
+            "Vol. 2 - Take +1!",
+            "Period. Hyphen - Plus + Exclamation!",
+        ] {
+            let current = request(title, "artist", 0);
+            let payload = view(&GuildPlayerState::default(), current, 0);
+            assert!(payload.contains(title));
+            assert!(!payload.contains(r"\\("));
+            assert!(!payload.contains(r"\\)"));
+            assert!(!payload.contains(r"\\."));
+            assert!(!payload.contains(r"\\-"));
+            assert!(!payload.contains(r"\\+"));
+            assert!(!payload.contains(r"\\!"));
+        }
+
+        for (artist, escaped) in [
+            ("# heading", r"\\# heading"),
+            ("- list", r"\\- list"),
+            ("+ list", r"\\+ list"),
+            ("> quote", r"\\> quote"),
+            ("1. list", r"\\1. list"),
+            ("-# subtext", r"\\-# subtext"),
+        ] {
+            let current = request("title", artist, 0);
+            let payload = view(&GuildPlayerState::default(), current, 0);
+            assert!(
+                payload.contains(escaped),
+                "artist marker was not protected: {artist}"
+            );
+        }
+
+        assert_eq!(escape_markdown("a.b-c+d!(e)"), "a.b-c+d!(e)");
+        assert_eq!(escape_line_start_marker("artist # - + !"), "artist # - + !");
     }
 
     #[test]
@@ -1130,6 +1211,7 @@ mod tests {
             queue: None,
             requesters: &HashMap::new(),
             requested_by: None,
+            requested_avatar: None,
             latest_addition: None,
             looping: false,
             shuffle: false,
@@ -1152,7 +1234,7 @@ mod tests {
         };
 
         assert_eq!(queue_track_line(1, &metadata, None), "1.");
-        assert!(timeline_text(None, None, None).is_empty());
+        assert!(timeline_text(None, None, None, None).is_empty());
         assert!(latest_addition_text(Some(&addition)).is_none());
     }
 
@@ -1181,6 +1263,7 @@ mod tests {
             queue: None,
             requesters: &HashMap::new(),
             requested_by: None,
+            requested_avatar: None,
             latest_addition: None,
             looping: false,
             shuffle: false,
