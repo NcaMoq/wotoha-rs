@@ -454,7 +454,7 @@ fn artist_duration_text(artist: &str, duration: Option<Duration>) -> String {
         escape_line_start_marker(&escape_markdown(artist))
     };
     match (artist.is_empty(), duration) {
-        (false, Some(duration)) => format!("{artist} ・ `{}`", format_track_duration(duration)),
+        (false, Some(duration)) => format!("{artist}　`{}`", format_track_duration(duration)),
         (false, None) => artist,
         (true, Some(duration)) => format!("`{}`", format_track_duration(duration)),
         (true, None) => String::new(),
@@ -508,7 +508,7 @@ fn queue_text(
         })
         .collect::<Vec<_>>();
     if queue.total_queued() > 5 {
-        lines.push(format!("…ほか{}曲", queue.total_queued() - 5));
+        lines.push(format!("-# …ほか{}曲", queue.total_queued() - 5));
     }
     Some(format!(
         "{}\n{}",
@@ -519,7 +519,7 @@ fn queue_text(
 
 fn queue_heading(expected_end_unix_seconds: Option<i64>, looping: bool) -> String {
     match (looping, expected_end_unix_seconds) {
-        (false, Some(end)) => format!("次に再生 ・ <t:{end}:R>"),
+        (false, Some(end)) => format!("次に再生　<t:{end}:R>"),
         _ => "次に再生".to_owned(),
     }
 }
@@ -538,14 +538,16 @@ fn queue_track_line(
     if !artist.is_empty() {
         parts.push(escape_markdown(&artist));
     }
-    let mut line = format!("{index}.");
+    let mut line = format!("-# {index}.");
     if !parts.is_empty() {
         line.push(' ');
         line.push_str(&escape_line_start_marker(&parts.join(" — ")));
     }
     if let Some(duration) = metadata.duration {
         line.push('　');
-        line.push_str(&format_duration(duration));
+        line.push('`');
+        line.push_str(&format_track_duration(duration));
+        line.push('`');
     }
     if let Some(user) = requested_by {
         line.push_str(&format!("　<@{}>", user.get()));
@@ -558,17 +560,6 @@ fn queue_requester(
     requesters: &HashMap<TrackRequestId, UserKey>,
 ) -> Option<UserKey> {
     requesters.get(&request_id).copied()
-}
-
-fn format_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    let minutes = seconds / 60;
-    let remainder = seconds % 60;
-    if minutes >= 60 {
-        format!("{}:{:02}:{remainder:02}", minutes / 60, minutes % 60)
-    } else {
-        format!("{minutes:02}:{remainder:02}")
-    }
 }
 
 pub(crate) fn display_text(text: &str, max_chars: usize) -> String {
@@ -965,7 +956,8 @@ mod tests {
             Some(1_800_000_000),
         );
         let payload = serde_json::to_string(&components).unwrap();
-        assert!(payload.contains("artist ・ `3:33`"));
+        assert!(payload.contains("artist　`3:33`"));
+        assert!(!payload.contains(" ・ "));
         assert!(payload.contains("-# Requested by <@123>"));
         assert!(!payload.contains("に終了"));
         assert!(!payload.contains("<t:1800000000:R>"));
@@ -991,7 +983,7 @@ mod tests {
         ));
         assert!(matches!(
             &children[2],
-            CreateComponentV2::TextDisplay { content } if content == "artist ・ `3:33`"
+            CreateComponentV2::TextDisplay { content } if content == "artist　`3:33`"
         ));
         assert!(matches!(
             &children[3],
@@ -1100,7 +1092,7 @@ mod tests {
         assert!(matches!(
             &queued_children[2],
             CreateComponentV2::TextDisplay { content }
-                if content.contains("次に再生") && content.contains("queued — artist　03:33")
+                if content.contains("次に再生") && content.contains("queued — artist　`3:33`")
         ));
         assert!(matches!(
             &queued_children[3],
@@ -1125,7 +1117,7 @@ mod tests {
         }
 
         for (panel, expected_prefix) in [
-            (&queued_with_end, "次に再生 ・ <t:1800000000:R>\n"),
+            (&queued_with_end, "次に再生　<t:1800000000:R>\n"),
             (&queued_with_loop, "次に再生\n"),
         ] {
             let CreateComponentV2::Container {
@@ -1187,10 +1179,11 @@ mod tests {
                 assert_eq!(
                     *line,
                     format!(
-                        "{index}. queued {index} — artist　03:33　<@{}>",
+                        "-# {index}. queued {index} — artist　`3:33`　<@{}>",
                         200 + index
                     )
                 );
+                assert!(line.starts_with("-# "));
             }
             if count == 2 {
                 let components = panel_components_with_requesters(
@@ -1231,7 +1224,7 @@ mod tests {
     fn queue_titles_keep_markdown_escaped_and_numbers_inside_subtext_rows() {
         let mut state = GuildPlayerState::default();
         state.enqueue(request("current", "artist", 0));
-        let first = request("1. *First*", "", 1);
+        let first = request("1. `First`", "", 1);
         let second = request("2  [Second]", "#Artist", 2);
         state.enqueue(first.clone());
         state.enqueue(second.clone());
@@ -1243,8 +1236,9 @@ mod tests {
 
         assert_eq!(
             text,
-            "次に再生\n1. 1\\. \\*First\\*　03:33　<@301>\n2. 2 \\[Second\\] — #Artist　03:33　<@302>"
+            "次に再生\n-# 1. 1\\. \\`First\\`　`3:33`　<@301>\n-# 2. 2 \\[Second\\] — #Artist　`3:33`　<@302>"
         );
+        assert!(text.lines().skip(1).all(|line| line.starts_with("-# ")));
         assert!(!text.contains("]("));
     }
 
@@ -1253,7 +1247,7 @@ mod tests {
         const END: i64 = 1_800_000_000;
         assert_eq!(
             queue_heading(Some(END), false),
-            "次に再生 ・ <t:1800000000:R>"
+            "次に再生　<t:1800000000:R>"
         );
         assert_eq!(queue_heading(None, false), "次に再生");
         assert_eq!(queue_heading(Some(END), true), "次に再生");
@@ -1266,7 +1260,7 @@ mod tests {
         let with_end = queue_text(Some(&queue), &HashMap::new(), Some(END), false).unwrap();
         let with_loop = queue_text(Some(&queue), &HashMap::new(), Some(END), true).unwrap();
         assert!(without_end.starts_with("次に再生\n"));
-        assert!(with_end.starts_with("次に再生 ・ <t:1800000000:R>\n"));
+        assert!(with_end.starts_with("次に再生　<t:1800000000:R>\n"));
         assert!(with_loop.starts_with("次に再生\n"));
         assert_ne!(with_end, without_end);
         assert_ne!(with_end, with_loop);
@@ -1294,7 +1288,13 @@ mod tests {
         let queue_text = queue_text(Some(&queue), &HashMap::new(), None, false).unwrap();
         assert_eq!(
             queue_text,
-            "次に再生\n1. 1\\. First — 1. list　03:33\n2. 12\\) list — 12) list　03:33\n3. \\# x — # x　03:33\n4. \\- x — - x　03:33\n5. a\\_b\\*c — a\\_b\\*c　03:33"
+            "次に再生\n-# 1. 1\\. First — 1. list　`3:33`\n-# 2. 12\\) list — 12) list　`3:33`\n-# 3. \\# x — # x　`3:33`\n-# 4. \\- x — - x　`3:33`\n-# 5. a\\_b\\*c — a\\_b\\*c　`3:33`"
+        );
+        assert!(
+            queue_text
+                .lines()
+                .skip(1)
+                .all(|line| line.starts_with("-# "))
         );
 
         for (index, artist) in ["1. list", "12) list", "# x", "- x", "a_b*c"]
@@ -1311,7 +1311,7 @@ mod tests {
             assert_eq!(
                 queue_track_line(index + 6, &metadata, None),
                 format!(
-                    "{}. {}　03:33",
+                    "-# {}. {}　`3:33`",
                     index + 6,
                     escape_line_start_marker(&escape_markdown(artist))
                 )
@@ -1357,6 +1357,14 @@ mod tests {
                 state.enqueue(request(&format!("queued {index}"), "artist", index));
             }
             let queue = state.queue_preview(5);
+            let queue_rendered_text =
+                queue_text(Some(&queue), &HashMap::new(), None, false).unwrap();
+            assert!(
+                queue_rendered_text
+                    .lines()
+                    .skip(1)
+                    .all(|line| line.starts_with("-# "))
+            );
             let now_playing = NowPlayingSnapshot {
                 playback_id: PlaybackId::new(1),
                 request_id: current.request_id,
@@ -1376,7 +1384,8 @@ mod tests {
                 automix: true,
             }))
             .unwrap();
-            assert!(payload.contains(&format!("…ほか{}曲", count - 5)));
+            assert!(payload.contains(&format!("-# …ほか{}曲", count - 5)));
+            assert!(!payload.contains(" ・ "));
             assert!(payload.contains("queued 5"));
             assert!(!payload.contains("queued 6\\n"));
             assert_no_removed_queue_counts(&payload);
@@ -1495,7 +1504,7 @@ mod tests {
         let CreateComponentV2::TextDisplay { content } = &texts[2] else {
             panic!("artist and duration should have a separate text display")
         };
-        assert_eq!(content, "Artist ・ `2:11`");
+        assert_eq!(content, "Artist　`2:11`");
         assert!(matches!(
             &children[1],
             CreateComponentV2::TextDisplay { content }
@@ -1558,7 +1567,7 @@ mod tests {
                                 None,
                             );
                             let expected_artist = match (has_artist, has_duration) {
-                                (true, true) => "Artist ・ `2:11`",
+                                (true, true) => "Artist　`2:11`",
                                 (true, false) => "Artist",
                                 (false, true) => "`2:11`",
                                 (false, false) => "",
@@ -1670,7 +1679,7 @@ mod tests {
         assert!(matches!(
             &children[2],
             CreateComponentV2::TextDisplay { content }
-                if content == "Artist ・ `2:11`"
+                if content == "Artist　`2:11`"
         ));
         assert!(matches!(
             &children[3],
@@ -1759,8 +1768,14 @@ mod tests {
     #[test]
     fn unknown_track_parts_leave_no_empty_separators() {
         let metadata = TrackMetadata::new("", "", "https://example.com/track", None, None);
-        assert_eq!(queue_track_line(1, &metadata, None), "1.");
-        assert_eq!(queue_track_line(2, &metadata, None), "2.");
+        assert_eq!(queue_track_line(1, &metadata, None), "-# 1.");
+        assert_eq!(queue_track_line(2, &metadata, None), "-# 2.");
+        let no_duration =
+            TrackMetadata::new("title", "artist", "https://example.com/track", None, None);
+        assert_eq!(
+            queue_track_line(3, &no_duration, None),
+            "-# 3. title — artist"
+        );
         assert!(queue_text(None, &HashMap::new(), Some(1_800_000_000), false).is_none());
         assert!(artist_duration_text("", None).is_empty());
         assert!(requester_line_text(None, None).is_empty());
@@ -1770,17 +1785,21 @@ mod tests {
     fn current_track_duration_uses_inline_code_without_a_leading_zero_on_minutes() {
         assert_eq!(
             artist_duration_text("Artist", Some(Duration::from_secs(9))),
-            "Artist ・ `0:09`"
+            "Artist　`0:09`"
         );
         assert_eq!(
             artist_duration_text("Artist", Some(Duration::from_secs(131))),
-            "Artist ・ `2:11`"
+            "Artist　`2:11`"
         );
         assert_eq!(
             artist_duration_text("Artist", Some(Duration::from_secs(3661))),
-            "Artist ・ `1:01:01`"
+            "Artist　`1:01:01`"
         );
         assert_eq!(artist_duration_text("Artist", None), "Artist");
+        assert_eq!(
+            artist_duration_text("Artist ・ live", Some(Duration::from_secs(131))),
+            "Artist ・ live　`2:11`"
+        );
         assert_eq!(
             artist_duration_text("", Some(Duration::from_secs(9))),
             "`0:09`"
