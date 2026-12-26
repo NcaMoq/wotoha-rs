@@ -163,6 +163,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(telemetry) => playback.with_telemetry(telemetry.clone()),
         None => playback,
     };
+    let shutdown_playback = playback.clone();
     let state_updates = playback.subscribe_state_updates();
     let mode_nickname_updates = state_updates.resubscribe();
     let player_panel_updates = state_updates.resubscribe();
@@ -218,6 +219,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 {
                     append_debug_log("main: reconnect state persistence timed out");
                 }
+                shutdown_playback.shutdown();
                 append_debug_log("main: reconnect state persisted; notifying active sessions");
                 if tokio::time::timeout(
                     RESTART_NOTIFICATION_TIMEOUT,
@@ -237,6 +239,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     }
+    shutdown_playback.shutdown();
     if let Some(task) = bridge_task {
         task.abort();
         let _ = task.await;

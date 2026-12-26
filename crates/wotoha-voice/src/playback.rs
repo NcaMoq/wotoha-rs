@@ -62,6 +62,12 @@ const EXPECTED_END_DRIFT_THRESHOLD: Duration = Duration::from_secs(2);
 const MAX_V2_SHADOW_DIAGNOSTICS: u64 = 128;
 const PER_GUILD_EVENT_QUEUE: usize = 64;
 const GLOBAL_EVENT_CONCURRENCY: usize = 16;
+const MAX_PLAYBACK_START_ATTEMPTS: usize = 4;
+const FRESH_SOURCE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_millis(1_500),
+];
 
 #[derive(Default)]
 pub struct V2RuntimeMetrics {
@@ -148,6 +154,7 @@ struct PlaybackCoordinatorInner<M: MediaBackend, R: VoiceRuntime> {
     next_event_worker_id: AtomicU64,
     event_concurrency: Arc<Semaphore>,
     telemetry: parking_lot::RwLock<Option<TelemetryRecorder>>,
+    shutdown: CancellationToken,
     request_contexts: DashMap<(GuildKey, wotoha_core::TrackRequestId), RequestContext>,
     telemetry_playback_ids: DashMap<(GuildKey, PlaybackId), String>,
 }
@@ -202,6 +209,36 @@ where
     voice: Mutex<GuildVoiceIndex>,
 }
 
+struct PendingStart {
+    request_id: wotoha_core::TrackRequestId,
+    cancel: CancellationToken,
+    playback_ids: Vec<PlaybackId>,
+    ended_playback_ids: Vec<PlaybackId>,
+}
+
+impl PendingStart {
+    fn register_attempt(&mut self, playback_id: PlaybackId) {
+        if self.playback_ids.len() < MAX_PLAYBACK_START_ATTEMPTS
+            && !self.playback_ids.contains(&playback_id)
+        {
+            self.playback_ids.push(playback_id);
+        }
+    }
+
+    fn record_end(&mut self, playback_id: PlaybackId) {
+        if self.playback_ids.contains(&playback_id)
+            && self.ended_playback_ids.len() < MAX_PLAYBACK_START_ATTEMPTS
+            && !self.ended_playback_ids.contains(&playback_id)
+        {
+            self.ended_playback_ids.push(playback_id);
+        }
+    }
+
+    fn ended(&self, playback_id: PlaybackId) -> bool {
+        self.ended_playback_ids.contains(&playback_id)
+    }
+}
+
 struct PlaybackRuntime<ME, RE>
 where
     ME: std::error::Error + Send + Sync + 'static,
@@ -225,6 +262,7 @@ where
     prefetch_generation: u64,
     skip_generation: u64,
     loop_restart_cancel: Option<(u64, CancellationToken)>,
+    pending_start: Option<PendingStart>,
     /// Non-StartedLate arm failures claim this token while a fresh native
     /// deck is prepared.  It prevents a concurrent TransitionDue/rearm from
     /// promoting the stopped speculative deck and closes the ABA window after
@@ -340,6 +378,10 @@ where
     Runtime(RE),
     #[error("session state changed while processing the request")]
     SessionExpired,
+    #[error("Bot shutdown is in progress")]
+    Shutdown,
+    #[error("track start was skipped")]
+    TrackSkipped,
     #[error("queue is full for this guild")]
     QueueFull,
 }
@@ -384,6 +426,7 @@ where
             prefetch_generation: 0,
             skip_generation: 0,
             loop_restart_cancel: None,
+            pending_start: None,
             fallback_replacement_generation: None,
             transition_due: None,
             prepared_transition: None,
@@ -505,6 +548,7 @@ where
                 next_event_worker_id: AtomicU64::new(1),
                 event_concurrency: Arc::new(Semaphore::new(GLOBAL_EVENT_CONCURRENCY)),
                 telemetry: parking_lot::RwLock::new(None),
+                shutdown: CancellationToken::new(),
                 request_contexts: DashMap::new(),
                 telemetry_playback_ids: DashMap::new(),
             }),
@@ -517,6 +561,11 @@ where
     pub fn with_telemetry(self, telemetry: TelemetryRecorder) -> Self {
         *self.inner.telemetry.write() = Some(telemetry);
         self
+    }
+
+    /// Cancel pending playback attempts during Bot shutdown.
+    pub fn shutdown(&self) {
+        self.inner.shutdown.cancel();
     }
 
     /// Subscribe to bounded, best-effort guild state invalidations. Consumers
@@ -982,6 +1031,31 @@ where
         session.id == session_id
     }
 
+    fn register_pending_start_attempt(
+        &self,
+        guild_id: GuildKey,
+        session_id: u64,
+        request_id: wotoha_core::TrackRequestId,
+        playback_id: PlaybackId,
+    ) -> bool {
+        let Some(session) = self.get_session(guild_id) else {
+            return false;
+        };
+        if session.id != session_id {
+            return false;
+        }
+        let mut playback = session.playback.lock();
+        let Some(pending) = playback
+            .pending_start
+            .as_mut()
+            .filter(|pending| pending.request_id == request_id)
+        else {
+            return false;
+        };
+        pending.register_attempt(playback_id);
+        true
+    }
+
     async fn enqueue_impl(
         &self,
         guild_id: GuildKey,
@@ -1217,6 +1291,39 @@ where
         expected_request_id: Option<wotoha_core::TrackRequestId>,
     ) -> Option<bool> {
         let session = self.get_session(guild_id)?;
+
+        let skipped_pending_start = {
+            let mut playback = session.playback.lock();
+            let current = playback.logical.current()?;
+            if expected_request_id.is_some_and(|request_id| current.request_id != request_id) {
+                return None;
+            }
+            if playback.current_playback_id.is_none()
+                && playback
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == current.request_id)
+            {
+                let was_looping = playback.logical.disable_loop();
+                playback.skip_generation = playback.skip_generation.wrapping_add(1);
+                let pending_cancel = playback.pending_start.take().map(|pending| pending.cancel);
+                let loop_restart_cancel =
+                    playback.loop_restart_cancel.take().map(|(_, token)| token);
+                Some((was_looping, pending_cancel, loop_restart_cancel))
+            } else {
+                None
+            }
+        };
+        if let Some((was_looping, pending_cancel, loop_restart_cancel)) = skipped_pending_start {
+            if let Some(token) = pending_cancel {
+                token.cancel();
+            }
+            if let Some(token) = loop_restart_cancel {
+                token.cancel();
+            }
+            self.notify_state(guild_id);
+            return Some(was_looping);
+        }
 
         // Loop is mutually exclusive with AutoMix, so its skip path has no
         // transition deck to serialize against. Clear it before waiting for
@@ -1690,6 +1797,7 @@ where
                 fade_abort,
                 prepared,
                 loop_restart_cancel,
+                pending_start,
                 pending,
             ) = {
                 let mut playback = session.playback.lock();
@@ -1703,6 +1811,7 @@ where
                 let prepared = invalidate_prepared_transition(&mut playback);
                 let loop_restart_cancel =
                     playback.loop_restart_cancel.take().map(|(_, token)| token);
+                let pending_start = playback.pending_start.take();
                 abort_analysis_tasks(&mut playback);
                 let pending = drain_pending(&mut playback);
                 (
@@ -1713,6 +1822,7 @@ where
                     fade_abort,
                     prepared,
                     loop_restart_cancel,
+                    pending_start,
                     pending,
                 )
             };
@@ -1727,6 +1837,9 @@ where
 
             if let Some(token) = loop_restart_cancel {
                 token.cancel();
+            }
+            if let Some(pending_start) = pending_start {
+                pending_start.cancel.cancel();
             }
             if let Some(abort) = fade_abort {
                 abort.abort();
@@ -1855,6 +1968,7 @@ where
             pending.outcome = Some(resolved);
         }
 
+        drop(_operation);
         self.flush_ready_prefix(guild_id, &session, session_id)
             .await;
         self.notify_state(guild_id);
@@ -1868,9 +1982,35 @@ where
         session_id: u64,
     ) {
         loop {
+            let start_cancel = CancellationToken::new();
             let action = {
+                let _operation = session.operation.lock().await;
+                if !self.session_is_current(guild_id, session_id) {
+                    return;
+                }
                 let mut playback = session.playback.lock();
-                take_flush_action(&mut playback)
+                let action = if playback.logical.current().is_none()
+                    && !playback.logical.queue().is_empty()
+                {
+                    playback.logical.prepare_next_track().map_or_else(
+                        || take_flush_action(&mut playback),
+                        |request| FlushAction::StartCurrent {
+                            completion: None,
+                            request,
+                        },
+                    )
+                } else {
+                    take_flush_action(&mut playback)
+                };
+                if let FlushAction::StartCurrent { request, .. } = &action {
+                    playback.pending_start = Some(PendingStart {
+                        request_id: request.request_id,
+                        cancel: start_cancel.clone(),
+                        playback_ids: Vec::with_capacity(MAX_PLAYBACK_START_ATTEMPTS),
+                        ended_playback_ids: Vec::with_capacity(MAX_PLAYBACK_START_ATTEMPTS),
+                    });
+                }
+                action
             };
 
             match action {
@@ -1898,13 +2038,42 @@ where
                 FlushAction::StartCurrent {
                     mut completion,
                     request,
-                } => match self
-                    .play_request(guild_id, session_id, &request, 1.0, None)
-                    .await
-                {
-                    Ok(started) => {
-                        {
-                            let mut playback = session.playback.lock();
+                } => {
+                    let result = self
+                        .play_request(guild_id, session_id, &request, 1.0, None, &start_cancel)
+                        .await;
+                    let _operation = session.operation.lock().await;
+                    if !self.session_is_current(guild_id, session_id) {
+                        if let Ok(started) = result {
+                            started.handle.stop();
+                        }
+                        return;
+                    }
+                    let mut playback = session.playback.lock();
+                    let ended_before_commit = result.as_ref().is_ok_and(|started| {
+                        playback
+                            .pending_start
+                            .as_ref()
+                            .filter(|pending| pending.request_id == request.request_id)
+                            .is_some_and(|pending| pending.ended(started.playback_id))
+                    });
+                    if playback
+                        .pending_start
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == request.request_id)
+                    {
+                        playback.pending_start = None;
+                    }
+                    match result {
+                        Ok(started) if start_cancel.is_cancelled() => {
+                            started.handle.stop();
+                            playback.logical.clear_current();
+                            playback.current_playback_id = None;
+                            if let Some(completion) = completion.take() {
+                                let _ = completion.send(Err(PlaybackError::TrackSkipped));
+                            }
+                        }
+                        Ok(started) => {
                             playback.current_playback_id = Some(started.playback_id);
                             playback.active_handle = Some(started.handle);
                             playback.current_analysis = started.analysis.clone();
@@ -1914,18 +2083,51 @@ where
                                     .analysis_by_key
                                     .insert(track_analysis_key(&request), analysis);
                             }
+                            drop(playback);
+                            drop(_operation);
+                            self.spawn_relevant_analyses(guild_id, session_id);
+                            let ended_playback_id =
+                                ended_before_commit.then_some(started.playback_id);
+                            if let Some(completion) = completion.take() {
+                                let _ = completion.send(Ok(EnqueueOutcome {
+                                    now_playing: true,
+                                    request,
+                                }));
+                            }
+                            if let Some(playback_id) = ended_playback_id {
+                                let coordinator = self.clone();
+                                tokio::spawn(async move {
+                                    coordinator
+                                        .advance(
+                                            guild_id,
+                                            session_id,
+                                            playback_id,
+                                            TrackEndReason::Completed,
+                                        )
+                                        .await;
+                                    coordinator.notify_state(guild_id);
+                                });
+                            }
+                            continue;
                         }
-                        self.spawn_relevant_analyses(guild_id, session_id);
-                        if let Some(completion) = completion.take() {
-                            let _ = completion.send(Ok(EnqueueOutcome {
-                                now_playing: true,
-                                request,
-                            }));
+                        Err(PlaybackError::TrackSkipped) => {
+                            playback.logical.disable_loop();
+                            playback.logical.clear_current();
+                            playback.current_playback_id = None;
+                            if let Some(completion) = completion.take() {
+                                let _ = completion.send(Err(PlaybackError::TrackSkipped));
+                            }
                         }
-                    }
-                    Err(PlaybackError::SessionExpired) => {
-                        {
-                            let mut playback = session.playback.lock();
+                        Err(PlaybackError::Shutdown) => {
+                            let pending = drain_pending(&mut playback);
+                            drop(playback);
+                            if let Some(completion) = completion.take() {
+                                let _ = completion.send(Err(PlaybackError::Shutdown));
+                            }
+                            complete_all(pending, || PlaybackError::Shutdown);
+                            return;
+                        }
+                        Err(PlaybackError::SessionExpired) => {
                             playback.logical.clear_current();
                             playback.current_playback_id = None;
                             let pending = drain_pending(&mut playback);
@@ -1934,37 +2136,35 @@ where
                                 let _ = completion.send(Err(PlaybackError::SessionExpired));
                             }
                             complete_all(pending, || PlaybackError::SessionExpired);
+                            return;
                         }
-                        return;
-                    }
-                    Err(PlaybackError::Runtime(error)) => {
-                        let mut playback = session.playback.lock();
-                        playback.logical.clear_current();
-                        playback.current_playback_id = None;
-                        drop(playback);
-                        if let Some(completion) = completion.take() {
-                            let _ = completion.send(Err(PlaybackError::Runtime(error)));
+                        Err(PlaybackError::Runtime(error)) => {
+                            playback.logical.disable_loop();
+                            playback.logical.clear_current();
+                            playback.current_playback_id = None;
+                            if let Some(completion) = completion.take() {
+                                let _ = completion.send(Err(PlaybackError::Runtime(error)));
+                            }
                         }
-                    }
-                    Err(PlaybackError::Resolve(error)) => {
-                        let mut playback = session.playback.lock();
-                        playback.logical.clear_current();
-                        playback.current_playback_id = None;
-                        drop(playback);
-                        if let Some(completion) = completion.take() {
-                            let _ = completion.send(Err(PlaybackError::Resolve(error)));
+                        Err(PlaybackError::Resolve(error)) => {
+                            playback.logical.disable_loop();
+                            playback.logical.clear_current();
+                            playback.current_playback_id = None;
+                            if let Some(completion) = completion.take() {
+                                let _ = completion.send(Err(PlaybackError::Resolve(error)));
+                            }
                         }
-                    }
-                    Err(PlaybackError::QueueFull) => {
-                        let mut playback = session.playback.lock();
-                        playback.logical.clear_current();
-                        playback.current_playback_id = None;
-                        drop(playback);
-                        if let Some(completion) = completion.take() {
-                            let _ = completion.send(Err(PlaybackError::QueueFull));
+                        Err(PlaybackError::QueueFull) => {
+                            playback.logical.disable_loop();
+                            playback.logical.clear_current();
+                            playback.current_playback_id = None;
+                            if let Some(completion) = completion.take() {
+                                let _ = completion.send(Err(PlaybackError::QueueFull));
+                            }
                         }
                     }
-                },
+                    drop(playback);
+                }
             }
         }
     }
@@ -1983,7 +2183,7 @@ where
             return;
         }
 
-        let _operation = session.operation.lock().await;
+        let mut operation = Some(session.operation.lock().await);
         if !self.session_is_current(guild_id, session_id) {
             return;
         }
@@ -2007,6 +2207,25 @@ where
         };
         if let Some(handle) = failed_prefetch {
             handle.stop();
+            return;
+        }
+
+        let ended_pending_start = {
+            let mut playback = session.playback.lock();
+            if playback.current_playback_id == Some(playback_id) {
+                false
+            } else if let Some(pending) = playback.pending_start.as_mut() {
+                if pending.playback_ids.contains(&playback_id) {
+                    pending.record_end(playback_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if ended_pending_start {
             return;
         }
 
@@ -2104,6 +2323,7 @@ where
         let mut expected_playback_id = Some(playback_id);
 
         loop {
+            let start_cancel = CancellationToken::new();
             let (
                 next,
                 prepared,
@@ -2137,8 +2357,17 @@ where
                 playback.current_gain = 1.0;
                 playback.current_tempo = None;
                 let prepared = invalidate_prepared_transition(&mut playback);
+                let next = playback.logical.prepare_next_track();
+                if let Some(next) = next.as_ref() {
+                    playback.pending_start = Some(PendingStart {
+                        request_id: next.request_id,
+                        cancel: start_cancel.clone(),
+                        playback_ids: Vec::with_capacity(MAX_PLAYBACK_START_ATTEMPTS),
+                        ended_playback_ids: Vec::with_capacity(MAX_PLAYBACK_START_ATTEMPTS),
+                    });
+                }
                 (
-                    playback.logical.prepare_next_track(),
+                    next,
                     prepared,
                     skip_generation,
                     loop_repeat,
@@ -2167,27 +2396,18 @@ where
                 return;
             };
 
+            drop(operation.take());
             let play_result = if let Some(token) = loop_restart_cancel.as_ref() {
                 tokio::select! {
                     biased;
-                    _ = token.cancelled() => {
-                        let mut playback = session.playback.lock();
-                        if playback
-                            .loop_restart_cancel
-                            .as_ref()
-                            .is_some_and(|(generation, _)| *generation == skip_generation)
-                        {
-                            playback.loop_restart_cancel = None;
-                        }
-                        expected_playback_id = None;
-                        continue;
-                    }
+                    _ = token.cancelled() => Err(PlaybackError::TrackSkipped),
                     result = self.play_request(
                         guild_id,
                         session_id,
                         &next,
                         1.0,
                         loop_repeat.then_some("loop"),
+                        &start_cancel,
                     ) => result,
                 }
             } else {
@@ -2197,8 +2417,41 @@ where
                     &next,
                     1.0,
                     loop_repeat.then_some("loop"),
+                    &start_cancel,
                 )
                 .await
+            };
+            operation = Some(session.operation.lock().await);
+            if !self.session_is_current(guild_id, session_id) {
+                if let Ok(started) = play_result {
+                    started.handle.stop();
+                }
+                return;
+            }
+            let play_result = match play_result {
+                Ok(started) if start_cancel.is_cancelled() => {
+                    started.handle.stop();
+                    Err(PlaybackError::TrackSkipped)
+                }
+                result => result,
+            };
+            let ended_before_commit = {
+                let mut playback = session.playback.lock();
+                let ended_before_commit = play_result.as_ref().is_ok_and(|started| {
+                    playback
+                        .pending_start
+                        .as_ref()
+                        .filter(|pending| pending.request_id == next.request_id)
+                        .is_some_and(|pending| pending.ended(started.playback_id))
+                });
+                if playback
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == next.request_id)
+                {
+                    playback.pending_start = None;
+                }
+                ended_before_commit
             };
             if loop_restart_cancel.is_some() {
                 let mut playback = session.playback.lock();
@@ -2238,9 +2491,20 @@ where
                         continue;
                     }
                     self.spawn_relevant_analyses(guild_id, session_id);
+                    if ended_before_commit {
+                        expected_playback_id = Some(started.playback_id);
+                        continue;
+                    }
                     return;
                 }
+                Err(PlaybackError::Shutdown) => return,
                 Err(PlaybackError::SessionExpired) => return,
+                Err(PlaybackError::TrackSkipped) => {
+                    let mut playback = session.playback.lock();
+                    playback.logical.clear_current();
+                    playback.current_playback_id = None;
+                    expected_playback_id = None;
+                }
                 Err(PlaybackError::Runtime(error)) => {
                     warn!(guild_id = guild_id.get(), error = %error, "runtime failed to start next track");
                     let mut playback = session.playback.lock();
@@ -3621,21 +3885,29 @@ where
         request: &TrackRequest,
         initial_gain: f32,
         enqueue_type_override: Option<&str>,
+        cancel: &CancellationToken,
     ) -> Result<StartedTrack, PlaybackError<M::Error, R::Error>> {
+        if self.inner.shutdown.is_cancelled() {
+            return Err(PlaybackError::Shutdown);
+        }
         if !self.session_is_current(guild_id, session_id) {
             return Err(PlaybackError::SessionExpired);
         }
+        if cancel.is_cancelled() {
+            return Err(PlaybackError::TrackSkipped);
+        }
 
         let playback_started = Instant::now();
-        let playback_id = self.next_playback_id();
         let media_started = Instant::now();
-        let mut prepared = self
-            .inner
-            .media
-            .prepare_playback(request)
-            .await
-            .map_err(PlaybackError::Resolve)?
-            .with_request_id(request.request_id);
+        let mut prepared = tokio::select! {
+            biased;
+            _ = self.inner.shutdown.cancelled() => return Err(PlaybackError::Shutdown),
+            _ = cancel.cancelled() => return Err(PlaybackError::TrackSkipped),
+            result = self.inner.media.prepare_playback(request) => {
+                result.map_err(PlaybackError::Resolve)?
+            }
+        }
+        .with_request_id(request.request_id);
         operational_metrics().observe_media_resolve(media_started.elapsed());
         append_debug_log(format!(
             "voice: prepare_playback ok guild_id={} session_id={} provider={} key={} title={}",
@@ -3645,74 +3917,186 @@ where
             prepared.canonical_key.as_ref(),
             prepared.metadata.title.as_ref()
         ));
+        if self.inner.shutdown.is_cancelled() {
+            return Err(PlaybackError::Shutdown);
+        }
         if !self.session_is_current(guild_id, session_id) {
             return Err(PlaybackError::SessionExpired);
         }
 
-        for refresh_attempt in 0..=1 {
-            match self
-                .play_prepared_request(
+        let mut attempt_number = 1;
+        let mut current_source_ready = true;
+        let mut used_sources = vec![prepared.prepared.clone()];
+        let mut last_retry_error = None;
+        let mut last_playback_id = None;
+        loop {
+            if self.inner.shutdown.is_cancelled() {
+                return Err(PlaybackError::Shutdown);
+            }
+            if !self.session_is_current(guild_id, session_id) {
+                return Err(PlaybackError::SessionExpired);
+            }
+            if cancel.is_cancelled() {
+                return Err(PlaybackError::TrackSkipped);
+            }
+
+            if current_source_ready {
+                let playback_id = self.next_playback_id();
+                if !self.register_pending_start_attempt(
                     guild_id,
                     session_id,
+                    request.request_id,
                     playback_id,
-                    &prepared,
-                    initial_gain,
-                    playback_started,
-                )
-                .await
-            {
-                Ok(started) => {
-                    self.start_telemetry(
-                        guild_id,
-                        started.playback_id,
-                        request,
-                        enqueue_type_override,
-                    );
-                    return Ok(started);
+                ) {
+                    if self.inner.shutdown.is_cancelled() {
+                        return Err(PlaybackError::Shutdown);
+                    }
+                    if !self.session_is_current(guild_id, session_id) {
+                        return Err(PlaybackError::SessionExpired);
+                    }
+                    return Err(PlaybackError::TrackSkipped);
                 }
-                Err(PlaybackError::Runtime(error))
-                    if refresh_attempt == 0
-                        && self.inner.runtime.is_retryable_playback_error(&error) =>
-                {
-                    info!(
-                        guild_id = guild_id.get(),
+                last_playback_id = Some(playback_id);
+                info!(
+                    guild_id = guild_id.get(),
+                    session_id,
+                    playback_id = playback_id.get(),
+                    attempt = attempt_number,
+                    max_attempts = MAX_PLAYBACK_START_ATTEMPTS,
+                    "starting playback source"
+                );
+                match self
+                    .play_prepared_request(
+                        guild_id,
                         session_id,
-                        playback_id = playback_id.get(),
-                        provider_id = prepared.provider_id.as_ref(),
-                        canonical_key = prepared.canonical_key.as_ref(),
-                        "playback source rejected; requesting one fresh prepared source"
-                    );
-                    match self.inner.media.prepare_playback_fresh(&prepared).await {
-                        Ok(refreshed) if refreshed.prepared != prepared.prepared => {
-                            prepared = refreshed.with_request_id(prepared.request_id);
-                            continue;
+                        playback_id,
+                        &prepared,
+                        initial_gain,
+                        playback_started,
+                    )
+                    .await
+                {
+                    Ok(started) => {
+                        if self.inner.shutdown.is_cancelled() {
+                            started.handle.stop();
+                            return Err(PlaybackError::Shutdown);
                         }
-                        Ok(_) => {
-                            warn!(
-                                guild_id = guild_id.get(),
-                                session_id,
-                                playback_id = playback_id.get(),
-                                "fresh playback source was identical; refusing retry loop"
-                            );
+                        if !self.session_is_current(guild_id, session_id) {
+                            started.handle.stop();
+                            return Err(PlaybackError::SessionExpired);
+                        }
+                        if cancel.is_cancelled() {
+                            started.handle.stop();
+                            return Err(PlaybackError::TrackSkipped);
+                        }
+                        self.start_telemetry(
+                            guild_id,
+                            started.playback_id,
+                            request,
+                            enqueue_type_override,
+                        );
+                        return Ok(started);
+                    }
+                    Err(_) if self.inner.shutdown.is_cancelled() => {
+                        return Err(PlaybackError::Shutdown);
+                    }
+                    Err(_) if cancel.is_cancelled() => {
+                        return Err(PlaybackError::TrackSkipped);
+                    }
+                    Err(PlaybackError::Runtime(error))
+                        if self.inner.runtime.is_retryable_playback_error(&error) =>
+                    {
+                        let safe_error = sanitize_log_message(&error.to_string());
+                        info!(
+                            guild_id = guild_id.get(),
+                            session_id,
+                            playback_id = playback_id.get(),
+                            attempt = attempt_number,
+                            error = safe_error.as_str(),
+                            "playback source attempt failed"
+                        );
+                        if attempt_number == MAX_PLAYBACK_START_ATTEMPTS {
                             return Err(PlaybackError::Runtime(error));
                         }
-                        Err(refresh_error) => {
-                            let safe_error = sanitize_log_message(&refresh_error.to_string());
-                            warn!(
-                                guild_id = guild_id.get(),
-                                session_id,
-                                playback_id = playback_id.get(),
-                                error = safe_error.as_str(),
-                                "fresh playback source acquisition failed"
-                            );
-                            return Err(PlaybackError::Resolve(refresh_error));
-                        }
+                        last_retry_error = Some(error);
+                        attempt_number += 1;
+                        current_source_ready = false;
+                    }
+                    Err(error) => {
+                        let safe_error = sanitize_log_message(&error.to_string());
+                        warn!(
+                            guild_id = guild_id.get(),
+                            session_id,
+                            playback_id = playback_id.get(),
+                            attempt = attempt_number,
+                            error = safe_error.as_str(),
+                            "playback source attempt failed without retry"
+                        );
+                        return Err(error);
                     }
                 }
-                Err(error) => return Err(error),
+            }
+
+            let retry_delay = FRESH_SOURCE_RETRY_DELAYS[attempt_number - 2];
+            if !retry_delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = self.inner.shutdown.cancelled() => return Err(PlaybackError::Shutdown),
+                    _ = cancel.cancelled() => return Err(PlaybackError::TrackSkipped),
+                    _ = tokio::time::sleep(retry_delay) => {},
+                }
+            }
+            if self.inner.shutdown.is_cancelled() {
+                return Err(PlaybackError::Shutdown);
+            }
+            if !self.session_is_current(guild_id, session_id) {
+                return Err(PlaybackError::SessionExpired);
+            }
+            if cancel.is_cancelled() {
+                return Err(PlaybackError::TrackSkipped);
+            }
+
+            let refresh_result = tokio::select! {
+                biased;
+                _ = self.inner.shutdown.cancelled() => return Err(PlaybackError::Shutdown),
+                _ = cancel.cancelled() => return Err(PlaybackError::TrackSkipped),
+                result = self.inner.media.prepare_playback_fresh(&prepared) => result,
+            };
+            match refresh_result {
+                Ok(refreshed) if used_sources.iter().any(|used| used == &refreshed.prepared) => {
+                    warn!(
+                        guild_id = guild_id.get(),
+                        session_id,
+                        playback_id = last_playback_id.map(PlaybackId::get),
+                        attempt = attempt_number,
+                        "fresh playback source matched a source already attempted"
+                    );
+                    if attempt_number == MAX_PLAYBACK_START_ATTEMPTS {
+                        return Err(PlaybackError::Runtime(
+                            last_retry_error.expect("a duplicate source follows a retryable error"),
+                        ));
+                    }
+                    attempt_number += 1;
+                }
+                Ok(refreshed) => {
+                    used_sources.push(refreshed.prepared.clone());
+                    prepared = refreshed.with_request_id(prepared.request_id);
+                    current_source_ready = true;
+                }
+                Err(refresh_error) => {
+                    let safe_error = sanitize_log_message(&refresh_error.to_string());
+                    warn!(
+                        guild_id = guild_id.get(),
+                        session_id,
+                        playback_id = last_playback_id.map(PlaybackId::get),
+                        attempt = attempt_number,
+                        error = safe_error.as_str(),
+                        "fresh playback source acquisition failed"
+                    );
+                    return Err(PlaybackError::Resolve(refresh_error));
+                }
             }
         }
-        unreachable!("bounded playback refresh loop returned without a result")
     }
 
     async fn play_prepared_request(
@@ -4102,7 +4486,10 @@ where
         match error {
             PlaybackError::Resolve(error) => self.inner.media.playback_failure_kind(error),
             PlaybackError::Runtime(error) => self.inner.runtime.playback_failure_kind(error),
-            PlaybackError::SessionExpired | PlaybackError::QueueFull => None,
+            PlaybackError::SessionExpired
+            | PlaybackError::Shutdown
+            | PlaybackError::TrackSkipped
+            | PlaybackError::QueueFull => None,
         }
     }
 
@@ -4635,8 +5022,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        GuildVoiceIndex, MAX_CRITICAL_EVENT_OVERFLOW, MAX_PENDING_ENQUEUES, PlaybackCoordinator,
-        PlaybackError, TempoEnvelope, commit_earlier_expected_end,
+        GuildVoiceIndex, MAX_CRITICAL_EVENT_OVERFLOW, MAX_PENDING_ENQUEUES, PendingEnqueue,
+        PlaybackCoordinator, PlaybackError, TempoEnvelope, commit_earlier_expected_end,
         compensate_trimmed_source_events, expected_end_after_transition, expected_end_for_snapshot,
         queue_critical_overflow, run_automix_fade, track_start_options,
     };
@@ -5103,7 +5490,7 @@ mod tests {
         scripts: Mutex<HashMap<String, ResolveScript>>,
         prepare_scripts:
             Mutex<HashMap<String, oneshot::Receiver<Result<TrackRequest, TestMediaError>>>>,
-        fresh_results: Mutex<HashMap<String, Result<TrackRequest, TestMediaError>>>,
+        fresh_results: Mutex<HashMap<String, VecDeque<Result<TrackRequest, TestMediaError>>>>,
         prepared_keys: Mutex<Vec<String>>,
         resolve_calls: AtomicUsize,
         prepare_calls: AtomicUsize,
@@ -5149,12 +5536,12 @@ mod tests {
         }
 
         fn fresh_with(&self, canonical_key: &str, result: Result<TrackRequest, TestMediaError>) {
-            let previous = self
-                .state
+            self.state
                 .fresh_results
                 .lock()
-                .insert(canonical_key.to_owned(), result);
-            assert!(previous.is_none());
+                .entry(canonical_key.to_owned())
+                .or_default()
+                .push_back(result);
         }
 
         async fn wait_for_resolve_count(&self, expected: usize) {
@@ -5241,7 +5628,8 @@ mod tests {
             self.state
                 .fresh_results
                 .lock()
-                .remove(request.canonical_key.as_ref())
+                .get_mut(request.canonical_key.as_ref())
+                .and_then(VecDeque::pop_front)
                 .unwrap_or_else(|| Ok(request.clone()))
         }
     }
@@ -5254,7 +5642,11 @@ mod tests {
     #[derive(Default)]
     struct MockRuntimeState {
         played: Mutex<Vec<PlayedTrack>>,
+        attempts: Mutex<Vec<AttemptedTrack>>,
+        attempted_sources: Mutex<Vec<String>>,
         play_failures: Mutex<HashMap<String, VecDeque<TestRuntimeError>>>,
+        play_blockers: Mutex<HashMap<String, oneshot::Receiver<()>>>,
+        play_failure_count: AtomicUsize,
         analyses: Mutex<HashMap<String, TrackAnalysis>>,
         cached_analyses: Mutex<HashMap<String, TrackAnalysis>>,
         analysis_blockers: Mutex<HashMap<String, oneshot::Receiver<()>>>,
@@ -5271,6 +5663,8 @@ mod tests {
         arm_result: Mutex<Option<TransitionArmResult>>,
         disconnects: Mutex<Vec<GuildKey>>,
         play_notify: Notify,
+        attempt_notify: Notify,
+        failure_notify: Notify,
         analysis_notify: Notify,
     }
 
@@ -5283,7 +5677,27 @@ mod tests {
         events: RuntimeEventSink,
     }
 
+    #[derive(Clone)]
+    struct AttemptedTrack {
+        guild_id: GuildKey,
+        session_id: u64,
+        playback_id: PlaybackId,
+        key: String,
+        events: RuntimeEventSink,
+    }
+
     impl MockRuntime {
+        fn block_play(&self, key: &str) -> oneshot::Sender<()> {
+            let (sender, receiver) = oneshot::channel();
+            let previous = self
+                .state
+                .play_blockers
+                .lock()
+                .insert(key.to_owned(), receiver);
+            assert!(previous.is_none());
+            sender
+        }
+
         fn fail_play_for(&self, key: &str, error: TestRuntimeError) {
             self.state
                 .play_failures
@@ -5339,6 +5753,34 @@ mod tests {
             })
             .await
             .expect("play count wait timed out");
+        }
+
+        fn attempted_sources(&self) -> Vec<String> {
+            self.state.attempted_sources.lock().clone()
+        }
+
+        fn attempts(&self) -> Vec<AttemptedTrack> {
+            self.state.attempts.lock().clone()
+        }
+
+        async fn wait_for_attempt_count(&self, expected: usize) {
+            timeout(Duration::from_secs(3), async {
+                while self.state.attempts.lock().len() < expected {
+                    self.state.attempt_notify.notified().await;
+                }
+            })
+            .await
+            .expect("attempt count wait timed out");
+        }
+
+        async fn wait_for_play_failure_count(&self, expected: usize) {
+            timeout(Duration::from_secs(3), async {
+                while self.state.play_failure_count.load(Ordering::SeqCst) < expected {
+                    self.state.failure_notify.notified().await;
+                }
+            })
+            .await
+            .expect("play failure wait timed out");
         }
 
         fn played(&self) -> Vec<PlayedTrack> {
@@ -5450,6 +5892,27 @@ mod tests {
             request: &TrackRequest,
             events: RuntimeEventSink,
         ) -> Result<Arc<dyn RuntimeTrackHandle>, Self::Error> {
+            let prepared_url = match &request.prepared {
+                PreparedSource::Http { stream_url, .. } => stream_url.to_string(),
+                PreparedSource::Hls { playlist_url, .. } => playlist_url.to_string(),
+            };
+            self.state.attempted_sources.lock().push(prepared_url);
+            self.state.attempts.lock().push(AttemptedTrack {
+                guild_id,
+                session_id,
+                playback_id,
+                key: request.canonical_key.to_string(),
+                events: events.clone(),
+            });
+            self.state.attempt_notify.notify_waiters();
+            let blocker = self
+                .state
+                .play_blockers
+                .lock()
+                .remove(request.canonical_key.as_ref());
+            if let Some(blocker) = blocker {
+                let _ = blocker.await;
+            }
             let error = self
                 .state
                 .play_failures
@@ -5457,6 +5920,8 @@ mod tests {
                 .get_mut(request.canonical_key.as_ref())
                 .and_then(VecDeque::pop_front);
             if let Some(error) = error {
+                self.state.play_failure_count.fetch_add(1, Ordering::SeqCst);
+                self.state.failure_notify.notify_waiters();
                 return Err(error);
             }
 
@@ -5553,6 +6018,46 @@ mod tests {
 
     fn track_request(key: &str) -> TrackRequest {
         track_request_with_duration(key, None)
+    }
+
+    fn track_request_with_fresh_source(request: &TrackRequest, version: usize) -> TrackRequest {
+        let mut refreshed = request.clone();
+        refreshed.prepared = PreparedSource::http(
+            format!(
+                "https://stream.example.invalid/{}-fresh-{version}.opus",
+                request.canonical_key
+            ),
+            Vec::new(),
+            None,
+            None,
+        );
+        refreshed
+    }
+
+    async fn yield_until_attempt_count(runtime: &MockRuntime, expected: usize) {
+        for _ in 0..64 {
+            if runtime.attempted_sources().len() >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            runtime.attempted_sources().len() >= expected,
+            "runtime did not reach attempt {expected}"
+        );
+    }
+
+    async fn yield_until_fresh_count(media: &MockMedia, expected: usize) {
+        for _ in 0..64 {
+            if media.fresh_call_count() >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            media.fresh_call_count() >= expected,
+            "media did not refresh {expected} times"
+        );
     }
 
     fn track_request_with_duration(key: &str, duration: Option<Duration>) -> TrackRequest {
@@ -6684,38 +7189,789 @@ mod tests {
         assert!(outcome.now_playing);
         assert_eq!(runtime.played().len(), 1);
         assert_eq!(media.fresh_call_count(), 1);
-        assert_eq!(runtime.played()[0].playback_id, PlaybackId::new(1));
+        assert_eq!(runtime.attempted_sources().len(), 2);
+        let attempts = runtime.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].key, "refreshable");
+        assert_eq!(attempts[1].key, "refreshable");
+        assert_ne!(attempts[0].playback_id, attempts[1].playback_id);
+        assert_eq!(runtime.played()[0].playback_id, attempts[1].playback_id);
+
+        let mut updates = playback.subscribe_state_updates();
+        attempts[0]
+            .events
+            .send(PlaybackRuntimeEvent::TrackErrored {
+                guild_id: attempts[0].guild_id,
+                session_id: attempts[0].session_id,
+                playback_id: attempts[0].playback_id,
+                message: "failed before retry".into(),
+            })
+            .expect("late failed-attempt event should be delivered");
+        timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .expect("late event handling timed out")
+            .expect("late event state update missing");
+        assert!(playback.has_current_track(guild_id));
+        let session = playback.get_session(guild_id).expect("session exists");
+        assert_eq!(
+            session.playback.lock().current_playback_id,
+            Some(attempts[1].playback_id)
+        );
     }
 
     #[tokio::test]
-    async fn retryable_stream_failure_has_one_fresh_attempt_when_refreshed_source_also_fails() {
+    async fn early_track_end_during_flush_start_advances_to_the_queued_track() {
+        let guild_id = GuildKey::new(70);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        let release_start = runtime.block_play("early-flush-start");
+        media.resolve_with("early-flush-start", Ok(track_request("early-flush-start")));
+        media.resolve_with("early-flush-next", Ok(track_request("early-flush-next")));
+
+        let queued_playback = playback.clone();
+        let starting = tokio::spawn(async move {
+            queued_playback
+                .enqueue_impl(guild_id, "early-flush-start")
+                .await
+        });
+        runtime.wait_for_attempt_count(1).await;
+        let queued = playback
+            .enqueue_impl(guild_id, "early-flush-next")
+            .await
+            .expect("next track should queue during start");
+        assert!(!queued.now_playing);
+
+        let mut updates = playback.subscribe_state_updates();
+        let attempt = runtime.attempts()[0].clone();
+        attempt
+            .events
+            .send(PlaybackRuntimeEvent::TrackEnded {
+                guild_id,
+                session_id: attempt.session_id,
+                playback_id: attempt.playback_id,
+                reason: TrackEndReason::Completed,
+            })
+            .expect("early end event should be delivered");
+        timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .expect("early end handler timed out")
+            .expect("early end state update missing");
+
+        release_start
+            .send(())
+            .expect("blocked start receiver exists");
+        runtime.wait_for_play_count(2).await;
+        starting
+            .await
+            .unwrap()
+            .expect("flush start should return its successful attempt");
+        assert_eq!(runtime.played()[1].key, "early-flush-next");
+        assert_eq!(
+            playback
+                .now_playing_snapshot(guild_id)
+                .await
+                .unwrap()
+                .metadata
+                .title
+                .as_ref(),
+            "early-flush-next"
+        );
+    }
+
+    #[tokio::test]
+    async fn early_track_end_during_advance_start_continues_to_the_following_track() {
+        let guild_id = GuildKey::new(71);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        media.resolve_with(
+            "early-advance-current",
+            Ok(track_request("early-advance-current")),
+        );
+        media.resolve_with(
+            "early-advance-next",
+            Ok(track_request("early-advance-next")),
+        );
+        media.resolve_with(
+            "early-advance-tail",
+            Ok(track_request("early-advance-tail")),
+        );
+        playback
+            .enqueue_impl(guild_id, "early-advance-current")
+            .await
+            .expect("initial current should start");
+        playback
+            .enqueue_impl(guild_id, "early-advance-next")
+            .await
+            .expect("next track should queue");
+        playback
+            .enqueue_impl(guild_id, "early-advance-tail")
+            .await
+            .expect("tail track should queue");
+        let current = runtime.played()[0].clone();
+        let release_next = runtime.block_play("early-advance-next");
+        let mut updates = playback.subscribe_state_updates();
+
+        let advancing = playback.clone();
+        let advance_task = tokio::spawn(async move {
+            advancing
+                .advance(
+                    guild_id,
+                    current.session_id,
+                    current.playback_id,
+                    TrackEndReason::Completed,
+                )
+                .await;
+        });
+        runtime.wait_for_attempt_count(2).await;
+        let attempt = runtime.attempts()[1].clone();
+        attempt
+            .events
+            .send(PlaybackRuntimeEvent::TrackEnded {
+                guild_id,
+                session_id: attempt.session_id,
+                playback_id: attempt.playback_id,
+                reason: TrackEndReason::Completed,
+            })
+            .expect("early end event should be delivered");
+        timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .expect("early end handler timed out")
+            .expect("early end state update missing");
+
+        release_next
+            .send(())
+            .expect("blocked start receiver exists");
+        runtime.wait_for_play_count(3).await;
+        advance_task.await.unwrap();
+        assert_eq!(runtime.played()[1].key, "early-advance-next");
+        assert_eq!(runtime.played()[2].key, "early-advance-tail");
+        assert_eq!(
+            playback
+                .now_playing_snapshot(guild_id)
+                .await
+                .unwrap()
+                .metadata
+                .title
+                .as_ref(),
+            "early-advance-tail"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retryable_stream_failure_can_start_on_the_third_source_attempt() {
         let guild_id = GuildKey::new(61);
         let media = MockMedia::default();
         let runtime = MockRuntime::default();
         let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
 
-        let initial = track_request("retry-once");
-        let mut refreshed = initial.clone();
-        refreshed.prepared = PreparedSource::http(
-            "https://stream.example.invalid/retry-once-fresh.opus",
-            Vec::new(),
-            None,
-            None,
+        let initial = track_request("retry-third");
+        media.resolve_with("retry-third", Ok(initial.clone()));
+        media.fresh_with(
+            "retry-third",
+            Ok(track_request_with_fresh_source(&initial, 1)),
         );
-        media.resolve_with("retry-once", Ok(initial));
-        media.fresh_with("retry-once", Ok(refreshed));
-        runtime.fail_play_for("retry-once", TestRuntimeError::retryable("403"));
-        runtime.fail_play_for("retry-once", TestRuntimeError::retryable("403 again"));
+        media.fresh_with(
+            "retry-third",
+            Ok(track_request_with_fresh_source(&initial, 2)),
+        );
+        runtime.fail_play_for("retry-third", TestRuntimeError::retryable("403 first"));
+        runtime.fail_play_for("retry-third", TestRuntimeError::retryable("403 second"));
 
-        let result = playback.enqueue_impl(guild_id, "retry-once").await;
+        let task =
+            tokio::spawn(async move { playback.enqueue_impl(guild_id, "retry-third").await });
+        yield_until_attempt_count(&runtime, 2).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        yield_until_attempt_count(&runtime, 3).await;
+
+        let outcome = task.await.unwrap().expect("third attempt should succeed");
+        assert!(outcome.now_playing);
+        assert_eq!(runtime.attempted_sources().len(), 3);
+        assert_eq!(media.fresh_call_count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retryable_stream_failure_can_start_on_the_fourth_source_attempt() {
+        let guild_id = GuildKey::new(63);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+
+        let initial = track_request("retry-fourth");
+        media.resolve_with("retry-fourth", Ok(initial.clone()));
+        for version in 1..=3 {
+            media.fresh_with(
+                "retry-fourth",
+                Ok(track_request_with_fresh_source(&initial, version)),
+            );
+        }
+        for message in ["403 first", "403 second", "403 third"] {
+            runtime.fail_play_for("retry-fourth", TestRuntimeError::retryable(message));
+        }
+
+        let task =
+            tokio::spawn(async move { playback.enqueue_impl(guild_id, "retry-fourth").await });
+        yield_until_attempt_count(&runtime, 2).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        yield_until_attempt_count(&runtime, 3).await;
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        yield_until_attempt_count(&runtime, 4).await;
+
+        let outcome = task.await.unwrap().expect("fourth attempt should succeed");
+        assert!(outcome.now_playing);
+        assert_eq!(runtime.attempted_sources().len(), 4);
+        assert_eq!(media.fresh_call_count(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retryable_stream_failure_gives_up_after_the_fourth_attempt() {
+        let guild_id = GuildKey::new(64);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+
+        let initial = track_request("retry-exhausted");
+        media.resolve_with("retry-exhausted", Ok(initial.clone()));
+        for version in 1..=3 {
+            media.fresh_with(
+                "retry-exhausted",
+                Ok(track_request_with_fresh_source(&initial, version)),
+            );
+        }
+        for message in ["403 first", "403 second", "403 third", "403 fourth"] {
+            runtime.fail_play_for("retry-exhausted", TestRuntimeError::retryable(message));
+        }
+
+        let task =
+            tokio::spawn(async move { playback.enqueue_impl(guild_id, "retry-exhausted").await });
+        yield_until_attempt_count(&runtime, 2).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        yield_until_attempt_count(&runtime, 3).await;
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        yield_until_attempt_count(&runtime, 4).await;
 
         assert!(matches!(
-            result,
+            task.await.unwrap(),
             Err(PlaybackError::Runtime(error))
-                if error == TestRuntimeError::retryable("403 again")
+                if error == TestRuntimeError::retryable("403 fourth")
         ));
-        assert!(runtime.played().is_empty());
+        assert_eq!(runtime.attempted_sources().len(), 4);
+        assert_eq!(media.fresh_call_count(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_cancels_a_retry_wait_without_waiting_for_its_delay() {
+        let guild_id = GuildKey::new(65);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+
+        let initial = track_request("skip-during-retry");
+        media.resolve_with("skip-during-retry", Ok(initial.clone()));
+        media.fresh_with(
+            "skip-during-retry",
+            Ok(track_request_with_fresh_source(&initial, 1)),
+        );
+        media.fresh_with(
+            "skip-during-retry",
+            Ok(track_request_with_fresh_source(&initial, 2)),
+        );
+        runtime.fail_play_for(
+            "skip-during-retry",
+            TestRuntimeError::retryable("403 first"),
+        );
+        runtime.fail_play_for(
+            "skip-during-retry",
+            TestRuntimeError::retryable("403 second"),
+        );
+
+        let queued_playback = playback.clone();
+        let task = tokio::spawn(async move {
+            queued_playback
+                .enqueue_impl(guild_id, "skip-during-retry")
+                .await
+        });
+        yield_until_attempt_count(&runtime, 2).await;
+        assert_eq!(playback.skip(guild_id).await, Some(false));
+
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(PlaybackError::TrackSkipped)
+        ));
+        assert_eq!(runtime.attempted_sources().len(), 2);
         assert_eq!(media.fresh_call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn skip_cancels_a_pending_start_after_loop_is_enabled() {
+        let guild_id = GuildKey::new(72);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        let release_start = runtime.block_play("loop-on-first-start");
+        media.resolve_with(
+            "loop-on-first-start",
+            Ok(track_request("loop-on-first-start")),
+        );
+
+        let queued_playback = playback.clone();
+        let starting = tokio::spawn(async move {
+            queued_playback
+                .enqueue_impl(guild_id, "loop-on-first-start")
+                .await
+        });
+        runtime.wait_for_attempt_count(1).await;
+        assert_eq!(playback.toggle_loop(guild_id).await, Some(true));
+        assert_eq!(playback.skip(guild_id).await, Some(true));
+        release_start.send(()).ok();
+
+        assert!(matches!(
+            starting.await.unwrap(),
+            Err(PlaybackError::TrackSkipped)
+        ));
+        assert!(!playback.has_current_track(guild_id));
+    }
+
+    #[tokio::test]
+    async fn skip_cancels_a_pending_advance_start_after_loop_is_enabled() {
+        let guild_id = GuildKey::new(73);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        media.resolve_with(
+            "loop-advance-current",
+            Ok(track_request("loop-advance-current")),
+        );
+        media.resolve_with("loop-advance-next", Ok(track_request("loop-advance-next")));
+        media.resolve_with("loop-advance-tail", Ok(track_request("loop-advance-tail")));
+        playback
+            .enqueue_impl(guild_id, "loop-advance-current")
+            .await
+            .expect("initial track should start");
+        playback
+            .enqueue_impl(guild_id, "loop-advance-next")
+            .await
+            .expect("next track should queue");
+        playback
+            .enqueue_impl(guild_id, "loop-advance-tail")
+            .await
+            .expect("tail track should queue");
+        let current = runtime.played()[0].clone();
+        let release_next = runtime.block_play("loop-advance-next");
+
+        let advancing = playback.clone();
+        let advance_task = tokio::spawn(async move {
+            advancing
+                .advance(
+                    guild_id,
+                    current.session_id,
+                    current.playback_id,
+                    TrackEndReason::Completed,
+                )
+                .await;
+        });
+        runtime.wait_for_attempt_count(2).await;
+        assert_eq!(playback.toggle_loop(guild_id).await, Some(true));
+        assert_eq!(playback.skip(guild_id).await, Some(true));
+        release_next.send(()).ok();
+
+        runtime.wait_for_play_count(3).await;
+        advance_task.await.unwrap();
+        assert_eq!(runtime.played()[2].key, "loop-advance-tail");
+        assert_eq!(
+            playback
+                .now_playing_snapshot(guild_id)
+                .await
+                .unwrap()
+                .metadata
+                .title
+                .as_ref(),
+            "loop-advance-tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_during_a_pending_loop_replay_advances_the_queue() {
+        let guild_id = GuildKey::new(74);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        media.resolve_with(
+            "loop-replay-current",
+            Ok(track_request("loop-replay-current")),
+        );
+        media.resolve_with("loop-replay-next", Ok(track_request("loop-replay-next")));
+        playback
+            .enqueue_impl(guild_id, "loop-replay-current")
+            .await
+            .expect("current track should start");
+        assert_eq!(playback.toggle_loop(guild_id).await, Some(true));
+        playback
+            .enqueue_impl(guild_id, "loop-replay-next")
+            .await
+            .expect("next track should queue");
+        let current = runtime.played()[0].clone();
+        let release_replay = runtime.block_play("loop-replay-current");
+
+        let advancing = playback.clone();
+        let advance_task = tokio::spawn(async move {
+            advancing
+                .advance(
+                    guild_id,
+                    current.session_id,
+                    current.playback_id,
+                    TrackEndReason::Completed,
+                )
+                .await;
+        });
+        runtime.wait_for_attempt_count(2).await;
+        assert_eq!(playback.skip(guild_id).await, Some(true));
+        release_replay.send(()).ok();
+
+        runtime.wait_for_play_count(2).await;
+        advance_task.await.unwrap();
+        assert_eq!(runtime.played()[1].key, "loop-replay-next");
+    }
+
+    #[tokio::test]
+    async fn flush_starts_existing_queue_before_a_ready_enqueue_after_failed_start() {
+        let guild_id = GuildKey::new(75);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media, runtime.clone());
+        let session = playback.get_or_create_session(guild_id);
+        {
+            let mut state = session.playback.lock();
+            state.logical.enqueue(track_request("failed-a"));
+            state.logical.enqueue(track_request("queued-b"));
+            state.logical.enqueue(track_request("queued-c"));
+            state.logical.clear_current();
+            state.pending_enqueues.insert(
+                0,
+                PendingEnqueue {
+                    outcome: Some(Ok(track_request("late-d"))),
+                    completion: None,
+                },
+            );
+            state.next_enqueue_seq = 1;
+        }
+
+        playback
+            .flush_ready_prefix(guild_id, &session, session.id)
+            .await;
+
+        let played = runtime.played();
+        assert_eq!(played[0].key, "queued-b");
+        let preview = playback.queue_preview(guild_id, 8).unwrap();
+        assert_eq!(
+            preview.current().unwrap().metadata.title.as_ref(),
+            "queued-b"
+        );
+        assert_eq!(
+            preview
+                .upcoming()
+                .iter()
+                .map(|request| request.metadata.title.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["queued-c", "late-d"]
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_tracks_keep_order_when_a_later_enqueue_is_ready_after_failure() {
+        let guild_id = GuildKey::new(77);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        media.resolve_with("order-a", Ok(track_request("order-a")));
+        media.resolve_with("order-b", Ok(track_request("order-b")));
+        media.resolve_with("order-c", Ok(track_request("order-c")));
+        runtime.fail_play_for("order-a", TestRuntimeError::new("start failed"));
+        let release_a = runtime.block_play("order-a");
+
+        let starting_a = spawn_enqueue(playback.clone(), guild_id, "order-a".to_owned());
+        runtime.wait_for_attempt_count(1).await;
+        let queued_b = playback
+            .enqueue_impl(guild_id, "order-b")
+            .await
+            .expect("B should queue while A is starting");
+        let queued_c = playback
+            .enqueue_impl(guild_id, "order-c")
+            .await
+            .expect("C should queue while A is starting");
+        assert!(!queued_b.now_playing);
+        assert!(!queued_c.now_playing);
+
+        let release_d = media.block_resolve("order-d");
+        let enqueue_d = spawn_enqueue(playback.clone(), guild_id, "order-d".to_owned());
+        media.wait_for_resolve_count(4).await;
+        let session = playback.get_session(guild_id).expect("session exists");
+        let operation = session.operation.lock().await;
+        release_a.send(()).expect("blocked A receiver exists");
+        runtime.wait_for_play_failure_count(1).await;
+        release_d
+            .send(Ok(track_request("order-d")))
+            .expect("D resolve receiver exists");
+        drop(operation);
+
+        assert!(matches!(
+            starting_a.await.unwrap(),
+            Err(PlaybackError::Runtime(_))
+        ));
+        let queued_d = enqueue_d
+            .await
+            .unwrap()
+            .expect("D should queue after failure");
+        assert!(!queued_d.now_playing);
+        runtime.wait_for_play_count(1).await;
+        assert_eq!(runtime.played()[0].key, "order-b");
+        let preview = playback.queue_preview(guild_id, 8).unwrap();
+        assert_eq!(
+            preview.current().unwrap().metadata.title.as_ref(),
+            "order-b"
+        );
+        assert_eq!(
+            preview
+                .upcoming()
+                .iter()
+                .map(|request| request.metadata.title.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["order-c", "order-d"]
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_failure_disables_loop_and_starts_the_existing_queue() {
+        let guild_id = GuildKey::new(76);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        let release_start = runtime.block_play("loop-failed-start");
+        media.resolve_with("loop-failed-start", Ok(track_request("loop-failed-start")));
+        media.resolve_with("loop-failed-next", Ok(track_request("loop-failed-next")));
+        runtime.fail_play_for("loop-failed-start", TestRuntimeError::new("403"));
+
+        let queued_playback = playback.clone();
+        let starting = tokio::spawn(async move {
+            queued_playback
+                .enqueue_impl(guild_id, "loop-failed-start")
+                .await
+        });
+        runtime.wait_for_attempt_count(1).await;
+        let queued = playback
+            .enqueue_impl(guild_id, "loop-failed-next")
+            .await
+            .expect("next track should queue during start");
+        assert!(!queued.now_playing);
+        assert_eq!(playback.toggle_loop(guild_id).await, Some(true));
+        release_start
+            .send(())
+            .expect("blocked start receiver exists");
+
+        assert!(matches!(
+            starting.await.unwrap(),
+            Err(PlaybackError::Runtime(_))
+        ));
+        runtime.wait_for_play_count(1).await;
+        assert_eq!(runtime.played()[0].key, "loop-failed-next");
+        let snapshot = playback.restart_snapshot(guild_id).await.unwrap();
+        assert!(!snapshot.looping);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_cancels_a_retry_wait_and_expires_the_session() {
+        let guild_id = GuildKey::new(66);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+
+        let initial = track_request("disconnect-during-retry");
+        media.resolve_with("disconnect-during-retry", Ok(initial.clone()));
+        media.fresh_with(
+            "disconnect-during-retry",
+            Ok(track_request_with_fresh_source(&initial, 1)),
+        );
+        media.fresh_with(
+            "disconnect-during-retry",
+            Ok(track_request_with_fresh_source(&initial, 2)),
+        );
+        runtime.fail_play_for(
+            "disconnect-during-retry",
+            TestRuntimeError::retryable("403 first"),
+        );
+        runtime.fail_play_for(
+            "disconnect-during-retry",
+            TestRuntimeError::retryable("403 second"),
+        );
+
+        let queued_playback = playback.clone();
+        let task = tokio::spawn(async move {
+            queued_playback
+                .enqueue_impl(guild_id, "disconnect-during-retry")
+                .await
+        });
+        yield_until_attempt_count(&runtime, 2).await;
+        playback.disconnect_guild(guild_id).await;
+
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(PlaybackError::SessionExpired)
+        ));
+        assert_eq!(runtime.attempted_sources().len(), 2);
+        assert_eq!(media.fresh_call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bot_shutdown_cancels_a_retry_wait() {
+        let guild_id = GuildKey::new(68);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+
+        let initial = track_request("shutdown-during-retry");
+        media.resolve_with("shutdown-during-retry", Ok(initial.clone()));
+        media.resolve_with("shutdown-queued", Ok(track_request("shutdown-queued")));
+        media.fresh_with(
+            "shutdown-during-retry",
+            Ok(track_request_with_fresh_source(&initial, 1)),
+        );
+        runtime.fail_play_for(
+            "shutdown-during-retry",
+            TestRuntimeError::retryable("403 first"),
+        );
+        runtime.fail_play_for(
+            "shutdown-during-retry",
+            TestRuntimeError::retryable("403 second"),
+        );
+
+        let queued_playback = playback.clone();
+        let task = tokio::spawn(async move {
+            queued_playback
+                .enqueue_impl(guild_id, "shutdown-during-retry")
+                .await
+        });
+        yield_until_attempt_count(&runtime, 2).await;
+        yield_until_fresh_count(&media, 1).await;
+        let queued = playback
+            .enqueue_impl(guild_id, "shutdown-queued")
+            .await
+            .expect("queued track should remain available for restart");
+        assert!(!queued.now_playing);
+        assert_eq!(playback.toggle_loop(guild_id).await, Some(true));
+        playback.shutdown();
+
+        assert!(matches!(task.await.unwrap(), Err(PlaybackError::Shutdown)));
+        assert_eq!(runtime.attempted_sources().len(), 2);
+        assert_eq!(media.fresh_call_count(), 1);
+        let snapshot = playback
+            .restart_snapshot(guild_id)
+            .await
+            .expect("shutdown should preserve restart state");
+        assert_eq!(snapshot.current_source_url, initial.source_url.as_ref());
+        assert_eq!(
+            snapshot.queued_source_urls,
+            vec![track_request("shutdown-queued").source_url.to_string()]
+        );
+        assert!(snapshot.looping);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_advance_retry_preserves_current_queue_and_loop() {
+        let guild_id = GuildKey::new(69);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+        let current = track_request("shutdown-current");
+        let next = track_request("shutdown-next");
+        let tail = track_request("shutdown-tail");
+        media.resolve_with("shutdown-current", Ok(current.clone()));
+        media.resolve_with("shutdown-next", Ok(next.clone()));
+        media.resolve_with("shutdown-tail", Ok(tail.clone()));
+        media.fresh_with(
+            "shutdown-next",
+            Ok(track_request_with_fresh_source(&next, 1)),
+        );
+        runtime.fail_play_for("shutdown-next", TestRuntimeError::retryable("403 first"));
+        runtime.fail_play_for("shutdown-next", TestRuntimeError::retryable("403 second"));
+
+        playback
+            .enqueue_impl(guild_id, "shutdown-current")
+            .await
+            .expect("current track should start");
+        playback
+            .enqueue_impl(guild_id, "shutdown-next")
+            .await
+            .expect("next track should queue");
+        playback
+            .enqueue_impl(guild_id, "shutdown-tail")
+            .await
+            .expect("tail track should queue");
+        let current_play = runtime.played()[0].clone();
+        let advancing = playback.clone();
+        let advance_task = tokio::spawn(async move {
+            advancing
+                .advance(
+                    guild_id,
+                    current_play.session_id,
+                    current_play.playback_id,
+                    TrackEndReason::Completed,
+                )
+                .await;
+        });
+
+        runtime.wait_for_attempt_count(3).await;
+        runtime.wait_for_play_failure_count(2).await;
+        yield_until_fresh_count(&media, 1).await;
+        assert_eq!(playback.toggle_loop(guild_id).await, Some(true));
+        playback.shutdown();
+        advance_task.await.unwrap();
+
+        let snapshot = playback
+            .restart_snapshot(guild_id)
+            .await
+            .expect("advance shutdown should preserve restart state");
+        assert_eq!(snapshot.current_source_url, next.source_url.as_ref());
+        assert_eq!(
+            snapshot.queued_source_urls,
+            vec![tail.source_url.to_string()]
+        );
+        assert!(snapshot.looping);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identical_fresh_sources_are_not_played_again_and_consume_an_attempt() {
+        let guild_id = GuildKey::new(67);
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone());
+
+        let initial = track_request("duplicate-fresh");
+        media.resolve_with("duplicate-fresh", Ok(initial.clone()));
+        media.fresh_with("duplicate-fresh", Ok(initial.clone()));
+        media.fresh_with(
+            "duplicate-fresh",
+            Ok(track_request_with_fresh_source(&initial, 2)),
+        );
+        runtime.fail_play_for("duplicate-fresh", TestRuntimeError::retryable("403 first"));
+
+        let task =
+            tokio::spawn(async move { playback.enqueue_impl(guild_id, "duplicate-fresh").await });
+        yield_until_attempt_count(&runtime, 1).await;
+        yield_until_fresh_count(&media, 1).await;
+        assert_eq!(media.fresh_call_count(), 1);
+        assert_eq!(runtime.attempted_sources().len(), 1);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        yield_until_attempt_count(&runtime, 2).await;
+
+        let outcome = task.await.unwrap().expect("new source should play");
+        assert!(outcome.now_playing);
+        assert_eq!(runtime.attempted_sources().len(), 2);
+        assert_ne!(
+            runtime.attempted_sources()[0],
+            runtime.attempted_sources()[1]
+        );
+        assert_eq!(media.fresh_call_count(), 2);
     }
 
     #[tokio::test]
