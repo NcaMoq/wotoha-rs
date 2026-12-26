@@ -16,6 +16,10 @@ You can also attach an audio or video file with `/play file:` or choose **Apps â
 
 Each server has one player panel for the current track and queue, with playback controls below. Supported media sources can change as provider interfaces change.
 
+YouTube, X, and SoundCloud track URLs are resolved through the Bot's bundled
+yt-dlp backend. X posts use the first playable video, and SoundCloud sets use
+their first track.
+
 ## Development
 
 - [Local setup](docs/development.md)

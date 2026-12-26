@@ -115,15 +115,14 @@ impl Drop for InflightLease<'_> {
 
 impl MediaResolver {
     pub fn new() -> Result<Self, ResolveError> {
-        let x_provider = Arc::new(XProvider::default());
         let providers: Vec<Arc<dyn MediaProvider>> = vec![
             Arc::new(YouTubeProvider),
-            Arc::new(SoundCloudProvider::default()),
+            Arc::new(SoundCloudProvider),
             Arc::new(BandcampProvider),
             Arc::new(NiconicoProvider),
             Arc::new(VimeoProvider),
             Arc::new(TwitchProvider),
-            x_provider,
+            Arc::new(XProvider),
             Arc::new(DiscordAttachmentProvider),
         ];
         let providers_by_id = providers
@@ -597,8 +596,12 @@ pub enum ResolveError {
     AttachmentUnavailable,
     #[error("Discord attachment is not a supported audio or video file")]
     UnsupportedAttachment,
-    #[error("YouTube extraction failed: {0}")]
-    YouTube(#[source] crate::providers::youtube_ytdlp::YtDlpError),
+    #[error("{provider} extraction failed: {source}")]
+    YtDlp {
+        provider: &'static str,
+        #[source]
+        source: crate::providers::yt_dlp::YtDlpError,
+    },
 }
 
 #[async_trait]
@@ -622,7 +625,7 @@ impl MediaBackend for MediaResolver {
 
     fn playback_failure_kind(&self, error: &Self::Error) -> Option<PlaybackFailureKind> {
         match error {
-            ResolveError::YouTube(error) => error.playback_failure_kind(),
+            ResolveError::YtDlp { source, .. } => source.playback_failure_kind(),
             ResolveError::AttachmentUnavailable => Some(PlaybackFailureKind::AttachmentUnavailable),
             ResolveError::UnsupportedAttachment => Some(PlaybackFailureKind::UnsupportedAttachment),
             _ => None,

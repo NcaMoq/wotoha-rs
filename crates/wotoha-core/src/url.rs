@@ -371,6 +371,10 @@ mod tests {
             "soundcloud",
             "https://cf-media.sndcdn.com/audio/segment.m4s",
         ));
+        assert!(is_allowed_prepared_url(
+            "x",
+            "https://video.twimg.com/ext_tw_video/123/pu/pl/audio.m3u8?tag=12",
+        ));
         assert!(!is_allowed_prepared_url(
             "youtube",
             "https://example.com/videoplayback",
