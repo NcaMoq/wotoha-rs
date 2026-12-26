@@ -252,6 +252,10 @@ fn reply_title(request: &TrackRequest) -> String {
     escape_markdown(&display_text(&request.metadata.title, 120))
 }
 
+fn queue_addition_reply(title: &str) -> String {
+    format!("「{title}」をキューに追加しました")
+}
+
 fn update_restart_embed() -> CreateEmbed {
     CreateEmbed::new()
         .title(UPDATE_NOTICE_TITLE)
@@ -588,12 +592,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 queue
                     .upcoming()
                     .iter()
-                    .position(|track| track.request_id == play.request.request_id)
-                    .map(|index| LatestAddition {
+                    .any(|track| track.request_id == play.request.request_id)
+                    .then(|| LatestAddition {
                         request_id: play.request.request_id,
                         requested_by: play.requested_by,
                         title: play.request.metadata.title.to_string(),
-                        position: index + 1,
                     })
             })
         };
@@ -601,11 +604,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let reply = if now_playing {
             format!("「{}」を再生中です", reply_title(play.request))
         } else {
-            let position = self.queue_position(guild_key, play.request.request_id);
-            format!(
-                "「{}」をキューに追加しました（{position}番目）",
-                reply_title(play.request)
-            )
+            queue_addition_reply(&reply_title(play.request))
         };
 
         if let Some(mut current_panel) = existing_panel {
@@ -767,24 +766,6 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         }
         self.control.notify_state_update(guild_key);
         Ok(())
-    }
-
-    fn queue_position(
-        &self,
-        guild_key: GuildKey,
-        request_id: wotoha_core::TrackRequestId,
-    ) -> usize {
-        self.control
-            .queue_preview(guild_key, usize::MAX)
-            .and_then(|queue| {
-                queue
-                    .upcoming()
-                    .iter()
-                    .position(|track| track.request_id == request_id)
-                    .map(|index| index + 1)
-                    .or_else(|| (queue.total_queued() > 0).then_some(queue.total_queued()))
-            })
-            .unwrap_or(1)
     }
 
     fn panel_requesters(
@@ -2472,9 +2453,9 @@ mod tests {
     use super::{
         BOT_BASE_NICKNAME, BUILD_VERSION, DISCORD_NICKNAME_MAX_CHARS, EMBED_FIELD_LIMIT,
         ModeNicknameState, PanelFinalizationDecision, component_action, deferred_play_response,
-        matches_play_option, panel_finalization_decision, play_command, queue_lines,
-        render_mode_nickname, reply_title, should_send_version_activity, truncate_embed_text,
-        version_activity,
+        matches_play_option, panel_finalization_decision, play_command, queue_addition_reply,
+        queue_lines, render_mode_nickname, reply_title, should_send_version_activity,
+        truncate_embed_text, version_activity,
     };
     use serenity::all::{ActivityType, MessageFlags};
     use wotoha_control::ComponentAction;
@@ -2553,6 +2534,13 @@ mod tests {
         let title = reply_title(&track("*".repeat(140), 0));
         assert!(title.starts_with("\\*"));
         assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn queued_play_reply_has_no_position() {
+        let reply = queue_addition_reply("Title");
+        assert_eq!(reply, "「Title」をキューに追加しました");
+        assert!(!reply.contains("番目"));
     }
 
     #[test]

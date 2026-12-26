@@ -30,7 +30,6 @@ pub(crate) struct LatestAddition {
     pub request_id: TrackRequestId,
     pub requested_by: UserKey,
     pub title: String,
-    pub position: usize,
 }
 
 pub(crate) fn live_latest_addition(
@@ -42,14 +41,11 @@ pub(crate) fn live_latest_addition(
     if addition.request_id == current_request_id {
         return None;
     }
-    let position = queue?
+    queue?
         .upcoming()
         .iter()
-        .position(|track| track.request_id == addition.request_id)?
-        + 1;
-    let mut addition = addition.clone();
-    addition.position = position;
-    Some(addition)
+        .any(|track| track.request_id == addition.request_id)
+        .then(|| addition.clone())
 }
 
 #[derive(Clone, Debug)]
@@ -318,7 +314,7 @@ pub(crate) fn render_player_panel(view: &PlayerPanelView<'_>) -> Vec<CreateCompo
     }
 
     last_resort_panel_components(
-        view.queue.map_or(0, QueuePreview::total_queued),
+        view.queue.is_none_or(|queue| queue.total_queued() == 0),
         view.looping,
         view.shuffle,
         view.automix,
@@ -326,15 +322,15 @@ pub(crate) fn render_player_panel(view: &PlayerPanelView<'_>) -> Vec<CreateCompo
 }
 
 fn last_resort_panel_components(
-    queue_total: usize,
+    queue_empty: bool,
     looping: bool,
     shuffle: bool,
     automix: bool,
 ) -> Vec<CreateComponentV2> {
-    let queue = if queue_total == 0 {
-        "次に再生（全0曲）\nキューは空です".to_owned()
+    let queue = if queue_empty {
+        "次に再生\nキューは空です".to_owned()
     } else {
-        format!("次に再生（全{queue_total}曲）")
+        "次に再生".to_owned()
     };
     vec![CreateComponentV2::container_with_accent(
         vec![
@@ -473,8 +469,7 @@ fn queue_text(
     queue: Option<&QueuePreview>,
     requesters: &HashMap<TrackRequestId, UserKey>,
 ) -> String {
-    let total = queue.map_or(0, QueuePreview::total_queued);
-    let heading = format!("次に再生（全{total}曲）");
+    let heading = "次に再生";
     let Some(queue) = queue.filter(|queue| queue.total_queued() > 0) else {
         return format!("{heading}\nキューは空です");
     };
@@ -506,9 +501,8 @@ fn latest_addition_text(addition: Option<&LatestAddition>) -> Option<String> {
     }
     let title = escape_markdown(&title);
     Some(format!(
-        "-# ＋ {title} を <@{}> が追加（{}番目）",
+        "-# ＋ {title} を <@{}> が追加",
         addition.requested_by.get(),
-        addition.position,
     ))
 }
 
@@ -875,13 +869,29 @@ mod tests {
         })
     }
 
+    fn assert_no_removed_queue_counts(payload: &str) {
+        assert!(!payload.contains("番目"));
+        let has_total = payload.split('全').skip(1).any(|part| {
+            let digit_count = part
+                .chars()
+                .take_while(|character| character.is_ascii_digit())
+                .count();
+            digit_count > 0 && part.chars().nth(digit_count) == Some('曲')
+        });
+        assert!(
+            !has_total,
+            "found a queue total in rendered panel: {payload}"
+        );
+    }
+
     #[test]
     fn renders_empty_queue_and_timeline_parts_without_empty_separators() {
         let current = request("title", "artist", 0);
         let state = GuildPlayerState::default();
         let output = view(&state, current.clone(), 5);
-        assert!(output.contains("次に再生（全0曲）\\nキューは空です"));
+        assert!(output.contains("次に再生\\nキューは空です"));
         assert!(output.contains("03:33 ・ <t:1800000000:R> ・ <@123>"));
+        assert_no_removed_queue_counts(&output);
 
         let snapshot = NowPlayingSnapshot {
             playback_id: PlaybackId::new(1),
@@ -904,18 +914,22 @@ mod tests {
         let payload = serde_json::to_string(&rendered).unwrap();
         assert!(payload.contains("キューは空です"));
         assert!(!payload.contains(" ・ "));
+        assert_no_removed_queue_counts(&payload);
     }
 
     #[test]
-    fn last_resort_panel_reports_the_actual_queue_total() {
-        let empty =
-            serde_json::to_string(&last_resort_panel_components(0, false, false, false)).unwrap();
+    fn last_resort_panel_reports_empty_state_without_counts() {
+        let empty = serde_json::to_string(&last_resort_panel_components(true, false, false, false))
+            .unwrap();
         let queued =
-            serde_json::to_string(&last_resort_panel_components(7, false, false, false)).unwrap();
+            serde_json::to_string(&last_resort_panel_components(false, false, false, false))
+                .unwrap();
 
-        assert!(empty.contains("次に再生（全0曲）\\nキューは空です"));
-        assert!(queued.contains("次に再生（全7曲）"));
+        assert!(empty.contains("次に再生\\nキューは空です"));
+        assert!(queued.contains("次に再生"));
         assert!(!queued.contains("キューは空です"));
+        assert_no_removed_queue_counts(&empty);
+        assert_no_removed_queue_counts(&queued);
     }
 
     #[test]
@@ -943,7 +957,6 @@ mod tests {
                 request_id: last.unwrap(),
                 requested_by: UserKey::new(456),
                 title: format!("queued {count}"),
-                position: count,
             };
             let payload = serde_json::to_string(&render_player_panel(&PlayerPanelView {
                 now_playing: &now_playing,
@@ -956,9 +969,9 @@ mod tests {
                 automix: false,
             }))
             .unwrap();
-            assert!(payload.contains(&format!("全{count}曲")));
             assert!(payload.contains(&format!("queued {count}")));
-            assert!(payload.contains(&format!("を <@456> が追加（{count}番目）")));
+            assert!(payload.contains("を <@456> が追加"));
+            assert_no_removed_queue_counts(&payload);
         }
     }
 
@@ -970,7 +983,6 @@ mod tests {
             request_id: addition_request.request_id,
             requested_by: UserKey::new(456),
             title: "queued".to_owned(),
-            position: 1,
         };
         let mut state = GuildPlayerState::default();
         state.enqueue(current.clone());
@@ -1034,10 +1046,10 @@ mod tests {
                 automix: true,
             }))
             .unwrap();
-            assert!(payload.contains(&format!("全{count}曲")));
             assert!(payload.contains(&format!("…ほか{}曲", count - 5)));
             assert!(payload.contains("queued 5"));
             assert!(!payload.contains("queued 6\\n"));
+            assert_no_removed_queue_counts(&payload);
         }
     }
 
@@ -1137,7 +1149,6 @@ mod tests {
             request_id: request("current", "artist", 0).request_id,
             requested_by: UserKey::new(123),
             title: "  \n  ".to_owned(),
-            position: 1,
         };
 
         assert_eq!(queue_track_line(1, &metadata, None), "1.");
