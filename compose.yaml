@@ -1,6 +1,6 @@
 services:
   wotoha:
-    image: ${WOTOHA_IMAGE_REF:-ghcr.io/ncamoq/wotoha-rs:${WOTOHA_IMAGE_TAG:?set WOTOHA_IMAGE_REF or WOTOHA_IMAGE_TAG}}
+    image: ${WOTOHA_IMAGE_REF:-ghcr.io/ncamoq/wotoha-rs:${WOTOHA_IMAGE_TAG:-set-WOTOHA_IMAGE_REF-or-WOTOHA_IMAGE_TAG}}
     restart: unless-stopped
     env_file:
       - path: ./runtime.env

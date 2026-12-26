@@ -45,8 +45,10 @@ if [[ -f "$DATA_DIR/tools/yt-dlp" ]]; then
 fi
 
 if command -v setpriv >/dev/null 2>&1; then
-  setpriv --reuid=10001 --regid=10001 --init-groups -- \
-    sh -c 'probe="$1/.wotoha-write-probe"; : > "$probe"; rm -f -- "$probe"' sh "$DATA_DIR" \
+  (
+    cd -- "$DATA_DIR" && setpriv --reuid=10001 --regid=10001 --clear-groups -- \
+      sh -c 'probe=.wotoha-write-probe; trap '\''rm -f -- "$probe"'\'' EXIT; : > "$probe"'
+  ) \
     || fail 'UID 10001 cannot write the prepared persistent directory'
 else
   printf 'WARNING: setpriv is unavailable; verify UID 10001 with the container self-check before starting Compose.\n' >&2
