@@ -71,6 +71,8 @@ pub enum PreparedRangeMode {
     #[default]
     Header,
     QueryParam,
+    /// Header ranges on a source that must also support seeking.
+    SeekableHeader,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

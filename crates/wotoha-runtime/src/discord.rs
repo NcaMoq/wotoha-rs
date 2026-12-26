@@ -278,6 +278,12 @@ fn playback_failure_message(kind: Option<PlaybackFailureKind>) -> &'static str {
             "この動画は認証が必要なため、現在の設定では再生できません。"
         }
         Some(PlaybackFailureKind::AccessRestricted) => "この動画は現在の環境から再生できません。",
+        Some(PlaybackFailureKind::AttachmentUnavailable) => {
+            "ファイルのリンクの有効期限が切れたか、ファイルが削除されています。もう一度アップロードしてください。"
+        }
+        Some(PlaybackFailureKind::UnsupportedAttachment) => {
+            "このファイルは再生できません。音声または動画のファイルを選んでください。"
+        }
         Some(PlaybackFailureKind::TemporarySource) | None => {
             "音声の取得に失敗しました。しばらくしてから再試行してください。"
         }

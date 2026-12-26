@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod attachment;
 pub mod audio_analysis;
 pub mod automix;
 pub mod beat_analysis;

@@ -1,4 +1,5 @@
 mod bandcamp;
+mod discord;
 mod niconico;
 mod soundcloud;
 mod twitch;
@@ -8,6 +9,7 @@ mod youtube;
 pub(crate) mod youtube_ytdlp;
 
 pub use bandcamp::BandcampProvider;
+pub use discord::DiscordAttachmentProvider;
 pub use niconico::NiconicoProvider;
 pub use soundcloud::SoundCloudProvider;
 pub use twitch::TwitchProvider;

@@ -12,6 +12,7 @@ mod niconico_hls;
 mod player_panel;
 mod ranged_http;
 mod reconnect;
+mod seekable_http;
 mod songbird;
 mod stream_error;
 mod tempo_stretch;

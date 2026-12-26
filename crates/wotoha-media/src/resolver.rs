@@ -17,7 +17,7 @@ use wotoha_contracts::{MediaBackend, PlaybackFailureKind};
 use wotoha_core::{
     PreparedSource, TrackRequest,
     url::{
-        is_allowed_prepared_url, is_allowed_runtime_redirect_url, is_allowed_track_url,
+        is_allowed_prepared_url, is_allowed_runtime_redirect_url, is_allowed_source_url,
         summarize_url_for_logs,
     },
 };
@@ -25,8 +25,8 @@ use wotoha_core::{
 use crate::{
     provider::MediaProvider,
     providers::{
-        BandcampProvider, NiconicoProvider, SoundCloudProvider, TwitchProvider, VimeoProvider,
-        XProvider, YouTubeProvider,
+        BandcampProvider, DiscordAttachmentProvider, NiconicoProvider, SoundCloudProvider,
+        TwitchProvider, VimeoProvider, XProvider, YouTubeProvider,
     },
 };
 
@@ -123,6 +123,7 @@ impl MediaResolver {
             Arc::new(VimeoProvider),
             Arc::new(TwitchProvider),
             x_provider,
+            Arc::new(DiscordAttachmentProvider),
         ];
         let providers_by_id = providers
             .iter()
@@ -180,7 +181,7 @@ impl MediaResolver {
     }
 
     pub async fn resolve(&self, source_url: &str) -> Result<TrackRequest, ResolveError> {
-        if !is_allowed_track_url(source_url) {
+        if !is_allowed_source_url(source_url) {
             return Err(ResolveError::UnsupportedSource(source_url.to_owned()));
         }
 
@@ -219,7 +220,7 @@ impl MediaResolver {
     /// for ordinary playback.  The new request is still stored so subsequent normal callers can
     /// use it.
     pub async fn resolve_fresh(&self, source_url: &str) -> Result<TrackRequest, ResolveError> {
-        if !is_allowed_track_url(source_url) {
+        if !is_allowed_source_url(source_url) {
             return Err(ResolveError::UnsupportedSource(source_url.to_owned()));
         }
 
@@ -583,6 +584,10 @@ pub enum ResolveError {
     InvalidHeaderValue(String),
     #[error("unsafe playback target for provider {provider_id}: {url}")]
     UnsafePlaybackTarget { provider_id: String, url: String },
+    #[error("Discord attachment link expired or the file was removed")]
+    AttachmentUnavailable,
+    #[error("Discord attachment is not a supported audio or video file")]
+    UnsupportedAttachment,
     #[error("YouTube extraction failed: {0}")]
     YouTube(#[source] crate::providers::youtube_ytdlp::YtDlpError),
 }
@@ -609,6 +614,8 @@ impl MediaBackend for MediaResolver {
     fn playback_failure_kind(&self, error: &Self::Error) -> Option<PlaybackFailureKind> {
         match error {
             ResolveError::YouTube(error) => error.playback_failure_kind(),
+            ResolveError::AttachmentUnavailable => Some(PlaybackFailureKind::AttachmentUnavailable),
+            ResolveError::UnsupportedAttachment => Some(PlaybackFailureKind::UnsupportedAttachment),
             _ => None,
         }
     }

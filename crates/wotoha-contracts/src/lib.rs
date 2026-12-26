@@ -105,6 +105,9 @@ pub enum PlaybackFailureKind {
     AgeVerificationRequired,
     AuthenticationRequired,
     AccessRestricted,
+    /// The signed link expired or the file was deleted.
+    AttachmentUnavailable,
+    UnsupportedAttachment,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
