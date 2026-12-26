@@ -165,12 +165,14 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let state_updates = playback.subscribe_state_updates();
     let mode_nickname_updates = state_updates.resubscribe();
+    let player_panel_updates = state_updates.resubscribe();
     let playback = ConfiguredPlayback::new(playback, config.playback.clone());
     let control = ControlService::new(playback);
     let handler = DiscordGateway::new_with_state_updates(
         control.clone(),
         playback_runtime,
         mode_nickname_updates,
+        player_panel_updates,
     );
     let shutdown_handler = handler.clone();
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
@@ -1353,6 +1355,7 @@ mod tests {
             provider_id: Arc::from("youtube"),
             metadata: request.metadata,
             position: Some(Duration::from_secs(7)),
+            expected_end_unix_seconds: Some(1_800_000_000),
         };
         *inner.now_playing.lock().unwrap() = Some(expected.clone());
         let playback = ConfiguredPlayback::new(inner, playback_config(8, 1));

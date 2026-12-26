@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -11,13 +11,11 @@ use dashmap::DashMap;
 use futures::future::join_all;
 use serenity::{
     all::{
-        ActivityData, ButtonStyle, ChannelId, Colour, Command, CommandInteraction,
-        CommandOptionType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
-        CreateButton, CreateCommand, CreateCommandOption, CreateComponentV2, CreateEmbed,
-        CreateInteractionResponse, CreateInteractionResponseFollowup,
-        CreateInteractionResponseMessage, CreateSectionAccessory, EditInteractionResponse,
-        EditMessage, EmojiId, Guild, Interaction, MessageFlags, MessageId, ReactionType, Ready,
-        UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
+        ActivityData, ChannelId, Colour, Command, CommandInteraction, CommandOptionType,
+        ComponentInteraction, Context, CreateAllowedMentions, CreateCommand, CreateCommandOption,
+        CreateEmbed, CreateInteractionResponse, CreateInteractionResponseFollowup,
+        CreateInteractionResponseMessage, EditInteractionResponse, Guild, Interaction,
+        MessageFlags, Ready, UnavailableGuild, VoiceServerUpdateEvent, VoiceState,
     },
     async_trait,
     builder::CreateMessage,
@@ -30,41 +28,49 @@ use songbird::{SerenityInit, Songbird};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 use wotoha_contracts::{
-    ChannelKey, GuildKey, PlaybackFailureKind, PlaybackId, PlaybackService, UserKey,
-    VoiceActionAccess, VoiceGatewayEvent, VoiceGatewayRuntime, VoiceGatewayServerUpdate,
-    VoiceGatewayStateUpdate, VoicePeerSnapshot, VoiceUpdateDecision,
+    ChannelKey, GuildKey, PlaybackFailureKind, PlaybackService, UserKey, VoiceActionAccess,
+    VoiceGatewayEvent, VoiceGatewayRuntime, VoiceGatewayServerUpdate, VoiceGatewayStateUpdate,
+    VoicePeerSnapshot, VoiceUpdateDecision,
 };
 use wotoha_control::{ComponentAction, ComponentOutcome, ControlService};
 use wotoha_core::{
-    QueuePreview, TrackMetadata, TrackRequest, TrackRequestId,
+    QueuePreview, TrackRequest,
     debug::{append_debug_log, sanitize_log_message},
     operational_metrics,
     ui::{
-        AUTOMIX_EMOJI_ID, AUTOMIX_EMOJI_NAME, BUTTON_AUTOMIX, BUTTON_LOOP, BUTTON_QUEUE,
-        BUTTON_SHUFFLE, BUTTON_SKIP, COLOR_ERROR, COLOR_INFO, INVITE_BUTTON_LABEL, LOOP_EMOJI_ID,
-        LOOP_EMOJI_NAME, MSG_ALLOWED_URL_ONLY, MSG_JOIN_ACTIVE_VOICE, MSG_JOIN_VOICE_FIRST,
+        BUTTON_AUTOMIX, BUTTON_LOOP, BUTTON_QUEUE, BUTTON_SHUFFLE, BUTTON_SKIP, COLOR_ERROR,
+        COLOR_INFO, MSG_ALLOWED_URL_ONLY, MSG_JOIN_ACTIVE_VOICE, MSG_JOIN_VOICE_FIRST,
         MSG_NO_TRACK_PLAYING, MSG_PLAYING_IN_ANOTHER_VOICE, MSG_QUEUE_EMPTY,
         PLAY_COMMAND_DESCRIPTION, PLAY_COMMAND_NAME, PLAY_COMMAND_URL_MAX_LENGTH,
-        PLAY_COMMAND_URL_OPTION, SHUFFLE_EMOJI_ID, SHUFFLE_EMOJI_NAME, SKIP_EMOJI_ID,
-        SKIP_EMOJI_NAME,
+        PLAY_COMMAND_URL_OPTION,
     },
     url::summarize_url_for_logs,
 };
 
-use crate::{SongbirdRuntime, reconnect::ReconnectStore};
+use crate::{
+    SongbirdRuntime,
+    player_panel::{
+        LatestAddition, PanelEditDecision, PanelHttpFailureAction, PlayReplyVisibility,
+        PlayerPanelEntry, PlayerPanelRegistry, PlayerPanelView, display_text, edit_or_repost,
+        escape_markdown, live_latest_addition, panel_http_failure_action, play_reply_visibility,
+        player_panel_edit, player_panel_ended_edit, player_panel_message, publication_is_current,
+        render_player_panel, repost_failure_should_edit_old_panel, track_changed,
+    },
+    reconnect::{ReconnectStore, SavedPlayerPanel},
+};
 
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const QUEUE_PREVIEW_LIMIT: usize = 10;
 const MAX_RESTART_NOTIFICATIONS: usize = 64;
 const RESTART_NOTIFICATION_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_RESTART_SNAPSHOTS: usize = 128;
-const PLAYER_PANEL_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
-const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_secs(30);
+const PLAYER_PANEL_DEBOUNCE: Duration = Duration::from_secs(1);
+const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_millis(1_500);
+const PLAYER_PANEL_END_FOLLOWUP_INTERVAL: Duration = Duration::from_secs(1);
+const PLAYER_PANEL_END_FOLLOWUP_LIMIT: usize = 15;
 const SILENT_PLAY_ACK: &str = "\u{200B}";
 const EMBED_FIELD_LIMIT: usize = 1024;
 const EMBED_TITLE_LIMIT: usize = 180;
-const WOTOHA_INVITE_URL: &str =
-    "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
 const UPDATE_NOTICE_TITLE: &str = "アップデートのお知らせ";
 const UPDATE_NOTICE_DESCRIPTION: &str =
     "最新版へのアップデートのため、まもなく再起動します。再生中の音声は一時的に停止します。";
@@ -80,11 +86,45 @@ const BUILD_VERSION: &str = match option_env!("WOTOHA_BUILD_VERSION") {
 
 fn version_activity(guild_count: usize) -> ActivityData {
     let version = BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION);
-    ActivityData::custom(format!("v{version} | in {guild_count} servers"))
+    ActivityData::playing(format!("v{version} | in {guild_count} servers"))
 }
 
-fn update_version_activity(ctx: &Context) {
-    ctx.set_activity(Some(version_activity(ctx.cache.guilds().len())));
+fn should_send_version_activity(
+    previous_count: Option<usize>,
+    new_count: usize,
+    on_ready: bool,
+) -> bool {
+    on_ready || previous_count != Some(new_count)
+}
+
+fn update_version_activity(ctx: &Context, startup: &StartupState, on_ready: bool) {
+    let guild_count = ctx.cache.guilds().len();
+    if on_ready {
+        startup
+            .last_status_guild_count
+            .store(guild_count, Ordering::Release);
+    } else {
+        let mut previous = startup.last_status_guild_count.load(Ordering::Acquire);
+        loop {
+            if !should_send_version_activity(
+                (previous != usize::MAX).then_some(previous),
+                guild_count,
+                false,
+            ) {
+                return;
+            }
+            match startup.last_status_guild_count.compare_exchange_weak(
+                previous,
+                guild_count,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => previous = actual,
+            }
+        }
+    }
+    ctx.set_activity(Some(version_activity(guild_count)));
 }
 
 pub fn recommended_cache_settings() -> CacheSettings {
@@ -101,14 +141,13 @@ pub struct DiscordGateway<P: PlaybackService, R: VoiceGatewayRuntime> {
     runtime: R,
     startup: Arc<StartupState>,
     notification_channels: Arc<DashMap<GuildKey, ChannelId>>,
-    player_panels: Arc<DashMap<GuildKey, GuildPlayerPanels>>,
-    player_panel_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
-    player_panel_skip_pending: Arc<DashMap<GuildKey, PlaybackId>>,
+    player_panels: Arc<PlayerPanelRegistry>,
     active_voice_channels: Arc<DashMap<GuildKey, ChannelKey>>,
     voice_operation_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
     mode_nickname_states: Arc<DashMap<GuildKey, ModeNicknameState>>,
     mode_nickname_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
     mode_nickname_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
+    player_panel_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
     reconnect_store: ReconnectStore,
 }
 
@@ -119,163 +158,156 @@ struct ModeNicknameState {
     automix: bool,
 }
 
-#[derive(Clone)]
-struct PlayerPanelState {
-    channel_id: ChannelId,
-    message_id: MessageId,
-    request_id: TrackRequestId,
-    playback_id: Option<PlaybackId>,
-    requester: UserKey,
-    last_payload: Arc<tokio::sync::Mutex<String>>,
-}
-
-struct PlayerCardSendTiming {
-    guild_id: u64,
-    request_id: u64,
-    card_kind: &'static str,
-    started: Instant,
-    completed: bool,
-}
-
-impl PlayerCardSendTiming {
-    fn start(guild_id: GuildKey, request_id: TrackRequestId, card_kind: &'static str) -> Self {
-        info!(
-            guild_id = guild_id.get(),
-            request_id = request_id.get(),
-            card_kind,
-            phase = "discord_send_started",
-            "publishing player card"
-        );
-        Self {
-            guild_id: guild_id.get(),
-            request_id: request_id.get(),
-            card_kind,
-            started: Instant::now(),
-            completed: false,
-        }
-    }
-
-    fn finish(mut self, outcome: &'static str) -> u64 {
-        let elapsed_ms = self.started.elapsed().as_millis() as u64;
-        self.completed = true;
-        info!(
-            guild_id = self.guild_id,
-            request_id = self.request_id,
-            card_kind = self.card_kind,
-            outcome,
-            discord_send_ms = elapsed_ms,
-            "player card Discord request finished"
-        );
-        elapsed_ms
-    }
-}
-
-impl Drop for PlayerCardSendTiming {
-    fn drop(&mut self) {
-        if !self.completed {
-            warn!(
-                guild_id = self.guild_id,
-                request_id = self.request_id,
-                card_kind = self.card_kind,
-                outcome = "cancelled",
-                discord_send_ms = self.started.elapsed().as_millis() as u64,
-                "player card Discord request was cancelled while pending"
-            );
-        }
-    }
-}
-
-#[derive(Clone)]
-struct GuildPlayerPanels {
-    by_request_id: HashMap<TrackRequestId, PlayerPanelState>,
-    update_generation: Arc<()>,
-}
-
-impl GuildPlayerPanels {
-    fn new() -> Self {
-        Self {
-            by_request_id: HashMap::new(),
-            update_generation: Arc::new(()),
-        }
-    }
-}
-
-fn player_panel_no_playback_grace_expired(since: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(since) >= PLAYER_PANEL_NO_PLAYBACK_GRACE
-}
-
-fn is_stale_player_panel_snapshot(
-    panel_playback_id: Option<PlaybackId>,
-    snapshot_playback_id: PlaybackId,
-) -> bool {
-    panel_playback_id.is_some_and(|panel_id| snapshot_playback_id < panel_id)
-}
-
-fn is_skipped_playback_snapshot(
-    skipped_playback_id: Option<PlaybackId>,
-    snapshot_playback_id: PlaybackId,
-) -> bool {
-    skipped_playback_id == Some(snapshot_playback_id)
-}
-
-fn player_panel_for_request(
-    panels: &GuildPlayerPanels,
-    request_id: TrackRequestId,
-) -> Option<PlayerPanelState> {
-    panels.by_request_id.get(&request_id).cloned()
-}
-
-fn register_player_panel(panels: &mut GuildPlayerPanels, panel: PlayerPanelState) {
-    panels.by_request_id.insert(panel.request_id, panel);
-}
-
-fn retain_live_player_panels(
-    panels: &mut GuildPlayerPanels,
-    live_request_ids: &HashSet<TrackRequestId>,
-) {
-    panels
-        .by_request_id
-        .retain(|request_id, _| live_request_ids.contains(request_id));
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PlayerPanelUpdateResult {
-    Updated,
-    Unchanged,
-    NoPlayback,
-    RetryableFailure,
-    PermanentFailure(TrackRequestId),
-}
-
 #[derive(Default)]
 struct StartupState {
     boot_tasks_done: AtomicBool,
+    last_status_guild_count: AtomicUsize,
+    shutting_down: AtomicBool,
+}
+
+enum PanelRefreshResult {
+    Updated,
+    Unchanged,
+    NoPanel,
+    NoPlayback(u64),
+    Retryable { repost: bool, message_missing: bool },
+    Permanent(u64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PanelFinalizationDecision {
+    Skip,
+    Refresh,
+    Finalize,
+}
+
+fn panel_finalization_decision(
+    shutting_down: bool,
+    generation_matches: bool,
+    playback_active: bool,
+) -> PanelFinalizationDecision {
+    if shutting_down || !generation_matches {
+        PanelFinalizationDecision::Skip
+    } else if playback_active {
+        PanelFinalizationDecision::Refresh
+    } else {
+        PanelFinalizationDecision::Finalize
+    }
+}
+
+struct PlayPanelRequest<'a> {
+    request: &'a TrackRequest,
+    requested_by: UserKey,
+    public_defer: bool,
+    reported_now_playing: bool,
+}
+
+fn panel_request_failure(
+    error: &serenity::Error,
+    repost: bool,
+    message_missing: bool,
+    generation: u64,
+) -> PanelRefreshResult {
+    match panel_http_failure_action(error_status_code(error), false) {
+        PanelHttpFailureAction::Retry => PanelRefreshResult::Retryable {
+            repost,
+            message_missing,
+        },
+        PanelHttpFailureAction::RepostOnce => PanelRefreshResult::Retryable {
+            repost: true,
+            message_missing: true,
+        },
+        PanelHttpFailureAction::Drop => {
+            warn!(
+                error = %sanitize_log_message(&error.to_string()),
+                "permanent player panel request failure"
+            );
+            PanelRefreshResult::Permanent(generation)
+        }
+    }
+}
+
+fn error_status_code(error: &serenity::Error) -> Option<u16> {
+    match error {
+        serenity::Error::Http(http_error) => http_error.status_code().map(|status| status.as_u16()),
+        _ => None,
+    }
+}
+
+fn is_unknown_message(error: &serenity::Error) -> bool {
+    matches!(
+        error,
+        serenity::Error::Http(http_error)
+            if http_error.status_code().is_some_and(|status| status.as_u16() == 404)
+                || http_error.to_string().contains("Unknown Message")
+    )
+}
+
+fn is_temporary_discord_error(error: &serenity::Error) -> bool {
+    panel_http_failure_action(error_status_code(error), is_unknown_message(error))
+        == PanelHttpFailureAction::Retry
+}
+
+fn reply_title(request: &TrackRequest) -> String {
+    escape_markdown(&display_text(&request.metadata.title, 120))
+}
+
+fn update_restart_embed() -> CreateEmbed {
+    CreateEmbed::new()
+        .title(UPDATE_NOTICE_TITLE)
+        .description(UPDATE_NOTICE_DESCRIPTION)
+        .color(Colour::new(COLOR_INFO))
+}
+
+fn playback_failure_message(kind: Option<PlaybackFailureKind>) -> &'static str {
+    match kind {
+        Some(PlaybackFailureKind::AgeVerificationRequired) => {
+            "この動画はYouTubeで年齢確認が必要なため、現在の設定では再生できません。"
+        }
+        Some(PlaybackFailureKind::AuthenticationRequired) => {
+            "この動画は認証が必要なため、現在の設定では再生できません。"
+        }
+        Some(PlaybackFailureKind::AccessRestricted) => "この動画は現在の環境から再生できません。",
+        Some(PlaybackFailureKind::TemporarySource) | None => {
+            "音声の取得に失敗しました。しばらくしてから再試行してください。"
+        }
+    }
 }
 
 impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
     pub fn new(control: ControlService<P>, runtime: R) -> Self {
         let (_, mode_nickname_updates) = broadcast::channel(1);
-        Self::new_with_state_updates(control, runtime, mode_nickname_updates)
+        let (_, player_panel_updates) = broadcast::channel(1);
+        Self::new_with_state_updates(
+            control,
+            runtime,
+            mode_nickname_updates,
+            player_panel_updates,
+        )
     }
 
     pub fn new_with_state_updates(
         control: ControlService<P>,
         runtime: R,
         mode_nickname_updates: broadcast::Receiver<GuildKey>,
+        player_panel_updates: broadcast::Receiver<GuildKey>,
     ) -> Self {
         Self {
             control,
             runtime,
-            startup: Arc::default(),
+            startup: Arc::new(StartupState {
+                boot_tasks_done: AtomicBool::new(false),
+                last_status_guild_count: AtomicUsize::new(usize::MAX),
+                shutting_down: AtomicBool::new(false),
+            }),
             notification_channels: Arc::default(),
             player_panels: Arc::default(),
-            player_panel_locks: Arc::default(),
-            player_panel_skip_pending: Arc::default(),
             active_voice_channels: Arc::default(),
             voice_operation_locks: Arc::default(),
             mode_nickname_states: Arc::default(),
             mode_nickname_locks: Arc::default(),
             mode_nickname_updates: Arc::new(tokio::sync::Mutex::new(Some(mode_nickname_updates))),
+            player_panel_updates: Arc::new(tokio::sync::Mutex::new(Some(player_panel_updates))),
             reconnect_store: ReconnectStore::from_env(),
         }
     }
@@ -494,491 +526,826 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         guild_key: GuildKey,
     ) {
         self.mode_nickname_states.remove(&guild_key);
-        // Disconnect playback before waiting for a player-panel edit. A slow
-        // Discord HTTP request must not keep the bot in an empty voice room.
         self.control.disconnect_guild(guild_key).await;
-        let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        self.player_panels.remove(&guild_key);
-        self.player_panel_skip_pending.remove(&guild_key);
-        drop(_panel_guard);
-        self.apply_mode_nickname(ctx, guild_id, ModeNicknameState::default())
-            .await;
-    }
-
-    fn player_panel_lock(&self, guild_key: GuildKey) -> Arc<tokio::sync::Mutex<()>> {
-        self.player_panel_locks
-            .entry(guild_key)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    async fn publish_player_panel(
-        &self,
-        ctx: &Context,
-        command: &CommandInteraction,
-        guild_key: GuildKey,
-        request: &TrackRequest,
-        requested_by: UserKey,
-    ) -> serenity::Result<()> {
-        let snapshot = self
-            .control
-            .now_playing_snapshot(guild_key)
-            .await
-            .filter(|snapshot| snapshot.request_id == request.request_id);
-        let position = snapshot.as_ref().and_then(|snapshot| snapshot.position);
-        let playback_id = snapshot.as_ref().map(|snapshot| snapshot.playback_id);
-        let components = player_panel_components(
-            &request.metadata,
-            request.provider_id.as_ref(),
-            position,
-            Some(requested_by),
-        );
-        let last_payload = serde_json::to_string(&components).unwrap_or_default();
-        let send_timing = PlayerCardSendTiming::start(guild_key, request.request_id, "current");
-        let message_result = command
-            .create_followup(&ctx.http, player_panel_followup(components))
-            .await;
-        let discord_send_ms = send_timing.finish(if message_result.is_ok() {
-            "success"
-        } else {
-            "error"
-        });
-        let message = match message_result {
-            Ok(message) => message,
-            Err(error) => {
-                let safe_error = sanitize_log_message(&error.to_string());
-                warn!(
-                    guild_id = guild_key.get(),
-                    request_id = request.request_id.get(),
-                    discord_send_ms,
-                    error = safe_error.as_str(),
-                    "Discord rejected or failed to send player card"
-                );
-                return Err(error);
-            }
-        };
-        info!(
-            guild_id = guild_key.get(),
-            provider_id = request.provider_id.as_ref(),
-            request_id = request.request_id.get(),
-            message_id = message.id.get(),
-            discord_send_ms,
-            "Discord accepted player card"
-        );
-        let request_panel = PlayerPanelState {
-            channel_id: message.channel_id,
-            message_id: message.id,
-            request_id: request.request_id,
-            playback_id,
-            requester: requested_by,
-            last_payload: Arc::new(tokio::sync::Mutex::new(last_payload)),
-        };
-
-        // Never hold the guild-wide panel lock while waiting for Discord.
-        // A slow webhook response must not block other cards or the updater.
-        info!(
-            guild_id = guild_key.get(),
-            request_id = request.request_id.get(),
-            phase = "registry_lock_wait_started",
-            "registering player card"
-        );
-        let panel_lock_started = Instant::now();
-        let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        let panel_lock_wait_ms = panel_lock_started.elapsed().as_millis() as u64;
-        let existing_panels = self
-            .player_panels
-            .get(&guild_key)
-            .map(|panel| panel.value().clone());
-        let should_start_updates = existing_panels.is_none();
-        let mut panels = existing_panels.unwrap_or_else(GuildPlayerPanels::new);
-        register_player_panel(&mut panels, request_panel);
-        let update_generation = panels.update_generation.clone();
-        self.player_panels.insert(guild_key, panels);
-        drop(_panel_guard);
-        info!(
-            guild_id = guild_key.get(),
-            request_id = request.request_id.get(),
-            discord_send_ms,
-            panel_lock_wait_ms,
-            "registered player card"
-        );
-        if should_start_updates {
-            self.start_player_panel_updates(ctx.clone(), guild_key, update_generation);
+        let (_, panel) = self.player_panels.disconnect_epoch(guild_key);
+        if !self.startup.shutting_down.load(Ordering::Acquire)
+            && let Some(panel) = panel
+        {
+            let gateway = self.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                gateway
+                    .finalize_disconnected_panel(&ctx, guild_key, panel)
+                    .await;
+            });
         }
-        Ok(())
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            gateway
+                .apply_mode_nickname(&ctx, guild_id, ModeNicknameState::default())
+                .await;
+        });
     }
 
-    async fn publish_queued_track_response(
+    async fn publish_or_reply_player_panel(
         &self,
         ctx: &Context,
         command: &CommandInteraction,
         guild_key: GuildKey,
-        request: &TrackRequest,
-        requested_by: UserKey,
+        play: PlayPanelRequest<'_>,
     ) -> serenity::Result<()> {
-        let snapshot = self
-            .control
-            .now_playing_snapshot(guild_key)
-            .await
-            .filter(|snapshot| snapshot.request_id == request.request_id);
-        let components = player_panel_components(
-            &request.metadata,
-            request.provider_id.as_ref(),
-            snapshot.as_ref().and_then(|snapshot| snapshot.position),
-            Some(requested_by),
-        );
-        let last_payload = serde_json::to_string(&components).unwrap_or_default();
-        let send_timing = PlayerCardSendTiming::start(guild_key, request.request_id, "queued");
-        let message_result = command
-            .create_followup(&ctx.http, player_panel_followup(components))
-            .await;
-        let discord_send_ms = send_timing.finish(if message_result.is_ok() {
-            "success"
-        } else {
-            "error"
+        let _panel_guard = self.player_panels.lock(guild_key).await;
+        let snapshot = self.control.now_playing_snapshot(guild_key).await;
+        if let Some(snapshot) = snapshot.as_ref() {
+            self.update_player_panel_end_followup(
+                ctx,
+                guild_key,
+                snapshot.metadata.duration.is_some()
+                    && snapshot.expected_end_unix_seconds.is_none(),
+                snapshot.request_id,
+            );
+        }
+        let now_playing = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.request_id == play.request.request_id)
+            || play.reported_now_playing;
+        let queue = self.control.queue_preview(guild_key, usize::MAX);
+        let existing_panel = self.player_panels.get(guild_key);
+        let live_existing_addition = existing_panel.as_ref().and_then(|panel| {
+            snapshot.as_ref().and_then(|snapshot| {
+                live_latest_addition(
+                    panel.latest_addition.as_ref(),
+                    snapshot.request_id,
+                    queue.as_ref(),
+                )
+            })
         });
+        let requested_addition = if now_playing {
+            None
+        } else {
+            queue.as_ref().and_then(|queue| {
+                queue
+                    .upcoming()
+                    .iter()
+                    .position(|track| track.request_id == play.request.request_id)
+                    .map(|index| LatestAddition {
+                        request_id: play.request.request_id,
+                        requested_by: play.requested_by,
+                        title: play.request.metadata.title.to_string(),
+                        position: index + 1,
+                    })
+            })
+        };
+        let latest_addition = requested_addition.or(live_existing_addition);
+        let reply = if now_playing {
+            format!("「{}」を再生中です", reply_title(play.request))
+        } else {
+            let position = self.queue_position(guild_key, play.request.request_id);
+            format!(
+                "「{}」をキューに追加しました（{position}番目）",
+                reply_title(play.request)
+            )
+        };
+
+        if let Some(mut current_panel) = existing_panel {
+            let addition_changed = current_panel.latest_addition != latest_addition;
+            current_panel.latest_addition = latest_addition.clone();
+            if self.player_panels.update(guild_key, current_panel) {
+                if addition_changed {
+                    self.control.notify_state_update(guild_key);
+                }
+                if play.public_defer {
+                    return respond_to_public_play_defer_content(ctx, command, &reply).await;
+                }
+                command
+                    .edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new()
+                            .content(reply)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await?;
+                return Ok(());
+            }
+        }
+
+        let Some(snapshot) = snapshot else {
+            return self
+                .respond_to_play_panel_failure(ctx, command, play.public_defer)
+                .await;
+        };
+        let preview = queue.as_ref();
+        let requesters = self.panel_requesters(guild_key, preview);
+        let components = render_player_panel(&PlayerPanelView {
+            now_playing: &snapshot,
+            queue: preview,
+            requesters: &requesters,
+            requested_by: self.control.requester_for(guild_key, snapshot.request_id),
+            latest_addition: latest_addition.as_ref(),
+            looping: self.control.loop_enabled(guild_key),
+            shuffle: self.control.shuffle_enabled(guild_key),
+            automix: self.control.automix_enabled(guild_key),
+        });
+        let last_payload = serde_json::to_string(&components).unwrap_or_default();
+        let start_epoch = self.player_panels.epoch(guild_key);
+        let message_result = if play.public_defer {
+            command
+                .edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new()
+                        .flags(MessageFlags::IS_COMPONENTS_V2)
+                        .allowed_mentions(CreateAllowedMentions::new())
+                        .components_v2(components),
+                )
+                .await
+        } else {
+            command
+                .channel_id
+                .send_message(&ctx.http, player_panel_message(components))
+                .await
+        };
         let message = match message_result {
             Ok(message) => message,
             Err(error) => {
                 let safe_error = sanitize_log_message(&error.to_string());
                 warn!(
                     guild_id = guild_key.get(),
-                    request_id = request.request_id.get(),
-                    discord_send_ms,
+                    request_id = play.request.request_id.get(),
                     error = safe_error.as_str(),
-                    "Discord rejected or failed to send queued track card"
+                    "failed to publish player panel"
                 );
-                return Err(error);
+                return self
+                    .respond_to_play_panel_failure(ctx, command, play.public_defer)
+                    .await;
             }
         };
-        info!(
-            guild_id = guild_key.get(),
-            provider_id = request.provider_id.as_ref(),
-            request_id = request.request_id.get(),
-            message_id = message.id.get(),
-            discord_send_ms,
-            "Discord accepted queued track card"
-        );
 
-        // Serialize only the in-memory registry update, never the HTTP call.
-        info!(
-            guild_id = guild_key.get(),
-            request_id = request.request_id.get(),
-            phase = "registry_lock_wait_started",
-            "registering queued track card"
-        );
-        let panel_lock_started = Instant::now();
-        let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        let panel_lock_wait_ms = panel_lock_started.elapsed().as_millis() as u64;
-        let existing_panels = self
-            .player_panels
-            .get(&guild_key)
-            .map(|panels| panels.value().clone());
-        let should_start_updates = existing_panels.is_none();
-        let mut panels = existing_panels.unwrap_or_else(GuildPlayerPanels::new);
-        register_player_panel(
-            &mut panels,
-            PlayerPanelState {
+        if !publication_is_current(
+            start_epoch,
+            self.player_panels.epoch(guild_key),
+            self.control.has_current_track(guild_key),
+        ) {
+            if play.public_defer {
+                return respond_to_deleted_public_play_defer_content(
+                    ctx,
+                    command,
+                    "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                )
+                .await;
+            }
+            let _ = message.delete(&ctx.http).await;
+            return respond_to_deferred_play_message(
+                ctx,
+                command,
+                false,
+                "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+            )
+            .await;
+        }
+
+        let Some(generation) = self.player_panels.register_if_absent(
+            guild_key,
+            PlayerPanelEntry {
                 channel_id: message.channel_id,
                 message_id: message.id,
-                request_id: request.request_id,
-                playback_id: snapshot.as_ref().map(|snapshot| snapshot.playback_id),
-                requester: requested_by,
-                last_payload: Arc::new(tokio::sync::Mutex::new(last_payload)),
+                request_id: Some(snapshot.request_id),
+                latest_addition,
+                last_payload,
+                generation: 0,
             },
-        );
-        let update_generation = panels.update_generation.clone();
-        self.player_panels.insert(guild_key, panels);
-        drop(_panel_guard);
-        info!(
-            guild_id = guild_key.get(),
-            request_id = request.request_id.get(),
-            discord_send_ms,
-            panel_lock_wait_ms,
-            "registered queued track card"
-        );
-        if should_start_updates {
-            self.start_player_panel_updates(ctx.clone(), guild_key, update_generation);
+        ) else {
+            self.control.notify_state_update(guild_key);
+            if !play.public_defer {
+                let _ = message.delete(&ctx.http).await;
+                command
+                    .edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new()
+                            .content(reply)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await?;
+            } else {
+                return respond_to_deleted_public_play_defer_content(ctx, command, &reply).await;
+            }
+            return Ok(());
+        };
+        if !publication_is_current(
+            start_epoch,
+            self.player_panels.epoch(guild_key),
+            self.control.has_current_track(guild_key),
+        ) {
+            self.player_panels.remove_generation(guild_key, generation);
+            if play.public_defer {
+                return respond_to_deleted_public_play_defer_content(
+                    ctx,
+                    command,
+                    "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                )
+                .await;
+            }
+            let _ = message.delete(&ctx.http).await;
+            return respond_to_deferred_play_message(
+                ctx,
+                command,
+                false,
+                "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+            )
+            .await;
         }
+
+        if !play.public_defer {
+            command
+                .edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new()
+                        .content(reply)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await?;
+        }
+        self.control.notify_state_update(guild_key);
         Ok(())
     }
 
-    fn start_player_panel_updates(
+    fn queue_position(
         &self,
-        ctx: Context,
         guild_key: GuildKey,
-        update_generation: Arc<()>,
-    ) {
+        request_id: wotoha_core::TrackRequestId,
+    ) -> usize {
+        self.control
+            .queue_preview(guild_key, usize::MAX)
+            .and_then(|queue| {
+                queue
+                    .upcoming()
+                    .iter()
+                    .position(|track| track.request_id == request_id)
+                    .map(|index| index + 1)
+                    .or_else(|| (queue.total_queued() > 0).then_some(queue.total_queued()))
+            })
+            .unwrap_or(1)
+    }
+
+    fn panel_requesters(
+        &self,
+        guild_key: GuildKey,
+        queue: Option<&wotoha_core::QueuePreview>,
+    ) -> HashMap<wotoha_core::TrackRequestId, UserKey> {
+        queue
+            .into_iter()
+            .flat_map(|queue| queue.upcoming())
+            .filter_map(|track| {
+                self.control
+                    .requester_for(guild_key, track.request_id)
+                    .map(|requester| (track.request_id, requester))
+            })
+            .collect()
+    }
+
+    async fn respond_to_play_panel_failure(
+        &self,
+        ctx: &Context,
+        command: &CommandInteraction,
+        public_defer: bool,
+    ) -> serenity::Result<()> {
+        let message = "再生は開始しましたが、プレイヤーパネルを送信できませんでした。";
+        if public_defer {
+            respond_to_public_play_defer(ctx, command, error_embed(message)).await
+        } else {
+            respond_to_deferred_play_message(ctx, command, false, message).await
+        }
+    }
+
+    async fn start_player_panel_updates(&self, ctx: &Context) {
+        let Some(mut updates) = self.player_panel_updates.lock().await.take() else {
+            return;
+        };
         let gateway = self.clone();
+        let ctx = ctx.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval_at(
-                tokio::time::Instant::now() + PLAYER_PANEL_UPDATE_INTERVAL,
-                PLAYER_PANEL_UPDATE_INTERVAL,
-            );
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut no_playback_since = None;
-            let mut retry_backoff = Duration::from_secs(1);
-            let mut first_refresh = true;
             loop {
-                ticker.tick().await;
-                if !gateway.has_player_panel_generation(guild_key, &update_generation) {
-                    return;
+                let first = match updates.recv().await {
+                    Ok(guild_id) => guild_id,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(
+                            skipped,
+                            "player panel update listener lagged; refreshing active panels"
+                        );
+                        for guild_id in gateway.player_panels.guild_ids() {
+                            let gateway = gateway.clone();
+                            let ctx = ctx.clone();
+                            tokio::spawn(async move {
+                                gateway.refresh_player_panel(&ctx, guild_id).await;
+                            });
+                        }
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if gateway.startup.shutting_down.load(Ordering::Acquire) {
+                    break;
                 }
-                let result = gateway.refresh_player_panel(&ctx, guild_key).await;
-                if first_refresh {
-                    append_debug_log(format!(
-                        "discord: player panel updater first refresh guild_id={} result={result:?}",
-                        guild_key.get()
-                    ));
-                    first_refresh = false;
+
+                let mut guild_ids = HashSet::from([first]);
+                let deadline = tokio::time::Instant::now() + PLAYER_PANEL_DEBOUNCE;
+                loop {
+                    match tokio::time::timeout_at(deadline, updates.recv()).await {
+                        Ok(Ok(guild_id)) => {
+                            guild_ids.insert(guild_id);
+                        }
+                        Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                            warn!(
+                                skipped,
+                                "player panel update listener lagged; refreshing active panels"
+                            );
+                            guild_ids.extend(gateway.player_panels.guild_ids());
+                        }
+                        Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+                    }
                 }
-                match result {
-                    PlayerPanelUpdateResult::Updated | PlayerPanelUpdateResult::Unchanged => {
-                        no_playback_since = None;
-                        retry_backoff = Duration::from_secs(1);
-                    }
-                    PlayerPanelUpdateResult::NoPlayback => {
-                        let pending_track = gateway.control.has_current_track(guild_key)
-                            || gateway
-                                .control
-                                .queue_preview(guild_key, 0)
-                                .is_some_and(|queue| queue.total_queued() > 0);
-                        if pending_track {
-                            no_playback_since = None;
-                            continue;
-                        }
-                        let since = no_playback_since.get_or_insert_with(Instant::now);
-                        if player_panel_no_playback_grace_expired(*since, Instant::now()) {
-                            gateway
-                                .remove_player_panel_generation(guild_key, &update_generation)
-                                .await;
-                            return;
-                        }
-                    }
-                    PlayerPanelUpdateResult::PermanentFailure(request_id) => {
-                        if gateway
-                            .remove_player_panel(guild_key, &update_generation, request_id)
-                            .await
-                        {
-                            return;
-                        }
-                    }
-                    PlayerPanelUpdateResult::RetryableFailure => {
-                        tokio::time::sleep(retry_backoff).await;
-                        retry_backoff =
-                            retry_backoff.saturating_mul(2).min(Duration::from_secs(30));
-                        ticker.reset();
-                    }
+                for guild_id in guild_ids {
+                    let gateway = gateway.clone();
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move {
+                        gateway.refresh_player_panel(&ctx, guild_id).await;
+                    });
                 }
             }
         });
     }
 
-    fn has_player_panel_generation(&self, guild_key: GuildKey, generation: &Arc<()>) -> bool {
-        self.player_panels
-            .get(&guild_key)
-            .is_some_and(|panels| Arc::ptr_eq(&panels.update_generation, generation))
-    }
-
-    async fn remove_player_panel_generation(&self, guild_key: GuildKey, generation: &Arc<()>) {
-        let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        if self.has_player_panel_generation(guild_key, generation) {
-            self.player_panels.remove(&guild_key);
+    async fn refresh_player_panel(&self, ctx: &Context, guild_key: GuildKey) {
+        if self.startup.shutting_down.load(Ordering::Acquire) {
+            return;
         }
-    }
-
-    async fn remove_player_panel(
-        &self,
-        guild_key: GuildKey,
-        generation: &Arc<()>,
-        request_id: TrackRequestId,
-    ) -> bool {
-        let panel_lock = self.player_panel_lock(guild_key);
-        let _panel_guard = panel_lock.lock().await;
-        let mut empty = false;
-        if let Some(mut panels) = self.player_panels.get_mut(&guild_key)
-            && Arc::ptr_eq(&panels.update_generation, generation)
-        {
-            panels.by_request_id.remove(&request_id);
-            empty = panels.by_request_id.is_empty();
-        }
-        if empty {
-            self.player_panels.remove(&guild_key);
-        }
-        empty
-    }
-
-    async fn refresh_player_panel(
-        &self,
-        ctx: &Context,
-        guild_key: GuildKey,
-    ) -> PlayerPanelUpdateResult {
-        self.refresh_player_panel_to(ctx, guild_key).await
-    }
-
-    async fn refresh_player_panel_to(
-        &self,
-        ctx: &Context,
-        guild_key: GuildKey,
-    ) -> PlayerPanelUpdateResult {
-        let panel_lock = self.player_panel_lock(guild_key);
-        let panels = {
-            let lock_started = Instant::now();
-            let _panel_guard = panel_lock.lock().await;
-            let waited = lock_started.elapsed();
-            if waited >= Duration::from_millis(100) {
-                warn!(
-                    guild_id = guild_key.get(),
-                    panel_lock_wait_ms = waited.as_millis() as u64,
-                    "player panel updater waited for guild registry lock"
-                );
+        let mut force_repost = false;
+        let mut message_missing = false;
+        for attempt in 0..4 {
+            if self.startup.shutting_down.load(Ordering::Acquire) {
+                return;
             }
-            self.player_panels
-                .get(&guild_key)
-                .map(|panel| panel.value().clone())
+            match self
+                .refresh_player_panel_once(ctx, guild_key, force_repost, message_missing)
+                .await
+            {
+                PanelRefreshResult::Updated
+                | PanelRefreshResult::Unchanged
+                | PanelRefreshResult::NoPanel => return,
+                PanelRefreshResult::NoPlayback(generation) => {
+                    self.finalize_panel_after_grace(ctx, guild_key, generation)
+                        .await;
+                    return;
+                }
+                PanelRefreshResult::Retryable {
+                    repost,
+                    message_missing: missing,
+                } => {
+                    force_repost = repost;
+                    message_missing = missing;
+                    if attempt == 3 {
+                        warn!(
+                            guild_id = guild_key.get(),
+                            "player panel request failed after bounded retries"
+                        );
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+                PanelRefreshResult::Permanent(generation) => {
+                    self.player_panels.remove_generation(guild_key, generation);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn update_player_panel_end_followup(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        expected_end_pending: bool,
+        request_id: wotoha_core::TrackRequestId,
+    ) {
+        if !expected_end_pending {
+            self.player_panels.clear_end_followup(guild_key);
+            return;
+        }
+        if self.startup.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(generation) = self.player_panels.claim_end_followup(guild_key, request_id) else {
+            return;
+        };
+
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        let task = tokio::spawn(async move {
+            for _ in 0..PLAYER_PANEL_END_FOLLOWUP_LIMIT {
+                tokio::time::sleep(PLAYER_PANEL_END_FOLLOWUP_INTERVAL).await;
+                if gateway.startup.shutting_down.load(Ordering::Acquire)
+                    || !gateway
+                        .player_panels
+                        .end_followup_is_current(guild_key, generation)
+                    || !gateway.player_panels.contains(guild_key)
+                {
+                    break;
+                }
+                let Some(snapshot) = gateway.control.now_playing_snapshot(guild_key).await else {
+                    break;
+                };
+                if snapshot.request_id != request_id {
+                    break;
+                }
+                if snapshot.expected_end_unix_seconds.is_some() {
+                    gateway
+                        .player_panels
+                        .finish_end_followup(guild_key, generation);
+                    gateway.refresh_player_panel(&ctx, guild_key).await;
+                    return;
+                }
+            }
+            gateway
+                .player_panels
+                .finish_end_followup(guild_key, generation);
+        });
+        self.player_panels
+            .set_end_followup_abort(guild_key, generation, task.abort_handle());
+    }
+
+    async fn refresh_player_panel_once(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        force_repost: bool,
+        message_missing: bool,
+    ) -> PanelRefreshResult {
+        let _panel_guard = self.player_panels.lock(guild_key).await;
+        if self.startup.shutting_down.load(Ordering::Acquire) {
+            return PanelRefreshResult::NoPanel;
+        }
+        let Some(mut panel) = self.player_panels.get(guild_key) else {
+            return PanelRefreshResult::NoPanel;
         };
         let Some(snapshot) = self.control.now_playing_snapshot(guild_key).await else {
-            self.player_panel_skip_pending.remove(&guild_key);
-            return PlayerPanelUpdateResult::NoPlayback;
+            return PanelRefreshResult::NoPlayback(panel.generation);
         };
-        let skipped_playback_id = self
-            .player_panel_skip_pending
-            .get(&guild_key)
-            .map(|pending| *pending.value());
-        if is_skipped_playback_snapshot(skipped_playback_id, snapshot.playback_id) {
-            return PlayerPanelUpdateResult::Unchanged;
-        }
-        if skipped_playback_id.is_some() {
-            self.player_panel_skip_pending.remove(&guild_key);
-        }
-        let Some(panels) = panels else {
-            return PlayerPanelUpdateResult::Unchanged;
-        };
-
-        // Panel registrations can arrive out of order relative to playback
-        // transitions. Keep only the current and queued request identities;
-        // never let whichever Discord response completed last decide which
-        // song owns the update target.
-        let mut live_request_ids = HashSet::from([snapshot.request_id]);
-        if let Some(queue) = self.control.queue_preview(guild_key, usize::MAX) {
-            if let Some(current) = queue.current() {
-                live_request_ids.insert(current.request_id);
-            }
-            live_request_ids.extend(queue.upcoming().iter().map(|track| track.request_id));
-        }
-        {
-            let _panel_guard = panel_lock.lock().await;
-            if let Some(mut current) = self.player_panels.get_mut(&guild_key)
-                && Arc::ptr_eq(&current.update_generation, &panels.update_generation)
-            {
-                retain_live_player_panels(&mut current, &live_request_ids);
-            }
-        }
-
-        let panel = self
-            .player_panels
-            .get(&guild_key)
-            .filter(|current| Arc::ptr_eq(&current.update_generation, &panels.update_generation))
-            .and_then(|current| player_panel_for_request(&current, snapshot.request_id));
-        let Some(panel) = panel else {
-            return PlayerPanelUpdateResult::Unchanged;
-        };
-        if panel.request_id != snapshot.request_id {
-            return PlayerPanelUpdateResult::Unchanged;
-        }
-        if is_stale_player_panel_snapshot(panel.playback_id, snapshot.playback_id) {
-            return PlayerPanelUpdateResult::Unchanged;
-        }
-
-        // A skip or automatic transition may complete while the first
-        // snapshot is being rendered. Recheck immediately before editing so
-        // an outgoing card is not advanced using the next track's state.
-        let Some(latest_snapshot) = self.control.now_playing_snapshot(guild_key).await else {
-            return PlayerPanelUpdateResult::NoPlayback;
-        };
-        if latest_snapshot.playback_id != snapshot.playback_id
-            || latest_snapshot.request_id != snapshot.request_id
-        {
-            return PlayerPanelUpdateResult::Unchanged;
-        }
-        let components = player_panel_components(
-            &snapshot.metadata,
-            snapshot.provider_id.as_ref(),
-            snapshot.position,
-            Some(panel.requester),
+        self.update_player_panel_end_followup(
+            ctx,
+            guild_key,
+            snapshot.metadata.duration.is_some() && snapshot.expected_end_unix_seconds.is_none(),
+            snapshot.request_id,
         );
-        let result = self
-            .edit_player_panel(ctx, guild_key, &panel, components)
-            .await;
-        if matches!(
-            result,
-            PlayerPanelUpdateResult::PermanentFailure(_)
-                | PlayerPanelUpdateResult::RetryableFailure
-        ) {
-            return result;
+        let queue = self.control.queue_preview(guild_key, usize::MAX);
+        let queue_ref = queue.as_ref();
+        panel.latest_addition = live_latest_addition(
+            panel.latest_addition.as_ref(),
+            snapshot.request_id,
+            queue_ref,
+        );
+        let requesters = self.panel_requesters(guild_key, queue_ref);
+        let components = render_player_panel(&PlayerPanelView {
+            now_playing: &snapshot,
+            queue: queue_ref,
+            requesters: &requesters,
+            requested_by: self.control.requester_for(guild_key, snapshot.request_id),
+            latest_addition: panel.latest_addition.as_ref(),
+            looping: self.control.loop_enabled(guild_key),
+            shuffle: self.control.shuffle_enabled(guild_key),
+            automix: self.control.automix_enabled(guild_key),
+        });
+        let payload = serde_json::to_string(&components).unwrap_or_default();
+        if payload == panel.last_payload && panel.request_id == Some(snapshot.request_id) {
+            return PanelRefreshResult::Unchanged;
         }
 
-        if let Some(mut current) = self.player_panels.get_mut(&guild_key)
-            && Arc::ptr_eq(&current.update_generation, &panels.update_generation)
-            && let Some(current_panel) = current.by_request_id.get_mut(&snapshot.request_id)
-        {
-            current_panel.playback_id = Some(snapshot.playback_id);
+        let changed_track = track_changed(panel.request_id, snapshot.request_id);
+        if self.startup.shutting_down.load(Ordering::Acquire) {
+            return PanelRefreshResult::NoPanel;
         }
-        result
-    }
+        let decision = if force_repost {
+            PanelEditDecision::Repost
+        } else if changed_track {
+            match ctx.http.get_channel(panel.channel_id).await {
+                Ok(channel) => {
+                    if self.startup.shutting_down.load(Ordering::Acquire) {
+                        return PanelRefreshResult::NoPanel;
+                    }
+                    let latest = channel.guild().and_then(|channel| channel.last_message_id);
+                    edit_or_repost(true, true, latest == Some(panel.message_id))
+                }
+                Err(_) => edit_or_repost(true, false, false),
+            }
+        } else {
+            PanelEditDecision::Edit
+        };
 
-    async fn edit_player_panel(
-        &self,
-        ctx: &Context,
-        guild_key: GuildKey,
-        panel: &PlayerPanelState,
-        components: Vec<CreateComponentV2>,
-    ) -> PlayerPanelUpdateResult {
-        let serialized = serde_json::to_string(&components).unwrap_or_default();
-        let mut last_payload = panel.last_payload.lock().await;
-        if *last_payload == serialized {
-            return PlayerPanelUpdateResult::Unchanged;
+        if decision == PanelEditDecision::Repost {
+            if self.startup.shutting_down.load(Ordering::Acquire) {
+                return PanelRefreshResult::NoPanel;
+            }
+            match panel
+                .channel_id
+                .send_message(&ctx.http, player_panel_message(components.clone()))
+                .await
+            {
+                Ok(new_message) => {
+                    if self.startup.shutting_down.load(Ordering::Acquire)
+                        || self
+                            .player_panels
+                            .get(guild_key)
+                            .is_none_or(|current| current.generation != panel.generation)
+                    {
+                        let _ = new_message.delete(&ctx.http).await;
+                        return PanelRefreshResult::NoPanel;
+                    }
+                    let old_message_id = panel.message_id;
+                    panel.message_id = new_message.id;
+                    panel.request_id = Some(snapshot.request_id);
+                    panel.last_payload = payload;
+                    if !self.player_panels.update(guild_key, panel.clone()) {
+                        let _ = new_message.delete(&ctx.http).await;
+                        return PanelRefreshResult::NoPanel;
+                    }
+                    if let Err(error) = panel
+                        .channel_id
+                        .delete_message(&ctx.http, old_message_id)
+                        .await
+                        && !is_unknown_message(&error)
+                    {
+                        warn!(
+                            guild_id = guild_key.get(),
+                            message_id = old_message_id.get(),
+                            error = %sanitize_log_message(&error.to_string()),
+                            "failed to delete previous player panel after repost"
+                        );
+                    }
+                    return PanelRefreshResult::Updated;
+                }
+                Err(error) => {
+                    let failure_action =
+                        panel_http_failure_action(error_status_code(&error), false);
+                    if !repost_failure_should_edit_old_panel(message_missing, failure_action) {
+                        return panel_request_failure(
+                            &error,
+                            true,
+                            message_missing,
+                            panel.generation,
+                        );
+                    }
+                    warn!(
+                        guild_id = guild_key.get(),
+                        error = %sanitize_log_message(&error.to_string()),
+                        "failed to repost player panel; falling back to editing its current message"
+                    );
+                }
+            }
+        }
+
+        if self.startup.shutting_down.load(Ordering::Acquire) {
+            return PanelRefreshResult::NoPanel;
         }
         match panel
             .channel_id
-            .edit_message(
-                &ctx.http,
-                panel.message_id,
-                EditMessage::new()
-                    .allowed_mentions(CreateAllowedMentions::new())
-                    .components_v2(components),
-            )
+            .edit_message(&ctx.http, panel.message_id, player_panel_edit(components))
             .await
         {
             Ok(_) => {
-                *last_payload = serialized;
-                PlayerPanelUpdateResult::Updated
-            }
-            Err(error) => {
-                let permanent = matches!(
-                    &error,
-                    serenity::Error::Http(http_error)
-                        if http_error.status_code().is_some_and(|status| {
-                            (400..500).contains(&status.as_u16()) && status.as_u16() != 429
-                        })
-                );
-                let safe_error = sanitize_log_message(&error.to_string());
-                warn!(
-                    guild_id = guild_key.get(),
-                    message_id = panel.message_id.get(),
-                    error = safe_error.as_str(),
-                    "failed to refresh Components V2 player panel"
-                );
-                if permanent {
-                    PlayerPanelUpdateResult::PermanentFailure(panel.request_id)
+                panel.request_id = Some(snapshot.request_id);
+                panel.last_payload = payload;
+                if self.player_panels.update(guild_key, panel) {
+                    PanelRefreshResult::Updated
                 } else {
-                    PlayerPanelUpdateResult::RetryableFailure
+                    PanelRefreshResult::NoPanel
                 }
             }
+            Err(error)
+                if panel_http_failure_action(
+                    error_status_code(&error),
+                    is_unknown_message(&error),
+                ) == PanelHttpFailureAction::RepostOnce =>
+            {
+                PanelRefreshResult::Retryable {
+                    repost: true,
+                    message_missing: true,
+                }
+            }
+            Err(error) => panel_request_failure(&error, false, false, panel.generation),
+        }
+    }
+
+    async fn finalize_panel_after_grace(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        generation: u64,
+    ) {
+        tokio::time::sleep(PLAYER_PANEL_NO_PLAYBACK_GRACE).await;
+        let _panel_guard = self.player_panels.lock(guild_key).await;
+        let Some(panel) = self.player_panels.get(guild_key) else {
+            return;
+        };
+        let decision = self.panel_finalization_decision(guild_key, generation);
+        if decision != PanelFinalizationDecision::Finalize {
+            if decision == PanelFinalizationDecision::Refresh {
+                self.invalidate_and_refresh_panel(ctx, guild_key, panel);
+            }
+            return;
+        }
+
+        for attempt in 0..3 {
+            match self.panel_finalization_decision(guild_key, generation) {
+                PanelFinalizationDecision::Skip => return,
+                PanelFinalizationDecision::Refresh => {
+                    self.invalidate_and_refresh_panel(ctx, guild_key, panel.clone());
+                    return;
+                }
+                PanelFinalizationDecision::Finalize => {}
+            }
+            let result = panel
+                .channel_id
+                .edit_message(&ctx.http, panel.message_id, player_panel_ended_edit())
+                .await;
+
+            match self.panel_finalization_decision(guild_key, generation) {
+                PanelFinalizationDecision::Skip => return,
+                PanelFinalizationDecision::Refresh => {
+                    self.invalidate_and_refresh_panel(ctx, guild_key, panel.clone());
+                    return;
+                }
+                PanelFinalizationDecision::Finalize => {}
+            }
+
+            match result {
+                Ok(_) => break,
+                Err(error) if is_unknown_message(&error) => break,
+                Err(error) if is_temporary_discord_error(&error) && attempt < 2 => {
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+                Err(error) => {
+                    warn!(
+                        guild_id = guild_key.get(),
+                        message_id = panel.message_id.get(),
+                        error = %sanitize_log_message(&error.to_string()),
+                        "failed to finalize ended player panel"
+                    );
+                    break;
+                }
+            }
+        }
+        match self.panel_finalization_decision(guild_key, generation) {
+            PanelFinalizationDecision::Finalize => {
+                self.player_panels.remove_generation(guild_key, generation);
+            }
+            PanelFinalizationDecision::Refresh => {
+                self.invalidate_and_refresh_panel(ctx, guild_key, panel);
+            }
+            PanelFinalizationDecision::Skip => {}
+        }
+    }
+
+    fn panel_finalization_decision(
+        &self,
+        guild_key: GuildKey,
+        generation: u64,
+    ) -> PanelFinalizationDecision {
+        let generation_matches = self
+            .player_panels
+            .get(guild_key)
+            .is_some_and(|panel| panel.generation == generation);
+        let playback_active = self.control.has_current_track(guild_key)
+            || self
+                .control
+                .queue_preview(guild_key, 1)
+                .is_some_and(|queue| queue.total_queued() > 0);
+        panel_finalization_decision(
+            self.startup.shutting_down.load(Ordering::Acquire),
+            generation_matches,
+            playback_active,
+        )
+    }
+
+    fn invalidate_and_refresh_panel(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        mut panel: PlayerPanelEntry,
+    ) {
+        panel.last_payload.clear();
+        if !self.player_panels.update(guild_key, panel) {
+            return;
+        }
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            gateway.refresh_player_panel(&ctx, guild_key).await;
+        });
+    }
+
+    async fn finalize_disconnected_panel(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        panel: PlayerPanelEntry,
+    ) {
+        let _panel_guard = self.player_panels.lock(guild_key).await;
+        if self.startup.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        for attempt in 0..3 {
+            if self.startup.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            match panel
+                .channel_id
+                .edit_message(&ctx.http, panel.message_id, player_panel_ended_edit())
+                .await
+            {
+                Ok(_) => return,
+                Err(error) if is_unknown_message(&error) => return,
+                Err(error) if is_temporary_discord_error(&error) && attempt < 2 => {
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+                Err(error) => {
+                    warn!(
+                        guild_id = guild_key.get(),
+                        message_id = panel.message_id.get(),
+                        error = %sanitize_log_message(&error.to_string()),
+                        "failed to finalize disconnected player panel"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    fn restore_saved_panel(
+        &self,
+        ctx: &Context,
+        guild_key: GuildKey,
+        saved_panel: Option<SavedPlayerPanel>,
+        restored: bool,
+    ) {
+        let Some(saved_panel) = saved_panel else {
+            return;
+        };
+        let entry = PlayerPanelEntry {
+            channel_id: ChannelId::new(saved_panel.channel_id),
+            message_id: serenity::all::MessageId::new(saved_panel.message_id),
+            request_id: None,
+            latest_addition: None,
+            last_payload: String::new(),
+            generation: 0,
+        };
+        if restored {
+            let start_epoch = self.player_panels.epoch(guild_key);
+            let Some(generation) = self
+                .player_panels
+                .register_if_absent(guild_key, entry.clone())
+            else {
+                let gateway = self.clone();
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    gateway
+                        .finalize_disconnected_panel(&ctx, guild_key, entry)
+                        .await;
+                });
+                return;
+            };
+            if start_epoch != self.player_panels.epoch(guild_key)
+                || !self.control.has_current_track(guild_key)
+            {
+                self.player_panels.remove_generation(guild_key, generation);
+                let gateway = self.clone();
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    gateway
+                        .finalize_disconnected_panel(&ctx, guild_key, entry)
+                        .await;
+                });
+                return;
+            }
+            let gateway = self.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                gateway.refresh_player_panel(&ctx, guild_key).await;
+                if gateway.player_panels.contains(guild_key) {
+                    info!(guild_id = guild_key.get(), "restored saved player panel");
+                } else {
+                    warn!(
+                        guild_id = guild_key.get(),
+                        "could not restore saved player panel; playback continues without it"
+                    );
+                }
+            });
+        } else {
+            let gateway = self.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                gateway
+                    .finalize_disconnected_panel(&ctx, guild_key, entry)
+                    .await;
+            });
         }
     }
 
@@ -993,7 +1360,12 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let notifications = targets.into_iter().map(|channel_id| async move {
             tokio::time::timeout(
                 RESTART_NOTIFICATION_TIMEOUT,
-                channel_id.send_message(http, CreateMessage::new().embed(update_restart_embed())),
+                channel_id.send_message(
+                    http,
+                    CreateMessage::new()
+                        .allowed_mentions(CreateAllowedMentions::new())
+                        .embed(update_restart_embed()),
+                ),
             )
             .await
         });
@@ -1010,20 +1382,33 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
     }
 
     pub async fn persist_restart_state(&self) {
+        self.startup.shutting_down.store(true, Ordering::Release);
         let mut voice_connections = self
             .active_voice_channels
             .iter()
-            .map(|entry| (*entry.key(), *entry.value()))
+            .map(|entry| {
+                let guild_id = *entry.key();
+                let panel = self
+                    .player_panels
+                    .get(guild_id)
+                    .map(|panel| SavedPlayerPanel {
+                        channel_id: panel.channel_id.get(),
+                        message_id: panel.message_id.get(),
+                    });
+                (guild_id, *entry.value(), panel)
+            })
             .collect::<Vec<_>>();
-        voice_connections.sort_unstable_by_key(|(guild_id, _)| guild_id.get());
+        voice_connections.sort_unstable_by_key(|(guild_id, _, _)| guild_id.get());
         voice_connections.truncate(MAX_RESTART_SNAPSHOTS);
-        let connections = join_all(voice_connections.into_iter().map(|(guild_id, channel_id)| {
-            let control = self.control.clone();
-            async move {
-                let playback = control.restart_snapshot(guild_id).await;
-                (guild_id, channel_id, playback)
-            }
-        }))
+        let connections = join_all(voice_connections.into_iter().map(
+            |(guild_id, channel_id, panel)| {
+                let control = self.control.clone();
+                async move {
+                    let playback = control.restart_snapshot(guild_id).await;
+                    (guild_id, channel_id, playback, panel)
+                }
+            },
+        ))
         .await;
         if let Err(error) = self.reconnect_store.save(&connections) {
             error!(error = %error, "failed to persist voice reconnect handoff");
@@ -1044,7 +1429,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             }
         };
 
-        for (guild_id, channel_id, playback) in connections {
+        for (guild_id, channel_id, playback, saved_panel) in connections {
             match self.runtime.ensure_joined(guild_id, channel_id).await {
                 Ok(_) => {
                     self.active_voice_channels.insert(guild_id, channel_id);
@@ -1065,6 +1450,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         self.notification_channels.remove(&guild_id);
                         self.reset_disconnected_guild(ctx, serenity_guild_id, guild_id)
                             .await;
+                        self.restore_saved_panel(ctx, guild_id, saved_panel, false);
                         info!(
                             guild_id = guild_id.get(),
                             channel_id = channel_id.get(),
@@ -1072,6 +1458,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         );
                         continue;
                     }
+                    let mut playback_restored = false;
                     if let Some(snapshot) = playback {
                         let mode_state = ModeNicknameState {
                             looping: snapshot.looping,
@@ -1088,6 +1475,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                                 "failed to restore playback after restart"
                             );
                         } else {
+                            playback_restored = true;
                             self.mode_nickname_states.insert(guild_id, mode_state);
                             self.apply_mode_nickname(ctx, serenity_guild_id, mode_state)
                                 .await;
@@ -1102,6 +1490,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         )
                         .await;
                     }
+                    self.restore_saved_panel(ctx, guild_id, saved_panel, playback_restored);
                     info!(
                         guild_id = guild_id.get(),
                         channel_id = channel_id.get(),
@@ -1115,6 +1504,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         error = %error,
                         "failed to restore voice connection after restart"
                     );
+                    self.restore_saved_panel(ctx, guild_id, saved_panel, false);
                 }
             }
         }
@@ -1160,6 +1550,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     CreateInteractionResponse::Message(
                         CreateInteractionResponseMessage::new()
                             .ephemeral(true)
+                            .allowed_mentions(CreateAllowedMentions::new())
                             .embed(error_embed(MSG_ALLOWED_URL_ONLY)),
                     ),
                 )
@@ -1174,6 +1565,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     CreateInteractionResponse::Message(
                         CreateInteractionResponseMessage::new()
                             .ephemeral(true)
+                            .allowed_mentions(CreateAllowedMentions::new())
                             .embed(error_embed(MSG_JOIN_VOICE_FIRST)),
                     ),
                 )
@@ -1181,6 +1573,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         };
 
         let guild_key = GuildKey::new(guild_id.get());
+        let public_defer = play_reply_visibility(self.player_panels.contains(guild_key))
+            == PlayReplyVisibility::PublicPanel;
         let user_channel_key = ChannelKey::new(user_channel.get());
         match self
             .control
@@ -1197,6 +1591,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         CreateInteractionResponse::Message(
                             CreateInteractionResponseMessage::new()
                                 .ephemeral(true)
+                                .allowed_mentions(CreateAllowedMentions::new())
                                 .embed(error_embed(MSG_PLAYING_IN_ANOTHER_VOICE)),
                         ),
                     )
@@ -1210,6 +1605,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         CreateInteractionResponse::Message(
                             CreateInteractionResponseMessage::new()
                                 .ephemeral(true)
+                                .allowed_mentions(CreateAllowedMentions::new())
                                 .embed(error_embed(MSG_JOIN_VOICE_FIRST)),
                         ),
                     )
@@ -1219,7 +1615,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         }
 
         command
-            .create_response(&ctx.http, deferred_play_response())
+            .create_response(&ctx.http, deferred_play_response(!public_defer))
             .await?;
         operational_metrics().observe_interaction_ack(interaction_started.elapsed());
 
@@ -1234,7 +1630,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             .clone();
         let _voice_operation = voice_operation_lock.lock().await;
         let Some(user_channel) = self.user_voice_channel(ctx, guild_id, command.user.id) else {
-            respond_to_public_play_defer(ctx, command, error_embed(MSG_JOIN_VOICE_FIRST)).await?;
+            respond_to_deferred_play_message(ctx, command, public_defer, MSG_JOIN_VOICE_FIRST)
+                .await?;
             return Ok(());
         };
         let user_channel_key = ChannelKey::new(user_channel.get());
@@ -1244,16 +1641,17 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         {
             VoiceActionAccess::NoActiveChannel | VoiceActionAccess::SameChannel { .. } => {}
             VoiceActionAccess::DifferentChannel { .. } => {
-                respond_to_public_play_defer(
+                respond_to_deferred_play_message(
                     ctx,
                     command,
-                    error_embed(MSG_PLAYING_IN_ANOTHER_VOICE),
+                    public_defer,
+                    MSG_PLAYING_IN_ANOTHER_VOICE,
                 )
                 .await?;
                 return Ok(());
             }
             VoiceActionAccess::UserNotInVoice => {
-                respond_to_public_play_defer(ctx, command, error_embed(MSG_JOIN_VOICE_FIRST))
+                respond_to_deferred_play_message(ctx, command, public_defer, MSG_JOIN_VOICE_FIRST)
                     .await?;
                 return Ok(());
             }
@@ -1268,10 +1666,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             Err(error) => {
                 let safe_error = sanitize_log_message(&error.to_string());
                 append_debug_log(format!("discord: ensure_joined failed: {safe_error}"));
-                respond_to_public_play_defer(
+                respond_to_deferred_play_message(
                     ctx,
                     command,
-                    error_embed("接続に失敗しました。しばらくしてから再試行してください。"),
+                    public_defer,
+                    "接続に失敗しました。しばらくしてから再試行してください。",
                 )
                 .await?;
                 return Ok(());
@@ -1292,7 +1691,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             self.record_active_voice_counts();
             self.reset_disconnected_guild(ctx, guild_id, guild_key)
                 .await;
-            respond_to_public_play_defer(ctx, command, error_embed(MSG_JOIN_ACTIVE_VOICE)).await?;
+            respond_to_deferred_play_message(ctx, command, public_defer, MSG_JOIN_ACTIVE_VOICE)
+                .await?;
             return Ok(());
         }
 
@@ -1339,56 +1739,26 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     "play command resolved successfully"
                 );
                 let requested_by = UserKey::new(command.user.id.get());
-                let panel_result = tokio::time::timeout(Duration::from_secs(30), async {
-                    if outcome.now_playing {
-                        self.publish_player_panel(
-                            ctx,
-                            command,
-                            guild_key,
-                            &outcome.request,
-                            requested_by,
-                        )
-                        .await
-                    } else {
-                        self.publish_queued_track_response(
-                            ctx,
-                            command,
-                            guild_key,
-                            &outcome.request,
-                            requested_by,
-                        )
-                        .await
-                    }
-                })
-                .await;
-                let panel_error = match panel_result {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(sanitize_log_message(&error.to_string())),
-                    Err(_) => Some("player card publication timed out after 30 seconds".to_owned()),
-                };
-                if let Some(safe_error) = panel_error {
-                    append_debug_log(format!(
-                        "discord: player card publish failed provider={} request_id={} error={safe_error}",
-                        outcome.request.provider_id.as_ref(),
-                        outcome.request.request_id.get()
-                    ));
-                    error!(
-                        guild_id = guild_id.get(),
-                        provider_id = outcome.request.provider_id.as_ref(),
-                        request_id = outcome.request.request_id.get(),
-                        now_playing = outcome.now_playing,
-                        error = safe_error.as_str(),
-                        "failed to publish player card after playback started"
-                    );
-
-                    respond_to_public_play_defer(
+                if let Err(error) = self
+                    .publish_or_reply_player_panel(
                         ctx,
                         command,
-                        error_embed(
-                            "再生は開始しましたが、操作付きの曲カードを送信できませんでした。",
-                        ),
+                        guild_key,
+                        PlayPanelRequest {
+                            request: &outcome.request,
+                            requested_by,
+                            public_defer,
+                            reported_now_playing: outcome.now_playing,
+                        },
                     )
-                    .await?;
+                    .await
+                {
+                    error!(
+                        guild_id = guild_id.get(),
+                        request_id = outcome.request.request_id.get(),
+                        error = %sanitize_log_message(&error.to_string()),
+                        "failed to respond to play command"
+                    );
                 }
                 self.refresh_mode_nickname(ctx, guild_id, guild_key, None, None, None)
                     .await;
@@ -1409,12 +1779,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     self.reset_disconnected_guild(ctx, guild_id, guild_key)
                         .await;
                 }
-                respond_to_public_play_defer(
+                respond_to_deferred_play_message(
                     ctx,
                     command,
-                    error_embed(playback_failure_message(
-                        self.control.playback_failure_kind(&error),
-                    )),
+                    public_defer,
+                    playback_failure_message(self.control.playback_failure_kind(&error)),
                 )
                 .await?;
             }
@@ -1447,32 +1816,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         component.defer(&ctx.http).await?;
         operational_metrics().observe_interaction_ack(interaction_started.elapsed());
 
-        let current_snapshot = self.control.now_playing_snapshot(guild_key).await;
-        let skip_action = matches!(action, ComponentAction::Skip);
-        let skipped_playback_id = if skip_action {
-            current_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.playback_id)
-        } else {
-            None
-        };
-        if let Some(playback_id) = skipped_playback_id {
-            // Mark the outgoing panel before the skip. The periodic panel
-            // updater can then leave it alone without making this interaction
-            // wait behind a Discord edit holding the panel lock.
-            self.player_panel_skip_pending
-                .insert(guild_key, playback_id);
-        }
         let outcome = self
             .control
             .handle_component(guild_key, actor_channel, action)
             .await;
-        if !matches!(&outcome, ComponentOutcome::Skip { .. })
-            && let Some(playback_id) = skipped_playback_id
-        {
-            self.player_panel_skip_pending
-                .remove_if(&guild_key, |_, pending| *pending == playback_id);
-        }
+        self.control.notify_state_update(guild_key);
 
         let mode_update = match &outcome {
             ComponentOutcome::Skip { .. } => Some((None, Some(false), None)),
@@ -1481,28 +1829,21 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             ComponentOutcome::AutoMix { enabled } => Some((None, None, Some(*enabled))),
             _ => None,
         };
-        if matches!(
-            &outcome,
-            ComponentOutcome::Loop { .. }
-                | ComponentOutcome::Shuffle { .. }
-                | ComponentOutcome::AutoMix { .. }
-        ) {
-            let result = self.refresh_player_panel(ctx, guild_key).await;
-            append_debug_log(format!(
-                "discord: player panel interaction refresh guild_id={} result={result:?}",
-                guild_key.get()
-            ));
-        }
         if let Some((shuffle_override, looping_override, automix_override)) = mode_update {
-            self.refresh_mode_nickname(
-                ctx,
-                guild_id,
-                guild_key,
-                shuffle_override,
-                looping_override,
-                automix_override,
-            )
-            .await;
+            let gateway = self.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                gateway
+                    .refresh_mode_nickname(
+                        &ctx,
+                        guild_id,
+                        guild_key,
+                        shuffle_override,
+                        looping_override,
+                        automix_override,
+                    )
+                    .await;
+            });
         }
 
         match outcome {
@@ -1516,6 +1857,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         &ctx.http,
                         CreateInteractionResponseFollowup::new()
                             .flags(MessageFlags::EPHEMERAL)
+                            .allowed_mentions(CreateAllowedMentions::new())
                             .embed(queue_embed(&preview)),
                     )
                     .await?;
@@ -1526,6 +1868,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         &ctx.http,
                         CreateInteractionResponseFollowup::new()
                             .flags(MessageFlags::EPHEMERAL)
+                            .allowed_mentions(CreateAllowedMentions::new())
                             .embed(error_embed(MSG_QUEUE_EMPTY)),
                     )
                     .await?;
@@ -1536,6 +1879,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         &ctx.http,
                         CreateInteractionResponseFollowup::new()
                             .flags(MessageFlags::EPHEMERAL)
+                            .allowed_mentions(CreateAllowedMentions::new())
                             .embed(error_embed(MSG_NO_TRACK_PLAYING)),
                     )
                     .await?;
@@ -1546,6 +1890,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         &ctx.http,
                         CreateInteractionResponseFollowup::new()
                             .flags(MessageFlags::EPHEMERAL)
+                            .allowed_mentions(CreateAllowedMentions::new())
                             .embed(error_embed(MSG_JOIN_ACTIVE_VOICE)),
                     )
                     .await?;
@@ -1673,8 +2018,9 @@ where
         operational_metrics().record_gateway_ready();
         operational_metrics().set_active_guilds(self.active_voice_channels.len());
         operational_metrics().set_active_voice_sessions(self.active_voice_channels.len());
-        update_version_activity(&ctx);
+        update_version_activity(&ctx, &self.startup, true);
         self.start_mode_nickname_updates(&ctx).await;
+        self.start_player_panel_updates(&ctx).await;
         if self.startup.boot_tasks_done.swap(true, Ordering::AcqRel) {
             info!("Gateway ready received again; skipping boot-only tasks");
             return;
@@ -1715,7 +2061,7 @@ where
     }
 
     async fn guild_create(&self, ctx: Context, _guild: Guild, _is_new: Option<bool>) {
-        update_version_activity(&ctx);
+        update_version_activity(&ctx, &self.startup, false);
     }
 
     async fn guild_delete(
@@ -1724,7 +2070,7 @@ where
         _incomplete: UnavailableGuild,
         _full: Option<Guild>,
     ) {
-        update_version_activity(&ctx);
+        update_version_activity(&ctx, &self.startup, false);
     }
 
     async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
@@ -1826,7 +2172,7 @@ where
     }
 
     async fn cache_ready(&self, ctx: Context, guilds: Vec<serenity::all::GuildId>) {
-        update_version_activity(&ctx);
+        update_version_activity(&ctx, &self.startup, false);
         append_debug_log(format!("discord: cache_ready guild_count={}", guilds.len()));
         info!(guild_count = guilds.len(), "Cache is ready");
     }
@@ -1891,8 +2237,8 @@ fn error_embed(message: &str) -> CreateEmbed {
 }
 
 fn component_action(custom_id: &str) -> Option<ComponentAction> {
-    // Player controls are guild-scoped: legacy cards may still carry a
-    // request-specific suffix, but the action always targets current state.
+    // This handler remains for old cards already posted in Discord. Their
+    // controls are guild-scoped and still target the current playback state.
     let action_id = custom_id
         .split_once(':')
         .map_or(custom_id, |(action_id, _)| action_id);
@@ -1908,8 +2254,65 @@ fn component_action(custom_id: &str) -> Option<ComponentAction> {
     }
 }
 
-fn deferred_play_response() -> CreateInteractionResponse {
-    CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new())
+fn deferred_play_response(ephemeral: bool) -> CreateInteractionResponse {
+    let message = CreateInteractionResponseMessage::new();
+    CreateInteractionResponse::Defer(if ephemeral {
+        message.ephemeral(true)
+    } else {
+        message
+    })
+}
+
+async fn respond_to_deferred_play_message(
+    ctx: &Context,
+    command: &CommandInteraction,
+    public_defer: bool,
+    message: &str,
+) -> serenity::Result<()> {
+    if public_defer {
+        respond_to_public_play_defer(ctx, command, error_embed(message)).await
+    } else {
+        command
+            .edit_response(
+                &ctx.http,
+                EditInteractionResponse::new()
+                    .content(message)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn clear_public_play_defer(
+    ctx: &Context,
+    command: &CommandInteraction,
+) -> serenity::Result<bool> {
+    if let Err(error) = command
+        .edit_response(
+            &ctx.http,
+            EditInteractionResponse::new()
+                .content(SILENT_PLAY_ACK)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
+        let safe_error = sanitize_log_message(&error.to_string());
+        error!(
+            error = safe_error.as_str(),
+            "failed to clear public deferred play response before private reply"
+        );
+        if let Err(delete_error) = command.delete_response(&ctx.http).await {
+            let safe_delete_error = sanitize_log_message(&delete_error.to_string());
+            error!(
+                error = safe_delete_error.as_str(),
+                "failed to remove public deferred play response before private reply"
+            );
+            return Err(delete_error);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn respond_to_public_play_defer(
@@ -1917,35 +2320,13 @@ async fn respond_to_public_play_defer(
     command: &CommandInteraction,
     embed: CreateEmbed,
 ) -> serenity::Result<()> {
-    let mut original_deleted = false;
-    if let Err(error) = command
-        .edit_response(
-            &ctx.http,
-            EditInteractionResponse::new().content(SILENT_PLAY_ACK),
-        )
-        .await
-    {
-        let safe_error = sanitize_log_message(&error.to_string());
-        error!(
-            error = safe_error.as_str(),
-            "failed to clear public deferred play response before private error"
-        );
-        if let Err(delete_error) = command.delete_response(&ctx.http).await {
-            let safe_delete_error = sanitize_log_message(&delete_error.to_string());
-            error!(
-                error = safe_delete_error.as_str(),
-                "failed to remove public deferred play response before private error"
-            );
-            return Err(delete_error);
-        }
-        original_deleted = true;
-    }
-
+    let original_deleted = clear_public_play_defer(ctx, command).await?;
     let followup_result = command
         .create_followup(
             &ctx.http,
             CreateInteractionResponseFollowup::new()
                 .flags(MessageFlags::EPHEMERAL)
+                .allowed_mentions(CreateAllowedMentions::new())
                 .embed(embed),
         )
         .await;
@@ -1961,265 +2342,46 @@ async fn respond_to_public_play_defer(
     followup_result.map(|_| ())
 }
 
-fn player_panel_followup(components: Vec<CreateComponentV2>) -> CreateInteractionResponseFollowup {
-    CreateInteractionResponseFollowup::new()
-        .flags(MessageFlags::IS_COMPONENTS_V2)
-        .allowed_mentions(CreateAllowedMentions::new())
-        .components_v2(components)
-}
-
-fn update_restart_embed() -> CreateEmbed {
-    CreateEmbed::new()
-        .title(UPDATE_NOTICE_TITLE)
-        .description(UPDATE_NOTICE_DESCRIPTION)
-        .color(Colour::new(COLOR_INFO))
-}
-
-fn playback_failure_message(kind: Option<PlaybackFailureKind>) -> &'static str {
-    match kind {
-        Some(PlaybackFailureKind::AgeVerificationRequired) => {
-            "この動画はYouTubeで年齢確認が必要なため、現在の設定では再生できません。"
-        }
-        Some(PlaybackFailureKind::AuthenticationRequired) => {
-            "この動画は認証が必要なため、現在の設定では再生できません。"
-        }
-        Some(PlaybackFailureKind::AccessRestricted) => "この動画は現在の環境から再生できません。",
-        Some(PlaybackFailureKind::TemporarySource) | None => {
-            "音声の取得に失敗しました。しばらくしてから再試行してください。"
-        }
-    }
-}
-
-fn player_panel_components(
-    metadata: &TrackMetadata,
-    provider_id: &str,
-    position: Option<Duration>,
-    requested_by: Option<UserKey>,
-) -> Vec<CreateComponentV2> {
-    player_panel_components_with_action_row(
-        metadata,
-        provider_id,
-        position,
-        requested_by,
-        player_action_row(),
-    )
-}
-
-fn player_panel_components_with_action_row(
-    metadata: &TrackMetadata,
-    provider_id: &str,
-    position: Option<Duration>,
-    requested_by: Option<UserKey>,
-    action_row: CreateComponentV2,
-) -> Vec<CreateComponentV2> {
-    let title = escape_markdown(&single_line(&metadata.title, 256));
-    let artist = escape_markdown(&single_line(&metadata.author, 256));
-    let provider = provider_display_line(provider_id, metadata.uri.as_ref());
-    let title_text = match public_display_url(metadata.uri.as_ref()) {
-        Some(uri) => format!("**[{title}]({uri})**"),
-        None => format!("**{title}**"),
-    };
-    let track_text = vec![
-        CreateComponentV2::text_display(provider.clone()),
-        CreateComponentV2::text_display(title_text),
-        CreateComponentV2::text_display(artist),
-    ];
-    let track_section = if let Some(thumbnail_url) = metadata
-        .thumbnail_url
-        .as_deref()
-        .and_then(safe_thumbnail_url)
-    {
-        CreateComponentV2::section(
-            track_text,
-            CreateSectionAccessory::thumbnail(thumbnail_url, Some(title)),
+async fn respond_to_public_play_defer_content(
+    ctx: &Context,
+    command: &CommandInteraction,
+    content: &str,
+) -> serenity::Result<()> {
+    let original_deleted = clear_public_play_defer(ctx, command).await?;
+    let followup_result = command
+        .create_followup(
+            &ctx.http,
+            CreateInteractionResponseFollowup::new()
+                .flags(MessageFlags::EPHEMERAL)
+                .allowed_mentions(CreateAllowedMentions::new())
+                .content(content),
         )
-    } else {
-        CreateComponentV2::text_display(format!(
-            "{provider}\n{}\n{}",
-            match public_display_url(metadata.uri.as_ref()) {
-                Some(uri) => format!("**[{title}]({uri})**"),
-                None => format!("**{title}**"),
-            },
-            escape_markdown(&single_line(&metadata.author, 256)),
-        ))
-    };
-
-    let components = vec![
-        track_section,
-        CreateComponentV2::text_display(format_player_progress(position, metadata.duration)),
-        CreateComponentV2::text_display(format!(
-            "Requested by {}",
-            requested_by.map_or_else(|| "不明".to_owned(), |user| format!("<@{}>", user.get())),
-        )),
-        CreateComponentV2::separator(true, 1),
-        action_row,
-    ];
-
-    vec![CreateComponentV2::container_with_accent(
-        components, COLOR_INFO,
-    )]
-}
-
-#[cfg(test)]
-fn queued_track_panel_components(
-    request: &TrackRequest,
-    requested_by: UserKey,
-) -> Vec<CreateComponentV2> {
-    player_panel_components(
-        &request.metadata,
-        request.provider_id.as_ref(),
-        None,
-        Some(requested_by),
-    )
-}
-
-fn player_action_row() -> CreateComponentV2 {
-    CreateComponentV2::action_row(CreateActionRow::Buttons(vec![
-        player_icon_button(
-            BUTTON_SKIP,
-            ButtonStyle::Secondary,
-            SKIP_EMOJI_NAME,
-            SKIP_EMOJI_ID,
-        ),
-        player_icon_button(
-            BUTTON_LOOP,
-            ButtonStyle::Secondary,
-            LOOP_EMOJI_NAME,
-            LOOP_EMOJI_ID,
-        ),
-        player_icon_button(
-            BUTTON_SHUFFLE,
-            ButtonStyle::Secondary,
-            SHUFFLE_EMOJI_NAME,
-            SHUFFLE_EMOJI_ID,
-        ),
-        player_icon_button(
-            BUTTON_AUTOMIX,
-            ButtonStyle::Secondary,
-            AUTOMIX_EMOJI_NAME,
-            AUTOMIX_EMOJI_ID,
-        )
-        .label("AutoMix"),
-        player_link_button(WOTOHA_INVITE_URL, INVITE_BUTTON_LABEL),
-    ]))
-}
-
-fn provider_display_name(provider_id: &str, track_uri: &str) -> &'static str {
-    match provider_id.to_ascii_lowercase().as_str() {
-        "bandcamp" => "Bandcamp",
-        "niconico" => "Niconico",
-        "youtube" => "YouTube",
-        "soundcloud" => "SoundCloud",
-        "twitch" => "Twitch",
-        "vimeo" => "Vimeo",
-        "x" => "X",
-        _ => {
-            let host = url::Url::parse(track_uri)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
-            match host.as_deref() {
-                Some("youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be") => "YouTube",
-                Some("soundcloud.com" | "www.soundcloud.com") => "SoundCloud",
-                Some("open.spotify.com") => "Spotify",
-                Some("nicovideo.jp" | "www.nicovideo.jp") => "Niconico",
-                Some("x.com" | "www.x.com") => "X",
-                Some("twitch.tv" | "www.twitch.tv" | "clips.twitch.tv") => "Twitch",
-                Some("vimeo.com" | "www.vimeo.com" | "player.vimeo.com") => "Vimeo",
-                Some("bandcamp.com") => "Bandcamp",
-                Some(host) if host.ends_with(".bandcamp.com") => "Bandcamp",
-                _ => "Audio source",
-            }
-        }
-    }
-}
-
-fn provider_display_line(provider_id: &str, track_uri: &str) -> String {
-    let provider = provider_display_name(provider_id, track_uri);
-    let emoji = match provider {
-        "Bandcamp" => Some(("bandcamp", "1563933089778892817")),
-        "Niconico" => Some(("niconico", "1563933110478053548")),
-        "SoundCloud" => Some(("soundcloud", "1563933135475843182")),
-        "Twitch" => Some(("twitch", "1563933156657070191")),
-        "Vimeo" => Some(("vimeo", "1563933178136109156")),
-        "X" => Some(("x", "1563933199787360496")),
-        "YouTube" => Some(("youtube", "1563933220041523251")),
-        _ => None,
-    };
-
-    emoji.map_or_else(
-        || format!("**{provider}**"),
-        |(name, id)| format!("<:{name}:{id}> **{provider}**"),
-    )
-}
-
-const PLAYER_PROGRESS_BAR_WIDTH: usize = 19;
-
-fn format_player_progress(position: Option<Duration>, duration: Option<Duration>) -> String {
-    let Some(duration) = duration else {
-        return position.map_or_else(
-            || "再生時間不明".to_owned(),
-            |position| format!("`{}` · 時間不明", format_player_clock(position)),
-        );
-    };
-    if duration.is_zero() {
-        return position.map_or_else(
-            || "再生時間不明".to_owned(),
-            |position| format!("`{}` · 時間不明", format_player_clock(position)),
+        .await;
+    if !original_deleted && let Err(error) = command.delete_response(&ctx.http).await {
+        warn!(
+            error = %sanitize_log_message(&error.to_string()),
+            "failed to remove raced public play response after private reply"
         );
     }
-    let position = position.map(|position| position.min(duration));
-    let bar = match position {
-        Some(position) => {
-            let ratio = (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0);
-            let cursor = (ratio * (PLAYER_PROGRESS_BAR_WIDTH - 1) as f64).round() as usize;
-            (0..PLAYER_PROGRESS_BAR_WIDTH)
-                .map(|index| {
-                    if index == cursor {
-                        '●'
-                    } else if index < cursor {
-                        '━'
-                    } else {
-                        '─'
-                    }
-                })
-                .collect::<String>()
-        }
-        None => "─".repeat(PLAYER_PROGRESS_BAR_WIDTH),
-    };
-    let elapsed = position.map_or_else(|| "--:--".to_owned(), format_player_clock);
-    format!("`{elapsed}` {bar} `{}`", format_player_clock(duration))
+    followup_result.map(|_| ())
 }
 
-fn format_player_clock(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    let minutes = seconds / 60;
-    let remainder = seconds % 60;
-    if minutes >= 60 {
-        format!("{}:{:02}:{remainder:02}", minutes / 60, minutes % 60)
-    } else {
-        format!("{minutes}:{remainder:02}")
-    }
-}
-
-fn single_line(text: &str, max_len: usize) -> String {
-    truncate_embed_text(
-        &sanitize_display_text(text).replace(['\n', '\r'], " "),
-        max_len,
-    )
-}
-
-fn escape_markdown(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if matches!(
-            character,
-            '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '[' | ']'
-        ) {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
+async fn respond_to_deleted_public_play_defer_content(
+    ctx: &Context,
+    command: &CommandInteraction,
+    content: &str,
+) -> serenity::Result<()> {
+    let _ = command.delete_response(&ctx.http).await;
+    command
+        .create_followup(
+            &ctx.http,
+            CreateInteractionResponseFollowup::new()
+                .flags(MessageFlags::EPHEMERAL)
+                .allowed_mentions(CreateAllowedMentions::new())
+                .content(content),
+        )
+        .await
+        .map(|_| ())
 }
 
 fn queue_embed(preview: &QueuePreview) -> CreateEmbed {
@@ -2305,604 +2467,138 @@ fn sanitize_display_text(text: &str) -> String {
         .to_owned()
 }
 
-fn public_display_url(raw_url: &str) -> Option<String> {
-    if !wotoha_core::url::is_allowed_track_url(raw_url) {
-        return None;
-    }
-    let mut url = url::Url::parse(raw_url).ok()?;
-    let host = url.host_str()?.to_ascii_lowercase();
-    let is_youtube = matches!(
-        host.as_str(),
-        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
-    );
-    let query = url
-        .query_pairs()
-        .filter(|(key, _)| {
-            (is_youtube && key == "v") || (!is_youtube && !is_tracking_query_key(key))
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-    url.set_query(None);
-    if !query.is_empty() {
-        let mut pairs = url.query_pairs_mut();
-        for (key, value) in query {
-            pairs.append_pair(&key, &value);
-        }
-    }
-    url.set_fragment(None);
-    Some(url.to_string())
-}
-
-fn safe_thumbnail_url(raw_url: &str) -> Option<String> {
-    if !wotoha_core::url::is_safe_https_url(raw_url) {
-        return None;
-    }
-    let mut url = url::Url::parse(raw_url).ok()?;
-    url.set_fragment(None);
-    Some(url.to_string())
-}
-
-fn is_tracking_query_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key == "fbclid" || key == "gclid" || key == "si" || key == "feature" || key.starts_with("utm_")
-}
-
-fn player_link_button(url: &str, label: &str) -> CreateButton {
-    CreateButton::new_link(url).label(label)
-}
-
-fn player_icon_button(
-    custom_id: &str,
-    style: ButtonStyle,
-    emoji_name: &str,
-    emoji_id: u64,
-) -> CreateButton {
-    player_button_base(custom_id, style, emoji_name, emoji_id)
-}
-
-fn player_button_base(
-    custom_id: &str,
-    style: ButtonStyle,
-    emoji_name: &str,
-    emoji_id: u64,
-) -> CreateButton {
-    CreateButton::new(custom_id)
-        .style(style)
-        .emoji(ReactionType::Custom {
-            animated: false,
-            id: EmojiId::new(emoji_id),
-            name: Some(emoji_name.to_owned()),
-        })
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc, time::Instant};
-
     use super::{
         BOT_BASE_NICKNAME, BUILD_VERSION, DISCORD_NICKNAME_MAX_CHARS, EMBED_FIELD_LIMIT,
-        GuildPlayerPanels, INVITE_BUTTON_LABEL, ModeNicknameState, PLAYER_PROGRESS_BAR_WIDTH,
-        PlayerPanelState, component_action, deferred_play_response, escape_markdown,
-        format_player_progress, is_skipped_playback_snapshot, is_stale_player_panel_snapshot,
-        matches_play_option, play_command, player_action_row, player_panel_components,
-        player_panel_followup, player_panel_for_request, player_panel_no_playback_grace_expired,
-        provider_display_line, public_display_url, queue_lines, queued_track_panel_components,
-        register_player_panel, render_mode_nickname, retain_live_player_panels, safe_thumbnail_url,
-        truncate_embed_text, version_activity,
+        ModeNicknameState, PanelFinalizationDecision, component_action, deferred_play_response,
+        matches_play_option, panel_finalization_decision, play_command, queue_lines,
+        render_mode_nickname, reply_title, should_send_version_activity, truncate_embed_text,
+        version_activity,
     };
-    use serenity::all::{
-        ActivityType, ChannelId, CreateAllowedMentions, EditMessage, MessageFlags, MessageId,
-    };
-    use wotoha_contracts::{PlaybackId, UserKey};
+    use serenity::all::{ActivityType, MessageFlags};
     use wotoha_control::ComponentAction;
-    use wotoha_core::ui::{
-        AUTOMIX_EMOJI_ID, AUTOMIX_EMOJI_NAME, BUTTON_AUTOMIX, BUTTON_LOOP, BUTTON_QUEUE,
-        BUTTON_SHUFFLE, BUTTON_SKIP, LOOP_EMOJI_ID, LOOP_EMOJI_NAME, SHUFFLE_EMOJI_ID,
-        SHUFFLE_EMOJI_NAME, SKIP_EMOJI_ID, SKIP_EMOJI_NAME,
+    use wotoha_core::{
+        GuildPlayerState, PreparedSource, TrackMetadata, TrackRequest,
+        ui::{BUTTON_AUTOMIX, BUTTON_LOOP, BUTTON_QUEUE, BUTTON_SHUFFLE, BUTTON_SKIP},
     };
-    use wotoha_core::{GuildPlayerState, PreparedSource, TrackMetadata, TrackRequest};
 
     #[test]
     fn truncate_embed_text_enforces_limit() {
-        let input = "a".repeat(300);
-        let output = truncate_embed_text(&input, 32);
-        assert!(output.len() <= 32);
+        let output = truncate_embed_text(&"a".repeat(300), 32);
+        assert!(output.chars().count() <= 32);
         assert!(output.ends_with("..."));
     }
 
     #[test]
-    fn queue_lines_stay_inside_embed_budget() {
+    fn old_queue_cards_keep_a_bounded_queue_handler() {
         let mut state = GuildPlayerState::default();
-        for index in 0..20 {
+        state.enqueue(track("current".to_owned(), 0));
+        for index in 1..20 {
             state.enqueue(track(format!("track {}", "x".repeat(180)), index));
         }
 
-        let preview = state.queue_preview(20);
-        let lines = queue_lines(&preview);
+        let lines = queue_lines(&state.queue_preview(20));
         assert!(lines.len() <= EMBED_FIELD_LIMIT);
+        assert!(matches!(
+            component_action(BUTTON_QUEUE),
+            Some(ComponentAction::Queue { .. })
+        ));
+    }
+
+    #[test]
+    fn old_card_control_ids_still_route_to_current_guild_actions() {
+        for (custom_id, expected) in [
+            (BUTTON_SKIP, ComponentAction::Skip),
+            (BUTTON_LOOP, ComponentAction::Loop),
+            (BUTTON_SHUFFLE, ComponentAction::Shuffle),
+            (BUTTON_AUTOMIX, ComponentAction::AutoMix),
+        ] {
+            assert_eq!(component_action(custom_id), Some(expected));
+            assert_eq!(
+                component_action(&format!("{custom_id}:old-request")),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
     fn version_activity_contains_build_version() {
         let version = BUILD_VERSION.strip_prefix('v').unwrap_or(BUILD_VERSION);
         let activity = version_activity(42);
-        assert_eq!(
-            activity.state.as_deref(),
-            Some(format!("v{version} | in 42 servers").as_str())
-        );
-        assert_eq!(activity.kind, ActivityType::Custom);
+        assert_eq!(activity.kind, ActivityType::Playing);
+        assert_eq!(activity.name, format!("v{version} | in 42 servers"));
     }
 
     #[test]
-    fn public_youtube_url_preserves_video_identity_and_removes_tracking() {
-        assert_eq!(
-            public_display_url("https://www.youtube.com/watch?v=abc&utm_source=test&feature=share"),
-            Some("https://www.youtube.com/watch?v=abc".to_owned())
-        );
+    fn status_sends_on_ready_and_only_after_count_changes_otherwise() {
+        assert!(should_send_version_activity(None, 4, false));
+        assert!(should_send_version_activity(Some(4), 4, true));
+        assert!(!should_send_version_activity(Some(4), 4, false));
+        assert!(should_send_version_activity(Some(4), 5, false));
+        assert!(should_send_version_activity(Some(5), 4, false));
     }
 
     #[test]
-    fn public_and_thumbnail_url_policies_are_distinct() {
-        assert_eq!(
-            public_display_url("https://user:pass@www.youtube.com/watch?v=abc"),
-            None
-        );
-        assert_eq!(
-            safe_thumbnail_url("https://cdn.example.test/thumb.jpg?signature=keep"),
-            Some("https://cdn.example.test/thumb.jpg?signature=keep".to_owned())
-        );
-        assert_eq!(
-            public_display_url("https://rr1---sn.example.googlevideo.com/videoplayback?id=abc"),
-            None
-        );
+    fn play_defer_is_public_or_ephemeral_as_decided_before_processing() {
+        let public = serde_json::to_value(deferred_play_response(false)).unwrap();
+        let private = serde_json::to_value(deferred_play_response(true)).unwrap();
+        assert_eq!(public["type"], 5);
+        assert!(public["data"].get("flags").is_none());
+        assert_eq!(private["data"]["flags"], MessageFlags::EPHEMERAL.bits());
     }
 
     #[test]
-    fn player_message_uses_components_v2_without_embeds_or_legacy_content() {
-        let metadata = TrackMetadata::new(
-            "title",
-            "artist",
-            "https://www.youtube.com/watch?v=abc",
-            Some("https://cdn.example.test/thumb.jpg".into()),
-            Some(std::time::Duration::from_secs(198)),
-        );
-        let components = player_panel_components(
-            &metadata,
-            "youtube",
-            Some(std::time::Duration::from_secs(55)),
-            Some(UserKey::new(123_456_789_012_345_678)),
-        );
-        let payload = serde_json::to_value(player_panel_followup(components))
-            .expect("Components V2 followup serializes");
+    fn play_reply_title_escapes_markdown_and_keeps_truncation_ellipsis() {
+        let title = reply_title(&track("*".repeat(140), 0));
+        assert!(title.starts_with("\\*"));
+        assert!(title.ends_with('…'));
+    }
 
-        assert_eq!(payload["flags"], MessageFlags::IS_COMPONENTS_V2.bits());
+    #[test]
+    fn panel_finalizer_rechecks_playback_shutdown_and_generation() {
         assert_eq!(
-            payload["flags"].as_u64().unwrap() & MessageFlags::EPHEMERAL.bits(),
-            0
-        );
-        assert!(payload.get("content").is_none());
-        assert!(payload.get("embeds").is_none());
-        assert!(
-            payload["allowed_mentions"]["parse"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        );
-        assert!(
-            payload["allowed_mentions"]["users"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        );
-        assert!(
-            payload["allowed_mentions"]["roles"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        );
-        let container = &payload["components"][0];
-        assert_eq!(container["type"], 17);
-        let track_section = &container["components"][0];
-        assert_eq!(track_section["type"], 9);
-        assert_eq!(
-            track_section["components"].as_array().map(Vec::len),
-            Some(3)
+            panel_finalization_decision(false, true, false),
+            PanelFinalizationDecision::Finalize
         );
         assert_eq!(
-            track_section["components"][0]["content"],
-            "<:youtube:1563933220041523251> **YouTube**"
+            panel_finalization_decision(false, true, true),
+            PanelFinalizationDecision::Refresh
         );
-        assert_eq!(track_section["accessory"]["type"], 11);
         assert_eq!(
-            track_section["accessory"]["media"]["url"],
-            "https://cdn.example.test/thumb.jpg"
+            panel_finalization_decision(true, true, false),
+            PanelFinalizationDecision::Skip
         );
-        assert!(
-            payload
-                .to_string()
-                .contains("`0:55` ━━━━━●───────────── `3:18`")
-        );
-        assert!(
-            payload
-                .to_string()
-                .contains("Requested by <@123456789012345678>")
+        assert_eq!(
+            panel_finalization_decision(false, false, false),
+            PanelFinalizationDecision::Skip
         );
     }
 
     #[test]
-    fn provider_source_titles_use_the_configured_custom_emoji() {
-        for (provider_id, expected_line) in [
-            ("bandcamp", "<:bandcamp:1563933089778892817> **Bandcamp**"),
-            ("niconico", "<:niconico:1563933110478053548> **Niconico**"),
-            (
-                "soundcloud",
-                "<:soundcloud:1563933135475843182> **SoundCloud**",
-            ),
-            ("twitch", "<:twitch:1563933156657070191> **Twitch**"),
-            ("vimeo", "<:vimeo:1563933178136109156> **Vimeo**"),
-            ("x", "<:x:1563933199787360496> **X**"),
-            ("youtube", "<:youtube:1563933220041523251> **YouTube**"),
-        ] {
-            assert_eq!(
-                provider_display_line(provider_id, "https://example.test/track"),
-                expected_line
-            );
-        }
-    }
-
-    #[test]
-    fn queued_track_response_renders_the_queued_item_as_a_static_panel() {
-        let request = track("queued song".to_owned(), 0);
-        let payload = serde_json::to_string(&queued_track_panel_components(
-            &request,
-            UserKey::new(123_456_789_012_345_678),
-        ))
-        .expect("queued player components serialize");
-
-        assert!(payload.contains("**queued song**"));
-        assert!(payload.contains("Requested by <@123456789012345678>"));
-        assert!(!payload.contains("AutoMix **"));
-        assert!(payload.contains("再生時間不明"));
-    }
-
-    #[test]
-    fn player_panel_survives_the_track_change_snapshot_gap() {
-        let now = Instant::now();
-        assert!(!player_panel_no_playback_grace_expired(
-            now,
-            now + std::time::Duration::from_secs(29)
-        ));
-        assert!(player_panel_no_playback_grace_expired(
-            now,
-            now + std::time::Duration::from_secs(30)
-        ));
-    }
-
-    #[test]
-    fn older_playback_snapshot_cannot_rewrite_the_active_panel() {
-        assert!(is_stale_player_panel_snapshot(
-            Some(PlaybackId::new(12)),
-            PlaybackId::new(11),
-        ));
-        assert!(!is_stale_player_panel_snapshot(
-            Some(PlaybackId::new(12)),
-            PlaybackId::new(12),
-        ));
-        assert!(!is_stale_player_panel_snapshot(
-            Some(PlaybackId::new(12)),
-            PlaybackId::new(13),
-        ));
-    }
-
-    #[test]
-    fn skipped_track_panel_freezes_until_playback_identity_changes() {
-        let skipped = PlaybackId::new(21);
-        assert!(is_skipped_playback_snapshot(Some(skipped), skipped));
-        assert!(!is_skipped_playback_snapshot(
-            Some(skipped),
-            PlaybackId::new(22)
-        ));
-        assert!(!is_skipped_playback_snapshot(None, skipped));
-    }
-
-    #[test]
-    fn each_track_request_routes_updates_to_its_own_panel() {
-        let first = track("first song".to_owned(), 1);
-        let second = track("second song".to_owned(), 2);
-        let mut panels = GuildPlayerPanels::new();
-        // Simulate Discord follow-up responses completing in reverse order.
-        for (request, message_id) in [(&second, 202), (&first, 101)] {
-            register_player_panel(
-                &mut panels,
-                PlayerPanelState {
-                    channel_id: ChannelId::new(10),
-                    message_id: MessageId::new(message_id),
-                    request_id: request.request_id,
-                    playback_id: None,
-                    requester: UserKey::new(123),
-                    last_payload: Arc::new(tokio::sync::Mutex::new(String::new())),
+    fn mode_nickname_reflects_loop_shuffle_and_automix() {
+        assert_eq!(
+            render_mode_nickname(
+                BOT_BASE_NICKNAME,
+                ModeNicknameState {
+                    looping: true,
+                    shuffle: true,
+                    automix: false,
                 },
-            );
-        }
-
-        let selected = player_panel_for_request(&panels, second.request_id)
-            .expect("the second track has its own panel");
-
-        assert_eq!(selected.message_id, MessageId::new(202));
-        assert!(panels.by_request_id.contains_key(&first.request_id));
-        assert_eq!(panels.by_request_id.len(), 2);
-    }
-
-    #[test]
-    fn stale_song_panels_are_pruned_without_reassigning_live_panels() {
-        let first = track("first song".to_owned(), 1);
-        let second = track("second song".to_owned(), 2);
-        let queued = track("queued song".to_owned(), 3);
-        let mut panels = GuildPlayerPanels::new();
-        for (request, message_id) in [(&first, 101), (&second, 202), (&queued, 303)] {
-            register_player_panel(
-                &mut panels,
-                PlayerPanelState {
-                    channel_id: ChannelId::new(10),
-                    message_id: MessageId::new(message_id),
-                    request_id: request.request_id,
-                    playback_id: None,
-                    requester: UserKey::new(123),
-                    last_payload: Arc::new(tokio::sync::Mutex::new(String::new())),
+            ),
+            "音葉🔁"
+        );
+        assert_eq!(
+            render_mode_nickname(
+                BOT_BASE_NICKNAME,
+                ModeNicknameState {
+                    looping: false,
+                    shuffle: true,
+                    automix: true,
                 },
-            );
-        }
-
-        retain_live_player_panels(
-            &mut panels,
-            &HashSet::from([second.request_id, queued.request_id]),
-        );
-
-        assert!(player_panel_for_request(&panels, second.request_id).is_some());
-        assert!(player_panel_for_request(&panels, queued.request_id).is_some());
-        assert!(player_panel_for_request(&panels, first.request_id).is_none());
-        assert_eq!(panels.by_request_id.len(), 2);
-    }
-
-    #[test]
-    fn player_panel_omits_automix_status_text() {
-        let metadata = TrackMetadata::new("title", "artist", "https://example.com/a", None, None);
-        let payload = serde_json::to_string(&player_panel_components(
-            &metadata,
-            "direct",
-            None,
-            Some(UserKey::new(123_456_789_012_345_678)),
-        ))
-        .expect("panel serializes");
-
-        assert!(payload.contains("Requested by <@123456789012345678>"));
-        assert!(!payload.contains("AutoMix **"));
-    }
-
-    #[test]
-    fn player_action_row_has_four_controls_and_invite_next_to_automix() {
-        let payload = serde_json::to_value(player_action_row()).expect("controls serialize");
-        assert_eq!(payload["type"], 1);
-        let buttons = payload["components"].as_array().expect("button array");
-        assert_eq!(buttons.len(), 5);
-        let expected = [
-            (BUTTON_SKIP, SKIP_EMOJI_NAME, SKIP_EMOJI_ID),
-            (BUTTON_LOOP, LOOP_EMOJI_NAME, LOOP_EMOJI_ID),
-            (BUTTON_SHUFFLE, SHUFFLE_EMOJI_NAME, SHUFFLE_EMOJI_ID),
-            (BUTTON_AUTOMIX, AUTOMIX_EMOJI_NAME, AUTOMIX_EMOJI_ID),
-        ];
-        for (button, (custom_id, emoji_name, emoji_id)) in buttons.iter().take(4).zip(expected) {
-            assert_eq!(button["custom_id"], custom_id);
-            assert_eq!(button["emoji"]["name"], emoji_name);
-            assert_eq!(button["emoji"]["id"], emoji_id.to_string());
-        }
-        for button in buttons.iter().take(3) {
-            assert!(button.get("label").is_none());
-        }
-        assert_eq!(buttons[3]["label"], "AutoMix");
-        let invitation = &buttons[4];
-        assert_eq!(invitation["style"], 5);
-        assert_eq!(invitation["label"], INVITE_BUTTON_LABEL);
-        assert_eq!(
-            invitation["url"],
-            "https://discord.com/oauth2/authorize?client_id=1238488423208063107"
-        );
-        assert!(invitation.get("custom_id").is_none());
-        assert!(invitation.get("emoji").is_none());
-        assert!(matches!(
-            component_action(BUTTON_QUEUE),
-            Some(ComponentAction::Queue { .. })
-        ));
-    }
-
-    #[test]
-    fn player_panel_edit_keeps_components_v2_layout() {
-        let metadata = TrackMetadata::new("title", "artist", "https://example.com/a", None, None);
-        let components = player_panel_components(
-            &metadata,
-            "direct",
-            None,
-            Some(UserKey::new(123_456_789_012_345_678)),
-        );
-        let payload = serde_json::to_value(
-            EditMessage::new()
-                .allowed_mentions(CreateAllowedMentions::new())
-                .components_v2(components),
-        )
-        .expect("Components V2 message edit serializes");
-
-        assert!(payload.get("content").is_none());
-        assert!(payload.get("embeds").is_none());
-        assert!(
-            payload["allowed_mentions"]["parse"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        );
-        assert_eq!(payload["components"][0]["type"], 17);
-        assert_eq!(payload["components"][0]["components"][0]["type"], 10);
-        assert_eq!(
-            payload["components"][0]["components"][2]["content"],
-            "Requested by <@123456789012345678>"
-        );
-        assert_eq!(payload["components"][0]["components"][3]["type"], 14);
-        assert_eq!(payload["components"][0]["components"][4]["type"], 1);
-    }
-
-    #[test]
-    fn player_panel_status_contains_only_the_requester() {
-        let metadata = TrackMetadata::new("title", "artist", "https://example.com/a", None, None);
-        let panel = serde_json::to_value(player_panel_components(
-            &metadata,
-            "direct",
-            Some(std::time::Duration::from_secs(4)),
-            Some(UserKey::new(123_456_789_012_345_678)),
-        ))
-        .expect("Components V2 player panel serializes");
-
-        assert_eq!(
-            panel[0]["components"][2]["content"],
-            "Requested by <@123456789012345678>"
-        );
-        assert!(!panel.to_string().contains("AutoMix **"));
-    }
-
-    #[test]
-    fn play_processing_uses_a_public_defer_for_the_player_card() {
-        let payload = serde_json::to_value(deferred_play_response())
-            .expect("deferred interaction response serializes");
-        assert_eq!(payload["type"], 5);
-        assert!(payload["data"].get("flags").is_none());
-    }
-
-    #[test]
-    fn invitation_is_a_link_button_in_the_action_row_after_automix() {
-        let metadata = TrackMetadata::new("title", "artist", "https://example.com/a", None, None);
-        let payload = serde_json::to_value(player_panel_components(
-            &metadata,
-            "direct",
-            None,
-            Some(UserKey::new(123_456_789_012_345_678)),
-        ))
-        .expect("panel serializes");
-        let container = &payload[0]["components"];
-        let action_row = &container[4];
-        assert_eq!(action_row["type"], 1);
-        let invite = &action_row["components"][4];
-        assert_eq!(invite["type"], 2);
-        assert_eq!(invite["style"], 5);
-        assert_eq!(invite["label"], "招待");
-        assert_eq!(INVITE_BUTTON_LABEL, "招待");
-        assert_eq!(
-            invite["url"],
-            "https://discord.com/oauth2/authorize?client_id=1238488423208063107"
-        );
-        assert!(invite.get("custom_id").is_none());
-        assert!(invite.get("emoji").is_none());
-        assert_eq!(
-            container[2]["content"],
-            "Requested by <@123456789012345678>"
-        );
-        assert!(matches!(
-            component_action(BUTTON_QUEUE),
-            Some(ComponentAction::Queue { .. })
-        ));
-    }
-
-    #[test]
-    fn progress_handles_unknown_live_and_long_durations() {
-        use std::time::Duration;
-
-        assert_eq!(format_player_progress(None, None), "再生時間不明");
-        assert_eq!(
-            format_player_progress(Some(Duration::from_secs(9)), None),
-            "`0:09` · 時間不明"
-        );
-        assert_eq!(
-            format_player_progress(
-                Some(Duration::from_secs(3661)),
-                Some(Duration::from_secs(7200))
             ),
-            "`1:01:01` ━━━━━━━━━●───────── `2:00:00`"
+            "音葉🔀🎧"
         );
-        assert_eq!(
-            format_player_progress(None, Some(Duration::from_secs(247))),
-            "`--:--` ─────────────────── `4:07`"
-        );
-        assert_eq!(
-            format_player_progress(
-                Some(Duration::from_secs(198)),
-                Some(Duration::from_secs(198))
-            ),
-            "`3:18` ━━━━━━━━━━━━━━━━━━● `3:18`"
-        );
-    }
-
-    #[test]
-    fn player_progress_clock_changes_every_second_and_bar_has_nineteen_glyphs() {
-        use std::time::Duration;
-
-        let first = format_player_progress(
-            Some(Duration::from_secs(55)),
-            Some(Duration::from_secs(247)),
-        );
-        let next = format_player_progress(
-            Some(Duration::from_secs(56)),
-            Some(Duration::from_secs(247)),
-        );
-        assert_ne!(first, next);
-        assert!(first.contains("`0:55`"));
-        assert!(next.contains("`0:56`"));
-        let bar = first.split(' ').nth(1).expect("progress bar");
-        assert_eq!(bar.chars().count(), PLAYER_PROGRESS_BAR_WIDTH);
-        assert_eq!(bar.chars().filter(|ch| *ch == '●').count(), 1);
-        assert!(bar.chars().all(|ch| matches!(ch, '━' | '●' | '─')));
-    }
-
-    #[test]
-    fn display_text_escapes_markdown_and_does_not_mutate_unknown_progress() {
-        assert_eq!(escape_markdown("*hello*"), "\\*hello\\*");
-        let metadata = TrackMetadata::new("live", "artist", "https://example.com/a", None, None);
-        let payload = serde_json::to_string(&player_panel_components(
-            &metadata,
-            "direct",
-            Some(std::time::Duration::from_secs(23)),
-            None,
-        ))
-        .expect("panel serializes");
-        assert!(payload.contains("`0:23` · 時間不明"));
-        assert!(payload.contains("Requested by 不明"));
-        assert!(!payload.contains("AutoMix **"));
-        assert!(!payload.contains("Now Playing"));
-        assert!(!payload.contains("Audio effects"));
-    }
-
-    #[test]
-    fn loop_and_shuffle_indicators_cannot_render_together() {
-        let nickname = render_mode_nickname(
-            BOT_BASE_NICKNAME,
-            ModeNicknameState {
-                looping: true,
-                shuffle: true,
-                automix: false,
-            },
-        );
-
-        assert_eq!(nickname, "音葉🔁");
-    }
-
-    #[test]
-    fn shuffle_and_automix_indicators_can_render_together() {
-        let nickname = render_mode_nickname(
-            BOT_BASE_NICKNAME,
-            ModeNicknameState {
-                looping: false,
-                shuffle: true,
-                automix: true,
-            },
-        );
-
-        assert_eq!(nickname, "音葉🔀🎧");
-    }
-
-    #[test]
-    fn disconnected_mode_uses_the_fixed_base_nickname() {
         assert_eq!(
             render_mode_nickname(BOT_BASE_NICKNAME, ModeNicknameState::default()),
             "音葉"
@@ -2910,7 +2606,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_nickname_states_render_independently_per_guild() {
+    fn mode_nickname_states_render_independently_and_respect_limit() {
         let guild_a = ModeNicknameState {
             looping: true,
             ..ModeNicknameState::default()
@@ -2919,16 +2615,11 @@ mod tests {
             shuffle: true,
             ..ModeNicknameState::default()
         };
-
         assert_eq!(render_mode_nickname(BOT_BASE_NICKNAME, guild_a), "音葉🔁");
         assert_eq!(render_mode_nickname(BOT_BASE_NICKNAME, guild_b), "音葉🔀");
-    }
 
-    #[test]
-    fn mode_nickname_removes_stale_indicators_and_respects_limit() {
         let base = format!("{} 🔁 🔀 🎧", "音".repeat(DISCORD_NICKNAME_MAX_CHARS));
         let nickname = render_mode_nickname(&base, ModeNicknameState::default());
-
         assert_eq!(nickname, "音".repeat(DISCORD_NICKNAME_MAX_CHARS));
     }
 

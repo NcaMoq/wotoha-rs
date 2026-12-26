@@ -12,7 +12,7 @@ Add a playable URL in Discord:
 /play url:https://example.com/music
 ~~~
 
-Playback controls are available from the player message. Supported media sources can change as provider interfaces change.
+Each server has one player panel for the current track and queue, with playback controls below. Supported media sources can change as provider interfaces change.
 
 ## Development
 

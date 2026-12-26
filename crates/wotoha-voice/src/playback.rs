@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -58,6 +58,7 @@ const TRANSITION_PREPARE_LEAD: std::time::Duration = std::time::Duration::from_s
 const MIN_TRANSITION_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 const MIN_EQUALIZER_TRANSITION: std::time::Duration = std::time::Duration::from_secs(2);
 const AUTOMIX_ANALYSIS_LOOKAHEAD: usize = 4;
+const EXPECTED_END_DRIFT_THRESHOLD: Duration = Duration::from_secs(2);
 const MAX_V2_SHADOW_DIAGNOSTICS: u64 = 128;
 const PER_GUILD_EVENT_QUEUE: usize = 64;
 const GLOBAL_EVENT_CONCURRENCY: usize = 16;
@@ -206,6 +207,11 @@ where
     logical: GuildPlayerState,
     active_handle: Option<Arc<dyn RuntimeTrackHandle>>,
     current_playback_id: Option<PlaybackId>,
+    /// First observed end estimate for each active playback identity. Keeping
+    /// this value avoids presentation jitter from position samples.
+    stable_expected_end: Option<(PlaybackId, i64)>,
+    /// An accepted AutoMix plan may shorten the current track's displayed end.
+    expected_end_override: Option<(PlaybackId, i64)>,
     retiring_handle: Option<(PlaybackId, Arc<dyn RuntimeTrackHandle>)>,
     fade_abort: Option<tokio::task::AbortHandle>,
     /// The outgoing EQ transition may outlive `prepared_transition` after a
@@ -365,6 +371,8 @@ where
             logical: GuildPlayerState::default(),
             active_handle: None,
             current_playback_id: None,
+            stable_expected_end: None,
+            expected_end_override: None,
             retiring_handle: None,
             fade_abort: None,
             active_equalizer_transition: None,
@@ -1111,10 +1119,19 @@ where
             None => None,
         };
 
-        let playback = session.playback.lock();
+        let mut playback = session.playback.lock();
         if playback.current_playback_id != Some(playback_id) {
             return None;
         }
+        let committed_override = playback.expected_end_override;
+        let expected_end_unix_seconds = expected_end_for_snapshot(
+            &mut playback.stable_expected_end,
+            committed_override,
+            playback_id,
+            unix_now_seconds(),
+            request.metadata.duration,
+            position,
+        );
 
         Some(NowPlayingSnapshot {
             playback_id,
@@ -1122,6 +1139,7 @@ where
             provider_id: request.provider_id,
             metadata: request.metadata,
             position,
+            expected_end_unix_seconds,
         })
     }
 
@@ -2984,7 +3002,11 @@ where
             },
         );
 
+        let outgoing_duration = outgoing_request
+            .as_ref()
+            .and_then(|request| request.metadata.duration);
         let mut incoming = Some(incoming);
+        let mut expected_end_changed = false;
         {
             let _operation = session.operation.lock().await;
             let mut playback = session.playback.lock();
@@ -2995,6 +3017,26 @@ where
                 && playback.transition_due != Some(playback_id)
                 && playback.logical.peek_next_track() == Some(&next);
             if valid {
+                let stable_end = playback
+                    .stable_expected_end
+                    .and_then(|(stable_id, end)| (stable_id == playback_id).then_some(end));
+                if let (Some(duration), Some(stable_end)) = (outgoing_duration, stable_end)
+                    && let Some(proposed_end) = expected_end_after_transition(
+                        stable_end,
+                        duration,
+                        transition_after,
+                        timing.fade_duration,
+                        current_tempo,
+                    )
+                {
+                    expected_end_changed = commit_earlier_expected_end(
+                        &mut playback.expected_end_override,
+                        playback_id,
+                        stable_end,
+                        Some(stable_end),
+                        proposed_end,
+                    );
+                }
                 let peak_guard = outgoing_analysis
                     .as_ref()
                     .zip(incoming_analysis.as_ref())
@@ -3033,6 +3075,9 @@ where
         }
         if let Some(incoming) = incoming {
             incoming.handle.stop();
+        }
+        if expected_end_changed {
+            self.notify_state(guild_id);
         }
     }
 
@@ -4373,6 +4418,7 @@ where
     RE: std::error::Error + Send + Sync + 'static,
 {
     cancel_active_equalizer(playback);
+    playback.expected_end_override = None;
     playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
     playback.fallback_replacement_generation = None;
     playback.transition_due = None;
@@ -4381,6 +4427,97 @@ where
         cancel_prepared_equalizer(&prepared, playback.active_handle.as_ref());
         prepared.incoming.handle
     })
+}
+
+fn unix_now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs().min(i64::MAX as u64) as i64)
+}
+
+fn unix_after_duration(now_unix_seconds: i64, duration: Duration) -> i64 {
+    let whole_seconds = duration.as_secs().min(i64::MAX as u64) as i64;
+    let round_up = i64::from(duration.subsec_nanos() > 0);
+    now_unix_seconds
+        .saturating_add(whole_seconds)
+        .saturating_add(round_up)
+}
+
+fn expected_end_after_transition(
+    stable_end: i64,
+    duration: Duration,
+    transition_after: Duration,
+    fade_duration: Duration,
+    current_tempo: Option<(Duration, TempoEnvelope)>,
+) -> Option<i64> {
+    let remaining_after_transition = current_tempo.map_or_else(
+        || duration.saturating_sub(transition_after),
+        |(source_start, envelope)| {
+            envelope
+                .output_elapsed(duration.saturating_sub(source_start))
+                .saturating_sub(
+                    envelope.output_elapsed(transition_after.saturating_sub(source_start)),
+                )
+        },
+    );
+    let shortened_by = remaining_after_transition.saturating_sub(fade_duration);
+    let whole_seconds = shortened_by.as_secs().min(i64::MAX as u64) as i64;
+    let proposed_end = stable_end.saturating_sub(whole_seconds);
+    (proposed_end < stable_end).then_some(proposed_end)
+}
+
+fn expected_end_for_snapshot(
+    stable_end: &mut Option<(PlaybackId, i64)>,
+    committed_override: Option<(PlaybackId, i64)>,
+    playback_id: PlaybackId,
+    now_unix_seconds: i64,
+    duration: Option<Duration>,
+    position: Option<Duration>,
+) -> Option<i64> {
+    let duration = duration?;
+    let override_end = committed_override
+        .filter(|(current_id, _)| *current_id == playback_id)
+        .map(|(_, end)| end);
+    let stable = match position {
+        Some(position) => {
+            let end = unix_after_duration(now_unix_seconds, duration.saturating_sub(position));
+            match *stable_end {
+                Some((current_id, stable))
+                    if current_id == playback_id
+                        && stable.abs_diff(end) <= EXPECTED_END_DRIFT_THRESHOLD.as_secs() =>
+                {
+                    Some(stable)
+                }
+                _ => {
+                    *stable_end = Some((playback_id, end));
+                    Some(end)
+                }
+            }
+        }
+        None => (*stable_end)
+            .filter(|(current_id, _)| *current_id == playback_id)
+            .map(|(_, stable)| stable),
+    };
+    stable.into_iter().chain(override_end).min()
+}
+
+fn commit_earlier_expected_end(
+    committed_override: &mut Option<(PlaybackId, i64)>,
+    playback_id: PlaybackId,
+    natural_end: i64,
+    stable_end: Option<i64>,
+    proposed_end: i64,
+) -> bool {
+    if proposed_end >= natural_end
+        || stable_end.is_some_and(|current| proposed_end >= current)
+        || committed_override.is_some_and(|(current_id, current)| {
+            current_id == playback_id && proposed_end >= current
+        })
+    {
+        return false;
+    }
+    *committed_override = Some((playback_id, proposed_end));
+    true
 }
 
 fn cancel_active_equalizer<ME, RE>(playback: &mut PlaybackRuntime<ME, RE>)
@@ -4473,8 +4610,9 @@ where
 mod tests {
     use super::{
         GuildVoiceIndex, MAX_CRITICAL_EVENT_OVERFLOW, MAX_PENDING_ENQUEUES, PlaybackCoordinator,
-        PlaybackError, compensate_trimmed_source_events, queue_critical_overflow, run_automix_fade,
-        track_start_options,
+        PlaybackError, commit_earlier_expected_end, compensate_trimmed_source_events,
+        expected_end_after_transition, expected_end_for_snapshot, queue_critical_overflow,
+        run_automix_fade, track_start_options,
     };
     use async_trait::async_trait;
     use parking_lot::Mutex;
@@ -4506,6 +4644,149 @@ mod tests {
         },
         config::LoudnessConfig,
     };
+
+    #[test]
+    fn expected_end_is_stable_across_position_jitter() {
+        let playback_id = PlaybackId::new(77);
+        let mut stable_end = None;
+        let first = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_000,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(41)),
+        );
+        let jittered = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_003,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(45)),
+        );
+
+        assert_eq!(first, Some(1_800_000_259));
+        assert_eq!(jittered, first);
+    }
+
+    #[test]
+    fn expected_end_waits_for_a_position_and_uses_a_restored_position() {
+        let playback_id = PlaybackId::new(76);
+        let mut stable_end = None;
+        assert_eq!(
+            expected_end_for_snapshot(
+                &mut stable_end,
+                None,
+                playback_id,
+                1_800_000_000,
+                Some(Duration::from_secs(300)),
+                None,
+            ),
+            None
+        );
+        assert_eq!(stable_end, None);
+
+        assert_eq!(
+            expected_end_for_snapshot(
+                &mut stable_end,
+                None,
+                playback_id,
+                1_800_000_000,
+                Some(Duration::from_secs(300)),
+                Some(Duration::from_secs(120)),
+            ),
+            Some(1_800_000_180)
+        );
+        assert_eq!(stable_end, Some((playback_id, 1_800_000_180)));
+    }
+
+    #[test]
+    fn expected_end_keeps_two_second_jitter_and_replaces_larger_drift() {
+        let playback_id = PlaybackId::new(75);
+        let mut stable_end = None;
+        let first = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_000,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(60)),
+        );
+        let jittered = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_003,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(61)),
+        );
+        let drifted = expected_end_for_snapshot(
+            &mut stable_end,
+            None,
+            playback_id,
+            1_800_000_010,
+            Some(Duration::from_secs(300)),
+            Some(Duration::from_secs(61)),
+        );
+
+        assert_eq!(first, Some(1_800_000_240));
+        assert_eq!(jittered, first);
+        assert_eq!(drifted, Some(1_800_000_249));
+    }
+
+    #[test]
+    fn committed_automix_end_shortening_changes_once() {
+        let playback_id = PlaybackId::new(78);
+        let mut committed = None;
+
+        assert!(commit_earlier_expected_end(
+            &mut committed,
+            playback_id,
+            1_800_000_300,
+            None,
+            1_800_000_250,
+        ));
+        assert!(!commit_earlier_expected_end(
+            &mut committed,
+            playback_id,
+            1_800_000_300,
+            None,
+            1_800_000_250,
+        ));
+        assert!(!commit_earlier_expected_end(
+            &mut committed,
+            playback_id,
+            1_800_000_300,
+            Some(1_800_000_240),
+            1_800_000_245,
+        ));
+        assert_eq!(committed, Some((playback_id, 1_800_000_250)));
+    }
+
+    #[test]
+    fn transition_end_estimate_uses_committed_timing_without_position_reads() {
+        assert_eq!(
+            expected_end_after_transition(
+                1_800_000_300,
+                Duration::from_secs(300),
+                Duration::from_secs(260),
+                Duration::from_secs(20),
+                None,
+            ),
+            Some(1_800_000_280)
+        );
+        assert_eq!(
+            expected_end_after_transition(
+                1_800_000_300,
+                Duration::from_secs(300),
+                Duration::from_secs(260),
+                Duration::from_secs(40),
+                None,
+            ),
+            None
+        );
+    }
 
     type TestPlayback = PlaybackCoordinator<MockMedia, MockRuntime>;
     type TestPlaybackError = PlaybackError<TestMediaError, TestRuntimeError>;

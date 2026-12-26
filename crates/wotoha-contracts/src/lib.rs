@@ -56,6 +56,9 @@ pub struct NowPlayingSnapshot {
     pub provider_id: Arc<str>,
     pub metadata: TrackMetadata,
     pub position: Option<Duration>,
+    /// Stable Unix timestamp for the expected end of the current track.
+    /// This is presentation data and does not affect runtime scheduling.
+    pub expected_end_unix_seconds: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

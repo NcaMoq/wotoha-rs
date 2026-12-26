@@ -4,7 +4,7 @@ Wotoha does not store voice audio or message bodies.
 
 ## Always, regardless of telemetry setting
 
-To operate playback, the Bot processes Discord identifiers, requested track URLs and metadata, and voice-membership state in memory. Its reconnect state file (`reconnect.json` by default) stores guild and voice channel IDs, current and queued source URLs, playback position, and loop, shuffle, and AutoMix settings. Logs can include guild IDs, guild names, track titles, and artists.
+To operate playback, the Bot processes Discord identifiers, requested track URLs and metadata, and voice-membership state in memory. Its reconnect state file (`reconnect.json` by default) stores guild and voice channel IDs, player-panel text channel and message IDs, current and queued source URLs, playback position, and loop, shuffle, and AutoMix settings. Logs can include guild IDs, guild names, track titles, and artists.
 
 When Cloudflare bridge settings are configured, the Bot sends live room state to that environment's Worker even when telemetry is disabled. The snapshot includes the guild ID, current and queued tracks, requester IDs, current voice member IDs, playback position, and mode settings.
 
