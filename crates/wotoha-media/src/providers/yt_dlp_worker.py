@@ -223,6 +223,8 @@ def send(value):
 
 def classify(error):
     text = str(error).lower()
+    if "yt-dlp returned no playable video" in text:
+        return "yt-dlp returned no playable video"
     if "confirm your age" in text or "age-restricted" in text or "age restricted" in text:
         return "Sign in to confirm your age"
     if any(token in text for token in ("sign in", "authentication required", "login required", "members-only", "members only")):
@@ -231,9 +233,40 @@ def classify(error):
         return "Video unavailable in this region"
     if "429" in text or "too many requests" in text or "rate limit" in text:
         return "HTTP Error 429: Too Many Requests"
+    if any(token in text for token in (
+        "no video could be found in this tweet",
+        "no video found in this tweet",
+        "tweet does not contain a video",
+        "tweet doesn't contain a video",
+    )):
+        return "X tweet did not expose playable media"
     if any(token in text for token in ("requested format is not available", "no video formats found", "no formats found")):
         return "Requested format is not available"
+    if "unable to extract client id" in text:
+        return "Unable to extract client id"
+    if any(token in text for token in (
+        "remote end closed connection",
+        "connection reset by peer",
+        "connection aborted",
+        "connection refused",
+        "connection timed out",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "network unreachable",
+    )):
+        return "Transient connection error"
     return "yt-dlp Python API extraction failed"
+
+
+def primary_video_info(info):
+    if isinstance(info, dict) and info.get("url"):
+        return info
+    if isinstance(info, dict) and isinstance(info.get("entries"), list):
+        for entry in info["entries"]:
+            if isinstance(entry, dict) and entry.get("url"):
+                return entry
+    return None
 
 
 def main():
@@ -251,6 +284,7 @@ def main():
     params = {
         "ignoreconfig": True,
         "noplaylist": True,
+        "playlist_items": "1",
         "skip_download": True,
         "quiet": True,
         "no_warnings": True,
@@ -294,8 +328,9 @@ def main():
                 try:
                     info = ydl.extract_info(request["url"], download=False)
                     api_extract_ms = (time.perf_counter() - started) * 1000.0
-                    if not isinstance(info, dict):
-                        raise RuntimeError("yt-dlp returned no single-track information")
+                    info = primary_video_info(info)
+                    if info is None:
+                        raise RuntimeError("yt-dlp returned no playable video")
                     sanitized = ydl.sanitize_info(info)
                     selected = {
                         key: sanitized.get(key)

@@ -163,14 +163,17 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(telemetry) => playback.with_telemetry(telemetry.clone()),
         None => playback,
     };
+    let shutdown_playback = playback.clone();
     let state_updates = playback.subscribe_state_updates();
     let mode_nickname_updates = state_updates.resubscribe();
+    let player_panel_updates = state_updates.resubscribe();
     let playback = ConfiguredPlayback::new(playback, config.playback.clone());
     let control = ControlService::new(playback);
     let handler = DiscordGateway::new_with_state_updates(
         control.clone(),
         playback_runtime,
         mode_nickname_updates,
+        player_panel_updates,
     );
     let shutdown_handler = handler.clone();
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
@@ -216,6 +219,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 {
                     append_debug_log("main: reconnect state persistence timed out");
                 }
+                shutdown_playback.shutdown();
                 append_debug_log("main: reconnect state persisted; notifying active sessions");
                 if tokio::time::timeout(
                     RESTART_NOTIFICATION_TIMEOUT,
@@ -235,6 +239,7 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     }
+    shutdown_playback.shutdown();
     if let Some(task) = bridge_task {
         task.abort();
         let _ = task.await;
@@ -765,6 +770,13 @@ where
 
     fn notify_state_update(&self, guild_id: GuildKey) {
         self.inner.notify_state_update(guild_id);
+    }
+
+    async fn preflight_source(&self, source_url: &str) -> Result<(), Self::Error> {
+        self.inner
+            .preflight_source(source_url)
+            .await
+            .map_err(ConfiguredPlaybackError::Inner)
     }
 
     async fn enqueue(
@@ -1353,6 +1365,7 @@ mod tests {
             provider_id: Arc::from("youtube"),
             metadata: request.metadata,
             position: Some(Duration::from_secs(7)),
+            expected_end_unix_seconds: Some(1_800_000_000),
         };
         *inner.now_playing.lock().unwrap() = Some(expected.clone());
         let playback = ConfiguredPlayback::new(inner, playback_config(8, 1));

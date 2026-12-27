@@ -77,5 +77,18 @@ operator is authorized to use, with an absolute path and owner-only
 permissions. Cookie contents are not logged. Wotoha does not bypass provider
 access controls.
 
+YouTube, X, and SoundCloud share the same bounded yt-dlp CLI/Python-worker
+resolver and playback URL validation. X posts with multiple videos use yt-dlp's
+first playable video, and posts without video keep the existing no-media error.
+SoundCloud playlist and set URLs use only their first track because extraction
+limits playlist items to `1`; `--no-playlist` alone does not limit set URLs.
+X titles come from yt-dlp with URLs and line breaks removed. SoundCloud artwork
+uses a 500 px variant for recognized `sndcdn.com` artwork paths; default
+avatars are omitted.
+
+After a retryable playback-source failure, the Bot can request up to three
+fresh sources: immediately, after 0.5 seconds, and after 1.5 seconds. Skip,
+disconnect, session replacement, and Bot shutdown cancel a pending retry wait.
+
 The official [yt-dlp documentation](https://github.com/yt-dlp/yt-dlp) describes
 upstream behavior.

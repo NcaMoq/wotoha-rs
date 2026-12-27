@@ -6,13 +6,19 @@ Invite: https://discord.com/oauth2/authorize?client_id=1238488423208063107
 
 Web: https://wotoha.ncamoq.com
 
-Add a playable URL in Discord:
+Add a playable URL or an audio or video file in Discord:
 
 ~~~text
 /play url:https://example.com/music
 ~~~
 
-Playback controls are available from the player message. Supported media sources can change as provider interfaces change.
+You can also attach an audio or video file with `/play file:` or choose **Apps → 音葉で再生** on a message. The message command queues supported attachments in order (up to 10), or uses the first supported track URL in the message when there are no playable attachments.
+
+Each server has one player panel for the current track and queue, with playback controls below. Supported media sources can change as provider interfaces change.
+
+YouTube, X, and SoundCloud track URLs are resolved through the Bot's bundled
+yt-dlp backend. X posts use the first playable video, and SoundCloud sets use
+their first track.
 
 ## Development
 

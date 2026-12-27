@@ -16,3 +16,6 @@ tracing.workspace = true
 wotoha-contracts = { path = "../wotoha-contracts" }
 wotoha-core = { path = "../wotoha-core" }
 wotoha-telemetry = { path = "../wotoha-telemetry" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -40,6 +40,10 @@ impl<P: PlaybackService> ControlService<P> {
         self.playback.notify_state_update(guild_id);
     }
 
+    pub async fn preflight_source(&self, source_url: &str) -> Result<(), P::Error> {
+        self.playback.preflight_source(source_url).await
+    }
+
     pub async fn play(
         &self,
         guild_id: GuildKey,

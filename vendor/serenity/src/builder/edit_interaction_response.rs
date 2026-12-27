@@ -4,6 +4,7 @@ use super::{
     CreateActionRow,
     CreateAllowedMentions,
     CreateAttachment,
+    CreateComponentV2,
     CreateEmbed,
     EditAttachments,
     EditWebhookMessage,
@@ -74,7 +75,12 @@ impl EditInteractionResponse {
     pub fn components(self, components: Vec<CreateActionRow>) -> Self {
         Self(self.0.components(components))
     }
-    super::button_and_select_menu_convenience_methods!(self.0.components);
+
+    /// Sets Components V2 layout components on this message.
+    pub fn components_v2(self, components: Vec<CreateComponentV2>) -> Self {
+        Self(self.0.components_v2(components))
+    }
+    super::button_and_select_menu_v2_convenience_methods!(self.0.components);
 
     /// Sets the flags for the message.
     pub fn flags(self, flags: MessageFlags) -> Self {

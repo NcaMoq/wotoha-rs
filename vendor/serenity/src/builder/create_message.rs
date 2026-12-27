@@ -5,7 +5,9 @@ use super::{
     CreateActionRow,
     CreateAllowedMentions,
     CreateAttachment,
+    CreateComponentV2,
     CreateEmbed,
+    CreateMessageComponent,
     CreatePoll,
     EditAttachments,
 };
@@ -65,7 +67,7 @@ pub struct CreateMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     message_reference: Option<MessageReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    components: Option<Vec<CreateActionRow>>,
+    components: Option<Vec<CreateMessageComponent>>,
     sticker_ids: Vec<StickerId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flags: Option<MessageFlags>,
@@ -216,10 +218,26 @@ impl CreateMessage {
 
     /// Sets the components of this message.
     pub fn components(mut self, components: Vec<CreateActionRow>) -> Self {
-        self.components = Some(components);
+        self.components = Some(
+            components
+                .into_iter()
+                .map(CreateMessageComponent::ActionRow)
+                .collect(),
+        );
         self
     }
-    super::button_and_select_menu_convenience_methods!(self.components);
+    super::button_and_select_menu_v2_convenience_methods!(self.components);
+
+    /// Sets Components V2 layout components on this message.
+    pub fn components_v2(mut self, components: Vec<CreateComponentV2>) -> Self {
+        self.components = Some(
+            components
+                .into_iter()
+                .map(CreateMessageComponent::V2)
+                .collect(),
+        );
+        self
+    }
 
     /// Sets the flags for the message.
     pub fn flags(mut self, flags: MessageFlags) -> Self {

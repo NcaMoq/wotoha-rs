@@ -157,4 +157,36 @@ macro_rules! button_and_select_menu_convenience_methods {
     };
 }
 
+macro_rules! button_and_select_menu_v2_convenience_methods {
+    ($self:ident $(. $components_path:tt)+) => {
+        /// Adds a clickable button to this message using a legacy action row.
+        pub fn button(mut $self, button: super::CreateButton) -> Self {
+            let rows = $self$(.$components_path)+.get_or_insert_with(Vec::new);
+            let row_with_space_left = rows.last_mut().and_then(|component| match component {
+                super::CreateMessageComponent::ActionRow(super::CreateActionRow::Buttons(buttons))
+                    if buttons.len() < 5 => Some(buttons),
+                _ => None,
+            });
+            match row_with_space_left {
+                Some(row) => row.push(button),
+                None => rows.push(super::CreateMessageComponent::ActionRow(
+                    super::CreateActionRow::Buttons(vec![button]),
+                )),
+            }
+            $self
+        }
+
+        /// Adds an interactive select menu using a legacy action row.
+        pub fn select_menu(mut $self, select_menu: super::CreateSelectMenu) -> Self {
+            $self$(.$components_path)+
+                .get_or_insert_with(Vec::new)
+                .push(super::CreateMessageComponent::ActionRow(
+                    super::CreateActionRow::SelectMenu(select_menu),
+                ));
+            $self
+        }
+    };
+}
+
 use button_and_select_menu_convenience_methods;
+use button_and_select_menu_v2_convenience_methods;

@@ -9,14 +9,17 @@ repository.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
 futures.workspace = true
-regex.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 wotoha-contracts = { path = "../wotoha-contracts" }
 wotoha-core = { path = "../wotoha-core" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

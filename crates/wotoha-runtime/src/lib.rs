@@ -1,6 +1,7 @@
 mod audio_decode;
 mod automix_cache;
 mod automix_preview;
+mod avatar_emoji;
 mod beat_this_analysis;
 mod cancellable_http;
 mod discord;
@@ -8,12 +9,16 @@ mod embedded_rten;
 mod hls_security;
 mod neural_resampler;
 mod niconico_hls;
+mod play_request;
+mod player_panel;
 mod ranged_http;
 mod reconnect;
+mod seekable_http;
 mod songbird;
 mod stream_error;
 mod tempo_stretch;
 mod transition_dsp;
+mod update_notes;
 mod validated_hls;
 
 pub use audio_decode::{

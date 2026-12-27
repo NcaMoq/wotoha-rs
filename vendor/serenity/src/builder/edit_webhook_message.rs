@@ -4,7 +4,9 @@ use super::{
     CreateActionRow,
     CreateAllowedMentions,
     CreateAttachment,
+    CreateComponentV2,
     CreateEmbed,
+    CreateMessageComponent,
     EditAttachments,
 };
 #[cfg(feature = "http")]
@@ -30,7 +32,7 @@ pub struct EditWebhookMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     allowed_mentions: Option<CreateAllowedMentions>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) components: Option<Vec<CreateActionRow>>,
+    pub(crate) components: Option<Vec<CreateMessageComponent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) attachments: Option<EditAttachments>,
 
@@ -128,10 +130,26 @@ impl EditWebhookMessage {
     /// [`WebhookType::Application`]: crate::model::webhook::WebhookType
     /// [`WebhookType::Incoming`]: crate::model::webhook::WebhookType
     pub fn components(mut self, components: Vec<CreateActionRow>) -> Self {
-        self.components = Some(components);
+        self.components = Some(
+            components
+                .into_iter()
+                .map(CreateMessageComponent::ActionRow)
+                .collect(),
+        );
         self
     }
-    super::button_and_select_menu_convenience_methods!(self.components);
+
+    /// Sets Components V2 layout components on this message.
+    pub fn components_v2(mut self, components: Vec<CreateComponentV2>) -> Self {
+        self.components = Some(
+            components
+                .into_iter()
+                .map(CreateMessageComponent::V2)
+                .collect(),
+        );
+        self
+    }
+    super::button_and_select_menu_v2_convenience_methods!(self.components);
 
     /// Sets the flags for the message.
     pub fn flags(mut self, flags: MessageFlags) -> Self {
