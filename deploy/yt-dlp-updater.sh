@@ -199,7 +199,7 @@ verify_signature() {
 
 signed_digest() {
   local sums="$1" filename="$2" matches
-  matches="$(awk -v name="$filename" '$2 == name && $1 ~ /^[0-9a-f]{64}$/ { print $1 }' "$sums")"
+  matches="$(awk -v name="$filename" '$2 == name { print $1 }' "$sums")"
   [[ "$matches" =~ ^[0-9a-f]{64}$ ]] || return 1
   printf '%s\n' "$matches"
 }

@@ -26,6 +26,12 @@ bash "$ROOT/deploy/tests/neural-model-compliance.sh"
 bash "$ROOT/deploy/tests/container-compliance.sh"
 bash "$ROOT/deploy/tests/yt-dlp-updater.sh"
 
+awk_interval_pattern="awk.*[{][0-9]+(,[0-9]*)?[}]"
+if grep -REn --include='*.sh' "$awk_interval_pattern" "$ROOT/deploy"; then
+  fail 'deploy scripts must not use interval expressions in awk'
+fi
+pass 'deploy scripts avoid awk interval expressions'
+
 for private_path in runtime.env data/ .cleanroom-private/ analysis-lab-runs/ \
   analysis-lab-report.json analysis-lab-fixtures.json; do
   git -C "$ROOT" check-ignore -q -- "$private_path" \
