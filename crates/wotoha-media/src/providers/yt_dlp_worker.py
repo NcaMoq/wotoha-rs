@@ -3,6 +3,7 @@
 import json
 import http.client
 import os
+import re
 import resource
 import socket
 import ssl
@@ -271,6 +272,8 @@ def primary_video_info(info):
 
 def main():
     started = time.perf_counter()
+    if len(sys.argv) > 1 and sys.argv[1]:
+        sys.path.insert(0, sys.argv[1])
     from yt_dlp import YoutubeDL
     from yt_dlp.version import __version__
 
@@ -316,9 +319,23 @@ def main():
                     send({"id": request_id, "ok": False, "error": "invalid worker request", "api_extract_ms": 0.0})
                     continue
 
-                ydl.params["extractor_args"] = (
-                    {"youtube": {"skip": ["hls", "dash"]}} if request.get("fast", True) else {}
-                )
+                extractor_args = request.get("extractor_args")
+                if request.get("full_format") is True:
+                    ydl.params["extractor_args"] = {}
+                elif extractor_args is None or extractor_args == "youtube:skip=hls,dash":
+                    ydl.params["extractor_args"] = {"youtube": {"skip": ["hls", "dash"]}}
+                elif (
+                    isinstance(extractor_args, str)
+                    and len(extractor_args) <= 128
+                    and re.fullmatch(r"youtube:player_client=[a-z0-9_]{1,32};skip=hls,dash", extractor_args)
+                ):
+                    client = extractor_args[len("youtube:player_client="):].split(";", 1)[0]
+                    ydl.params["extractor_args"] = {
+                        "youtube": {"player_client": [client], "skip": ["hls", "dash"]}
+                    }
+                else:
+                    send({"id": request_id, "ok": False, "error": "invalid worker request", "api_extract_ms": 0.0})
+                    continue
                 profile = new_profile() if profile_enabled else None
                 global ACTIVE_PROFILE
                 ACTIVE_PROFILE = profile
@@ -337,7 +354,7 @@ def main():
                         for key in (
                             "id", "title", "uploader", "channel", "webpage_url", "thumbnail",
                             "duration", "is_live", "url", "protocol", "http_headers", "filesize",
-                            "filesize_approx",
+                            "filesize_approx", "available_at",
                         )
                     }
                     result = {"id": request_id, "ok": True, "info": selected, "api_extract_ms": api_extract_ms}

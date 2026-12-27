@@ -103,4 +103,10 @@ provider-specific HTTPS host policy before playback. Retryable playback-source
 failures can trigger up to three fresh-source attempts, with waits cancellable
 by skip, disconnect, session replacement, and Bot shutdown.
 
+The Docker Compose `ytdlp-updater` service verifies and canary-checks both the
+yt-dlp CLI and Python zipapp before atomically switching the managed current
+version. It shares only `/wotoha/tools` with the Bot; the Bot mounts that path
+read-only. If the updater or managed version is unavailable, the media resolver
+uses the yt-dlp version bundled in the image.
+
 Use apps/worker/openapi.json as the HTTP API contract and the SQL migration directory as the D1 schema history.

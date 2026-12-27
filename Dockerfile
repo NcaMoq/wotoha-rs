@@ -198,9 +198,10 @@ FROM debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2
 
 ARG SOURCE_COMMIT=unknown
 ARG IMAGE_VERSION=development
+ARG YTDLP_VERSION=2026.07.23.234303
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends --yes ca-certificates python3 \
+    && apt-get install --no-install-recommends --yes ca-certificates curl gnupg jq python3 util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system --gid 10001 wotoha \
@@ -216,6 +217,7 @@ COPY crates/wotoha-runtime/models/LICENSE.beat-this-original.txt \
      crates/wotoha-runtime/models/LICENSE.beat-this-rs.txt \
      crates/wotoha-runtime/models/NOTICE.txt /app/licenses/models/
 COPY deploy/third-party-versions.env /app/licenses/
+COPY deploy/yt-dlp-updater.sh deploy/yt-dlp-public.key /app/updater/
 COPY --from=builder /tmp/rust-license-inventory.json /app/licenses/license-inventory.json
 COPY --from=builder /tmp/rust-license-inventory.json /app/licenses/rust/license-inventory.json
 COPY --from=builder /tmp/THIRD_PARTY_LICENSES.html /app/licenses/rust/THIRD_PARTY_LICENSES.html
@@ -228,6 +230,9 @@ COPY --from=python-worker /out/licenses/python /app/licenses/python-worker/packa
 COPY --from=python-worker /out/licenses/python-worker-requirements.txt /app/licenses/python-worker/requirements.txt
 
 RUN chmod -R a-w /app/python \
+    && chown root:root /app/updater /app/updater/yt-dlp-updater.sh /app/updater/yt-dlp-public.key \
+    && chmod 0555 /app/updater /app/updater/yt-dlp-updater.sh \
+    && chmod 0444 /app/updater/yt-dlp-public.key \
     && chmod 0555 /app /app/wotoha-app /app/tools /app/tools/yt-dlp-fallback /app/tools/deno /app/licenses \
     && chmod 0555 /app/licenses/models \
     && chmod 0555 /app/licenses/rust /app/licenses/yt-dlp /app/licenses/deno /app/licenses/python-worker \
@@ -242,6 +247,7 @@ ENV WOTOHA_SOURCE_COMMIT=$SOURCE_COMMIT \
     WOTOHA_LOG_DIR=/wotoha/logs \
     WOTOHA_LOG_FILE_ENABLED=false \
     WOTOHA_DENO_PATH=/app/tools/deno \
+    WOTOHA_YTDLP_IMAGE_VERSION=$YTDLP_VERSION \
     WOTOHA_YTDLP_PYTHON_PATH=/app/python/bin/python \
     WOTOHA_YTDLP_PYTHON_EXPECTED_VERSION=2026.07.23.234303 \
     RUST_LOG=info,wotoha_debug=info

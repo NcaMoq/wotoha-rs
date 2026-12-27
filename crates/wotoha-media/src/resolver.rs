@@ -10,7 +10,11 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::{DashMap, mapref::entry::Entry};
-use reqwest::{Client, redirect::Policy};
+use reqwest::{
+    Client,
+    header::{HeaderName, HeaderValue, RANGE},
+    redirect::Policy,
+};
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore};
 use wotoha_contracts::{MediaBackend, PlaybackFailureKind};
@@ -315,6 +319,86 @@ impl MediaResolver {
         }
     }
 
+    /// Extract one YouTube canary through the selected yt-dlp backend and verify
+    /// that its direct media URL returns bytes using the resolver's normal HTTP client.
+    pub async fn check_ytdlp_candidate(
+        &self,
+        directory: &std::path::Path,
+        backend: crate::providers::yt_dlp::YtDlpBackend,
+        source_url: &str,
+    ) -> Result<(), String> {
+        let request =
+            crate::providers::yt_dlp::probe_ytdlp_version_dir(source_url, backend, directory)
+                .await
+                .map_err(|source| {
+                    if matches!(
+                        source,
+                        crate::providers::yt_dlp::YtDlpError::Timeout(_)
+                            | crate::providers::yt_dlp::YtDlpError::Busy(_)
+                    ) {
+                        "timeout".to_owned()
+                    } else {
+                        "extraction".to_owned()
+                    }
+                })?;
+        let available_at = request.prepared.available_at_unix();
+        let wait = available_at_wait(available_at);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        let (stream_url, headers) = match &request.prepared {
+            PreparedSource::Http {
+                stream_url,
+                headers,
+                ..
+            } => (stream_url.as_ref(), headers.as_ref()),
+            PreparedSource::Hls { .. } => {
+                return Err("extraction".to_owned());
+            }
+        };
+        let mut outbound = self
+            .inner
+            .probe_client
+            .get(stream_url)
+            .header(RANGE, "bytes=0-1023");
+        for header in headers {
+            let name = HeaderName::from_bytes(header.name.as_bytes())
+                .map_err(|_| "extraction".to_owned())?;
+            let value = HeaderValue::from_str(header.value.as_ref())
+                .map_err(|_| "extraction".to_owned())?;
+            outbound = outbound.header(name, value);
+        }
+        let mut response = outbound.send().await.map_err(|error| {
+            if error.is_timeout() {
+                "timeout".to_owned()
+            } else {
+                "extraction".to_owned()
+            }
+        })?;
+        if !response.status().is_success() {
+            return Err(format!("media-status-{}", response.status().as_u16()));
+        }
+        let mut received = 0_usize;
+        while received < 1024 {
+            let chunk = response.chunk().await.map_err(|error| {
+                if error.is_timeout() {
+                    "timeout".to_owned()
+                } else {
+                    "extraction".to_owned()
+                }
+            })?;
+            let Some(chunk) = chunk else { break };
+            received = received.saturating_add(chunk.len().min(1024 - received));
+            if chunk.is_empty() {
+                break;
+            }
+        }
+        if received != 1024 {
+            return Err("extraction".to_owned());
+        }
+        Ok(())
+    }
+
     fn invalidate_cached_playback(&self, request: &TrackRequest) {
         let canonical_key = request.canonical_key.as_ref();
         self.inner.metadata_cache.remove(canonical_key);
@@ -518,6 +602,16 @@ impl MediaResolver {
             .cloned()
             .ok_or_else(|| ResolveError::MissingProvider(provider_id.to_owned()))
     }
+}
+
+fn available_at_wait(available_at: Option<u64>) -> Duration {
+    let Some(available_at) = available_at else {
+        return Duration::ZERO;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    Duration::from_secs(available_at.saturating_sub(now).min(15))
 }
 
 fn is_allowed_probe_redirect(initial_url: &str, target_url: &str) -> bool {

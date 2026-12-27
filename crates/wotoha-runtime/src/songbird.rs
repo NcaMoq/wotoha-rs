@@ -1318,6 +1318,7 @@ fn build_input_with_cancellation(
             range_chunk_size,
             range_mode,
             expires_at_unix: _,
+            ..
         } => {
             validate_prepared_source_url(request.provider_id.as_ref(), stream_url.as_ref())?;
             let headers = build_headers(headers)?;
@@ -1362,6 +1363,7 @@ fn build_input_with_cancellation(
             playlist_url,
             headers,
             expires_at_unix: _,
+            ..
         } => {
             validate_prepared_source_url(request.provider_id.as_ref(), playlist_url.as_ref())?;
             let headers = build_headers(headers)?;

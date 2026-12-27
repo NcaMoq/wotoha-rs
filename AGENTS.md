@@ -32,6 +32,8 @@ When documentation conflicts with implementation, verify the implementation and 
 
 The Rust Bot owns live playback and voice state and runs in Docker Compose for both development and production. Bot-side SQLite telemetry is off by default and is enabled with `WOTOHA_TELEMETRY_ENABLED=true`; when enabled it supports Outbox retry and Recap generation. Worker D1 serves durable web data, including Likes. Durable Objects relay live room state and commands; they do not own audio playback state.
 
+The Compose `ytdlp-updater` service uses the same image as the Bot and manages both yt-dlp backends under the persistent `tools/ytdlp` directory. The Bot mounts `tools` read-only; the updater can write only that directory and does not load `runtime.env`. If managed verification or the updater is unavailable, the Bot uses the image-pinned yt-dlp versions.
+
 ## Environment and production safety
 
 - Development uses local Wrangler, local D1, and local Durable Object state. Run a development Bot only through Docker Compose with a separate Discord Application and token.

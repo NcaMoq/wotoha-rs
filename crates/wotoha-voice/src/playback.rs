@@ -63,6 +63,7 @@ const MAX_V2_SHADOW_DIAGNOSTICS: u64 = 128;
 const PER_GUILD_EVENT_QUEUE: usize = 64;
 const GLOBAL_EVENT_CONCURRENCY: usize = 16;
 const MAX_PLAYBACK_START_ATTEMPTS: usize = 4;
+const MAX_AVAILABLE_AT_WAIT: Duration = Duration::from_secs(15);
 const FRESH_SOURCE_RETRY_DELAYS: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(500),
@@ -262,6 +263,7 @@ where
     prefetch_generation: u64,
     skip_generation: u64,
     loop_restart_cancel: Option<(u64, CancellationToken)>,
+    pending_prefetch: Option<(u64, CancellationToken)>,
     pending_start: Option<PendingStart>,
     /// Non-StartedLate arm failures claim this token while a fresh native
     /// deck is prepared.  It prevents a concurrent TransitionDue/rearm from
@@ -386,6 +388,56 @@ where
     QueueFull,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceWaitCancelled {
+    Skip,
+    Shutdown,
+}
+
+#[derive(Debug, Error)]
+enum PrefetchPrepareError<RE>
+where
+    RE: std::error::Error + Send + Sync + 'static,
+{
+    #[error("AutoMix source preparation was cancelled")]
+    Cancelled,
+    #[error(transparent)]
+    Runtime(RE),
+}
+
+struct PrefetchPrepareContext<'a> {
+    guild_id: GuildKey,
+    session_id: u64,
+    incoming_id: PlaybackId,
+    cancel: &'a CancellationToken,
+}
+
+async fn wait_for_available_at(
+    prepared: &TrackRequest,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<(), SourceWaitCancelled> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let delay = available_at_wait_duration(now, prepared.prepared.available_at_unix());
+    if delay.is_zero() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(SourceWaitCancelled::Shutdown),
+        _ = cancel.cancelled() => Err(SourceWaitCancelled::Skip),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+fn available_at_wait_duration(now: u64, available_at: Option<u64>) -> Duration {
+    available_at.map_or(Duration::ZERO, |available_at| {
+        Duration::from_secs(available_at.saturating_sub(now)).min(MAX_AVAILABLE_AT_WAIT)
+    })
+}
+
 enum FlushAction<ME, RE>
 where
     ME: std::error::Error + Send + Sync + 'static,
@@ -426,6 +478,7 @@ where
             prefetch_generation: 0,
             skip_generation: 0,
             loop_restart_cancel: None,
+            pending_prefetch: None,
             pending_start: None,
             fallback_replacement_generation: None,
             transition_due: None,
@@ -908,6 +961,16 @@ where
         let (start_tx, start_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             if start_rx.await.is_err() {
+                return;
+            }
+            let no_local_cancel = CancellationToken::new();
+            if wait_for_available_at(&request, &no_local_cancel, &coordinator.inner.shutdown)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if !coordinator.session_is_current(guild_id, session_id) {
                 return;
             }
             let analysis = coordinator.inner.runtime.analyze_track(&request).await;
@@ -2195,7 +2258,7 @@ where
                 .as_ref()
                 .is_some_and(|prepared| prepared.incoming.playback_id == playback_id);
             if matches_prefetch {
-                playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
+                bump_prefetch_generation(&mut playback);
                 playback.fallback_replacement_generation = None;
                 playback
                     .prepared_transition
@@ -2552,7 +2615,15 @@ where
         let Some(session) = self.get_session(guild_id) else {
             return;
         };
-        let (generation, next, timing, event_after, current_tempo, outgoing_request) = {
+        let (
+            generation,
+            next,
+            timing,
+            event_after,
+            current_tempo,
+            outgoing_request,
+            prefetch_cancel,
+        ) = {
             let _operation = session.operation.lock().await;
             if !self.session_is_current(guild_id, session_id) {
                 return;
@@ -2591,8 +2662,10 @@ where
             else {
                 return;
             };
-            playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
+            bump_prefetch_generation(&mut playback);
             let generation = playback.prefetch_generation;
+            let prefetch_cancel = CancellationToken::new();
+            playback.pending_prefetch = Some((generation, prefetch_cancel.clone()));
             let event_after = transition_event_after(scheduled);
             (
                 generation,
@@ -2601,6 +2674,7 @@ where
                 event_after,
                 playback.current_tempo,
                 playback.logical.current().cloned(),
+                prefetch_cancel,
             )
         };
 
@@ -2611,9 +2685,16 @@ where
                 return;
             }
         };
+        if wait_for_available_at(&prepared, &prefetch_cancel, &self.inner.shutdown)
+            .await
+            .is_err()
+        {
+            return;
+        }
         if !self.session_is_current(guild_id, session_id) {
             return;
         }
+        prepared.prepared = prepared.prepared.clone().with_available_at_unix(None);
         let (outgoing_analysis, incoming_cached_analysis) = {
             let playback = session.playback.lock();
             if playback.current_playback_id != Some(playback_id)
@@ -3092,9 +3173,12 @@ where
         }
         let mut incoming_result = self
             .prepare_incoming_with_retry(
-                guild_id,
-                session_id,
-                incoming_id,
+                PrefetchPrepareContext {
+                    guild_id,
+                    session_id,
+                    incoming_id,
+                    cancel: &prefetch_cancel,
+                },
                 &mut prepared,
                 options,
                 &mut playback_refresh_attempted,
@@ -3139,9 +3223,12 @@ where
                 compensate_trimmed_source_events(&mut options);
                 incoming_result = self
                     .prepare_incoming_with_retry(
-                        guild_id,
-                        session_id,
-                        incoming_id,
+                        PrefetchPrepareContext {
+                            guild_id,
+                            session_id,
+                            incoming_id,
+                            cancel: &prefetch_cancel,
+                        },
                         &mut prepared,
                         options,
                         &mut playback_refresh_attempted,
@@ -3160,9 +3247,12 @@ where
             compensate_trimmed_source_events(&mut options);
             incoming_result = self
                 .prepare_incoming_with_retry(
-                    guild_id,
-                    session_id,
-                    incoming_id,
+                    PrefetchPrepareContext {
+                        guild_id,
+                        session_id,
+                        incoming_id,
+                        cancel: &prefetch_cancel,
+                    },
                     &mut prepared,
                     options,
                     &mut playback_refresh_attempted,
@@ -3243,9 +3333,12 @@ where
                 incoming.handle.stop();
                 let fallback = self
                     .prepare_incoming_with_retry(
-                        guild_id,
-                        session_id,
-                        incoming_id,
+                        PrefetchPrepareContext {
+                            guild_id,
+                            session_id,
+                            incoming_id,
+                            cancel: &prefetch_cancel,
+                        },
                         &mut prepared,
                         options,
                         &mut playback_refresh_attempted,
@@ -3287,6 +3380,13 @@ where
                 && playback.transition_due != Some(playback_id)
                 && playback.logical.peek_next_track() == Some(&next);
             if valid {
+                if playback
+                    .pending_prefetch
+                    .as_ref()
+                    .is_some_and(|(pending_generation, _)| *pending_generation == generation)
+                {
+                    playback.pending_prefetch = None;
+                }
                 let stable_end = playback
                     .stable_expected_end
                     .and_then(|(stable_id, end)| (stable_id == playback_id).then_some(end));
@@ -3372,7 +3472,7 @@ where
             {
                 return;
             }
-            playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
+            bump_prefetch_generation(&mut playback);
             let Some(handle) = playback.active_handle.clone() else {
                 return;
             };
@@ -3708,7 +3808,7 @@ where
                 // Claim the failed arm before awaiting a replacement.  The
                 // generation token blocks a concurrent TransitionDue/rearm
                 // and closes the ABA window after arm fields are cleared.
-                playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
+                bump_prefetch_generation(&mut playback);
                 let replacement_generation = playback.prefetch_generation;
                 playback.fallback_replacement_generation = Some(replacement_generation);
                 if let Some(prepared) = playback.prepared_transition.as_mut() {
@@ -3864,7 +3964,7 @@ where
         if playback.current_playback_id == Some(playback_id)
             && playback.fallback_replacement_generation == Some(replacement_generation)
         {
-            playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
+            bump_prefetch_generation(&mut playback);
             playback.fallback_replacement_generation = None;
             playback.transition_due = None;
             if let Some(prepared) = playback.prepared_transition.take() {
@@ -3941,6 +4041,19 @@ where
             }
 
             if current_source_ready {
+                match wait_for_available_at(&prepared, cancel, &self.inner.shutdown).await {
+                    Ok(()) => {}
+                    Err(SourceWaitCancelled::Shutdown) => return Err(PlaybackError::Shutdown),
+                    Err(SourceWaitCancelled::Skip) => {
+                        if !self.session_is_current(guild_id, session_id) {
+                            return Err(PlaybackError::SessionExpired);
+                        }
+                        return Err(PlaybackError::TrackSkipped);
+                    }
+                }
+                if !self.session_is_current(guild_id, session_id) {
+                    return Err(PlaybackError::SessionExpired);
+                }
                 let playback_id = self.next_playback_id();
                 if !self.register_pending_start_attempt(
                     guild_id,
@@ -4223,30 +4336,36 @@ where
 
     async fn prepare_incoming_with_retry(
         &self,
-        guild_id: GuildKey,
-        session_id: u64,
-        incoming_id: PlaybackId,
+        context: PrefetchPrepareContext<'_>,
         prepared: &mut TrackRequest,
         options: TrackStartOptions,
         refresh_attempted: &mut bool,
-    ) -> Result<Arc<dyn RuntimeTrackHandle>, R::Error> {
+    ) -> Result<Arc<dyn RuntimeTrackHandle>, PrefetchPrepareError<R::Error>> {
+        if wait_for_available_at(prepared, context.cancel, &self.inner.shutdown)
+            .await
+            .is_err()
+            || !self.session_is_current(context.guild_id, context.session_id)
+        {
+            return Err(PrefetchPrepareError::Cancelled);
+        }
         let first = self
             .inner
             .runtime
             .prepare_track_with_options(
-                guild_id,
-                session_id,
-                incoming_id,
+                context.guild_id,
+                context.session_id,
+                context.incoming_id,
                 prepared,
                 self.inner.events.clone(),
                 options,
             )
-            .await;
-        let Err(error) = first else {
+            .await
+            .map_err(PrefetchPrepareError::Runtime);
+        let Err(PrefetchPrepareError::Runtime(error)) = first else {
             return first;
         };
         if *refresh_attempted || !self.inner.runtime.is_retryable_playback_error(&error) {
-            return Err(error);
+            return Err(PrefetchPrepareError::Runtime(error));
         }
         *refresh_attempted = true;
 
@@ -4256,37 +4375,45 @@ where
             }
             Ok(_) => {
                 warn!(
-                    guild_id = guild_id.get(),
-                    session_id,
-                    incoming_playback_id = incoming_id.get(),
+                    guild_id = context.guild_id.get(),
+                    session_id = context.session_id,
+                    incoming_playback_id = context.incoming_id.get(),
                     "fresh AutoMix source was identical; refusing retry loop"
                 );
-                return Err(error);
+                return Err(PrefetchPrepareError::Runtime(error));
             }
             Err(refresh_error) => {
                 let safe_error = sanitize_log_message(&refresh_error.to_string());
                 warn!(
-                    guild_id = guild_id.get(),
-                    session_id,
-                    incoming_playback_id = incoming_id.get(),
+                    guild_id = context.guild_id.get(),
+                    session_id = context.session_id,
+                    incoming_playback_id = context.incoming_id.get(),
                     error = safe_error.as_str(),
                     "fresh AutoMix source acquisition failed"
                 );
-                return Err(error);
+                return Err(PrefetchPrepareError::Runtime(error));
             }
         };
         *prepared = refreshed;
+        if wait_for_available_at(prepared, context.cancel, &self.inner.shutdown)
+            .await
+            .is_err()
+            || !self.session_is_current(context.guild_id, context.session_id)
+        {
+            return Err(PrefetchPrepareError::Cancelled);
+        }
         self.inner
             .runtime
             .prepare_track_with_options(
-                guild_id,
-                session_id,
-                incoming_id,
+                context.guild_id,
+                context.session_id,
+                context.incoming_id,
                 prepared,
                 self.inner.events.clone(),
                 options,
             )
             .await
+            .map_err(PrefetchPrepareError::Runtime)
     }
 }
 
@@ -4821,7 +4948,7 @@ where
 {
     cancel_active_equalizer(playback);
     playback.expected_end_override = None;
-    playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
+    bump_prefetch_generation(playback);
     playback.fallback_replacement_generation = None;
     playback.transition_due = None;
     playback.automix_rearm_in_progress = None;
@@ -4829,6 +4956,17 @@ where
         cancel_prepared_equalizer(&prepared, playback.active_handle.as_ref());
         prepared.incoming.handle
     })
+}
+
+fn bump_prefetch_generation<ME, RE>(playback: &mut PlaybackRuntime<ME, RE>)
+where
+    ME: std::error::Error + Send + Sync + 'static,
+    RE: std::error::Error + Send + Sync + 'static,
+{
+    playback.prefetch_generation = playback.prefetch_generation.wrapping_add(1);
+    if let Some((_, cancel)) = playback.pending_prefetch.take() {
+        cancel.cancel();
+    }
 }
 
 fn unix_now_seconds() -> i64 {
@@ -5023,9 +5161,10 @@ where
 mod tests {
     use super::{
         GuildVoiceIndex, MAX_CRITICAL_EVENT_OVERFLOW, MAX_PENDING_ENQUEUES, PendingEnqueue,
-        PlaybackCoordinator, PlaybackError, TempoEnvelope, commit_earlier_expected_end,
-        compensate_trimmed_source_events, expected_end_after_transition, expected_end_for_snapshot,
-        queue_critical_overflow, run_automix_fade, track_start_options,
+        PlaybackCoordinator, PlaybackError, SourceWaitCancelled, TempoEnvelope,
+        available_at_wait_duration, commit_earlier_expected_end, compensate_trimmed_source_events,
+        expected_end_after_transition, expected_end_for_snapshot, queue_critical_overflow,
+        run_automix_fade, track_start_options, wait_for_available_at,
     };
     use async_trait::async_trait;
     use parking_lot::Mutex;
@@ -5043,6 +5182,7 @@ mod tests {
         task::JoinHandle,
         time::timeout,
     };
+    use tokio_util::sync::CancellationToken;
     use wotoha_contracts::{
         ChannelKey, EnqueueOutcome, FrameScheduledTransitionSupport, GuildKey, MediaBackend,
         PlaybackId, PlaybackRuntimeEvent, RuntimeEventSink, RuntimeTrackHandle, TrackEndReason,
@@ -5057,6 +5197,53 @@ mod tests {
         },
         config::LoudnessConfig,
     };
+
+    #[test]
+    fn available_at_wait_is_absent_past_future_and_capped() {
+        assert_eq!(available_at_wait_duration(100, None), Duration::ZERO);
+        assert_eq!(available_at_wait_duration(100, Some(99)), Duration::ZERO);
+        assert_eq!(
+            available_at_wait_duration(100, Some(104)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            available_at_wait_duration(100, Some(200)),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[tokio::test]
+    async fn available_at_wait_can_be_cancelled_by_skip_or_shutdown() {
+        let request = track_request("available-later");
+        let request = TrackRequest {
+            prepared: request.prepared.with_available_at_unix(Some(u64::MAX)),
+            ..request
+        };
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let skip_wait = tokio::spawn({
+            let request = request.clone();
+            let cancel = cancel.clone();
+            let shutdown = shutdown.clone();
+            async move { wait_for_available_at(&request, &cancel, &shutdown).await }
+        });
+        cancel.cancel();
+        assert_eq!(skip_wait.await.unwrap(), Err(SourceWaitCancelled::Skip));
+
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let shutdown_wait = tokio::spawn({
+            let request = request.clone();
+            let cancel = cancel.clone();
+            let shutdown = shutdown.clone();
+            async move { wait_for_available_at(&request, &cancel, &shutdown).await }
+        });
+        shutdown.cancel();
+        assert_eq!(
+            shutdown_wait.await.unwrap(),
+            Err(SourceWaitCancelled::Shutdown)
+        );
+    }
 
     #[test]
     fn expected_end_is_stable_across_position_jitter() {

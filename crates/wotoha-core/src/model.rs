@@ -84,11 +84,13 @@ pub enum PreparedSource {
         range_chunk_size: Option<u64>,
         range_mode: PreparedRangeMode,
         expires_at_unix: Option<u64>,
+        available_at_unix: Option<u64>,
     },
     Hls {
         playlist_url: Arc<str>,
         headers: Arc<[PreparedHeader]>,
         expires_at_unix: Option<u64>,
+        available_at_unix: Option<u64>,
     },
 }
 
@@ -134,6 +136,7 @@ impl PreparedSource {
             range_chunk_size,
             range_mode,
             expires_at_unix,
+            available_at_unix: None,
         }
     }
 
@@ -146,6 +149,7 @@ impl PreparedSource {
             playlist_url: playlist_url.into(),
             headers: headers.into(),
             expires_at_unix,
+            available_at_unix: None,
         }
     }
 
@@ -158,6 +162,31 @@ impl PreparedSource {
                 expires_at_unix, ..
             } => *expires_at_unix,
         }
+    }
+
+    pub fn available_at_unix(&self) -> Option<u64> {
+        match self {
+            Self::Http {
+                available_at_unix, ..
+            }
+            | Self::Hls {
+                available_at_unix, ..
+            } => *available_at_unix,
+        }
+    }
+
+    pub fn with_available_at_unix(mut self, available_at_unix: Option<u64>) -> Self {
+        match &mut self {
+            Self::Http {
+                available_at_unix: value,
+                ..
+            }
+            | Self::Hls {
+                available_at_unix: value,
+                ..
+            } => *value = available_at_unix,
+        }
+        self
     }
 }
 

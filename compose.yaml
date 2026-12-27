@@ -13,14 +13,40 @@ services:
       WOTOHA_DENO_PATH: /app/tools/deno
     volumes:
       - ${WOTOHA_DATA_DIR:-./data}:/wotoha
+      - ${WOTOHA_DATA_DIR:-./data}/tools:/wotoha/tools:ro
     read_only: true
     tmpfs:
-      - /tmp:rw,exec,mode=1777
+      - /tmp:rw,exec,mode=1777,size=1g
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  ytdlp-updater:
+    image: ${WOTOHA_IMAGE_REF:-ghcr.io/ncamoq/wotoha-rs:${WOTOHA_IMAGE_TAG:-set-WOTOHA_IMAGE_REF-or-WOTOHA_IMAGE_TAG}}
+    entrypoint: ["/app/updater/yt-dlp-updater.sh"]
+    command: ["run"]
+    restart: unless-stopped
+    environment:
+      WOTOHA_YTDLP_UPDATE_ENABLED: ${WOTOHA_YTDLP_UPDATE_ENABLED:-true}
+      WOTOHA_YTDLP_UPDATE_CHANNEL: ${WOTOHA_YTDLP_UPDATE_CHANNEL:-nightly}
+      WOTOHA_YTDLP_UPDATE_INTERVAL_SECONDS: ${WOTOHA_YTDLP_UPDATE_INTERVAL_SECONDS:-21600}
+    volumes:
+      - ${WOTOHA_DATA_DIR:-./data}/tools:/wotoha/tools:rw
+    read_only: true
+    tmpfs:
+      - /tmp:rw,exec,mode=1777,size=512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 10s
     logging:
       driver: json-file
       options:

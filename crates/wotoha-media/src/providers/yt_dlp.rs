@@ -11,7 +11,6 @@ use std::{
 };
 
 use serde::{Deserialize, Deserializer};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -27,6 +26,13 @@ use wotoha_core::{
     },
 };
 
+mod managed;
+
+use managed::{BackendSelection, ToolchainSelection};
+pub use managed::{
+    BackendSelection as YtDlpBackendSelection, ToolchainSelection as YtDlpToolchain, YtDlpOrigin,
+};
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONCURRENCY: usize = 2;
@@ -38,6 +44,8 @@ const TRANSIENT_EXTRACTION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(200), Duration::from_millis(500)];
 const YOUTUBE_RANGE_CHUNK_SIZE: u64 = 11_862_014;
 const FAST_YOUTUBE_EXTRACTOR_ARGS: &str = "youtube:skip=hls,dash";
+const DEFAULT_YOUTUBE_CLIENT: &str = "visionos";
+const MAX_YOUTUBE_CLIENT_BYTES: usize = 32;
 const PYTHON_WORKER_SCRIPT: &str = include_str!("yt_dlp_worker.py");
 const MAX_WORKER_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -46,6 +54,12 @@ pub enum YtDlpSite {
     YouTube,
     SoundCloud,
     X,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum YtDlpBackend {
+    Cli,
+    PythonWorker,
 }
 
 impl YtDlpSite {
@@ -105,6 +119,15 @@ fn is_x_missing_video_error(error: &YtDlpError) -> bool {
 
 static YTDLP_SLOTS: OnceLock<Semaphore> = OnceLock::new();
 static PYTHON_WORKERS: OnceCell<Arc<PythonWorkerPool>> = OnceCell::const_new();
+type LoggedBackendIdentity = (PathBuf, String, &'static str);
+type ManagedWorkerFailureKey = (PathBuf, String);
+static LOGGED_TOOLCHAINS: OnceLock<std::sync::Mutex<HashMap<&'static str, LoggedBackendIdentity>>> =
+    OnceLock::new();
+static MANAGED_WORKER_START_FAILURES: OnceLock<
+    std::sync::Mutex<HashMap<ManagedWorkerFailureKey, Instant>>,
+> = OnceLock::new();
+
+const MANAGED_WORKER_FAILURE_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum YtDlpError {
@@ -112,7 +135,7 @@ pub enum YtDlpError {
     NotConfigured,
     #[error("yt-dlp path must be absolute: {0}")]
     RelativePath(String),
-    #[error("managed yt-dlp override at {path} failed SHA-256 verification")]
+    #[error("managed yt-dlp version at {path} failed SHA-256 verification")]
     UnverifiedManagedTool { path: String },
     #[error("yt-dlp is unavailable at {path}: {source}")]
     Unavailable {
@@ -147,6 +170,8 @@ pub enum YtDlpError {
     PythonWorkerUnavailable,
     #[error("yt-dlp Python worker returned an invalid response")]
     PythonWorkerProtocol,
+    #[error("WOTOHA_YTDLP_YOUTUBE_CLIENT must be empty or match [a-z0-9_]{{1,32}}")]
+    YoutubeClientConfiguration,
 }
 
 impl YtDlpError {
@@ -176,6 +201,8 @@ struct YtDlpInfo {
     http_headers: Option<HashMap<String, String>>,
     filesize: Option<u64>,
     filesize_approx: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_available_at")]
+    available_at: Option<u64>,
     #[serde(default)]
     entries: Option<Vec<serde_json::Value>>,
 }
@@ -190,6 +217,53 @@ where
         serde_json::Value::Number(value) => Some(value.to_string()),
         _ => None,
     }))
+}
+
+fn deserialize_available_at<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Number(number)) = value else {
+        return Ok(None);
+    };
+    if let Some(seconds) = number.as_u64() {
+        return Ok(Some(seconds));
+    }
+    let Some(seconds) = number.as_f64() else {
+        return Ok(None);
+    };
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Ok(None);
+    }
+    let rounded = seconds.ceil();
+    if rounded >= u64::MAX as f64 {
+        return Ok(None);
+    }
+    Ok(Some(rounded as u64))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum YoutubeExtractionPass {
+    ConfiguredClient(String),
+    DefaultClients,
+    FullFormat,
+}
+
+impl YoutubeExtractionPass {
+    fn extractor_args(&self) -> Option<String> {
+        match self {
+            Self::ConfiguredClient(client) => {
+                Some(format!("youtube:player_client={client};skip=hls,dash"))
+            }
+            Self::DefaultClients => Some(FAST_YOUTUBE_EXTRACTOR_ARGS.to_owned()),
+            Self::FullFormat => None,
+        }
+    }
+
+    fn full_format(&self) -> bool {
+        matches!(self, Self::FullFormat)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,6 +327,8 @@ struct PythonWorker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     request_id: u64,
+    selection_path: PathBuf,
+    selection_version: String,
 }
 
 struct PythonWorkerLease {
@@ -272,23 +348,34 @@ impl Drop for PythonWorkerLease {
 }
 
 pub async fn probe(raw_url: &str, site: YtDlpSite) -> Result<TrackRequest, YtDlpError> {
+    let toolchain = managed::resolve_toolchain().await?;
     let info = match site {
-        YtDlpSite::YouTube => extract_with_format_fallback(raw_url).await?,
-        YtDlpSite::SoundCloud | YtDlpSite::X => extract_site_with_transient_retry(raw_url).await?,
+        YtDlpSite::YouTube => extract_with_format_fallback(raw_url, &toolchain, None, true).await?,
+        YtDlpSite::SoundCloud | YtDlpSite::X => {
+            extract_site_with_transient_retry(raw_url, &toolchain, None, true).await?
+        }
     };
     track_request_from_info(raw_url, info, site)
 }
 
 pub async fn refresh(request: &TrackRequest) -> Result<TrackRequest, YtDlpError> {
     let site = YtDlpSite::from_provider_id(request.provider_id.as_ref())?;
+    let toolchain = managed::resolve_toolchain().await?;
     let mut refreshed = track_request_from_info(
         request.requested_url.as_ref(),
         match site {
             YtDlpSite::YouTube => {
-                extract_with_format_fallback(request.canonical_url.as_ref()).await?
+                extract_with_format_fallback(request.canonical_url.as_ref(), &toolchain, None, true)
+                    .await?
             }
             YtDlpSite::SoundCloud | YtDlpSite::X => {
-                extract_site_with_transient_retry(request.canonical_url.as_ref()).await?
+                extract_site_with_transient_retry(
+                    request.canonical_url.as_ref(),
+                    &toolchain,
+                    None,
+                    true,
+                )
+                .await?
             }
         },
         site,
@@ -299,8 +386,16 @@ pub async fn refresh(request: &TrackRequest) -> Result<TrackRequest, YtDlpError>
     Ok(refreshed)
 }
 
-async fn extract_site_with_transient_retry(raw_url: &str) -> Result<YtDlpInfo, YtDlpError> {
-    retry_transient_with_delays(|| extract(raw_url, None)).await
+async fn extract_site_with_transient_retry(
+    raw_url: &str,
+    toolchain: &ToolchainSelection,
+    backend: Option<YtDlpBackend>,
+    allow_fallback: bool,
+) -> Result<YtDlpInfo, YtDlpError> {
+    retry_transient_with_delays(|| {
+        extract_with_toolchain(raw_url, None, false, toolchain, backend, allow_fallback)
+    })
+    .await
 }
 
 async fn retry_transient_with_delays<F, Fut>(mut attempt: F) -> Result<YtDlpInfo, YtDlpError>
@@ -346,8 +441,74 @@ fn is_transient_extraction_error(error: &YtDlpError) -> bool {
     .any(|marker| message.contains(marker))
 }
 
-async fn extract_with_format_fallback(raw_url: &str) -> Result<YtDlpInfo, YtDlpError> {
-    match extract(raw_url, Some(FAST_YOUTUBE_EXTRACTOR_ARGS)).await {
+async fn extract_with_format_fallback(
+    raw_url: &str,
+    toolchain: &ToolchainSelection,
+    backend: Option<YtDlpBackend>,
+    allow_fallback: bool,
+) -> Result<YtDlpInfo, YtDlpError> {
+    let client = configured_youtube_client()?;
+    run_youtube_passes(client, |pass| async move {
+        let extractor_args = pass.extractor_args();
+        extract_with_toolchain(
+            raw_url,
+            extractor_args.as_deref(),
+            pass.full_format(),
+            toolchain,
+            backend,
+            allow_fallback,
+        )
+        .await
+    })
+    .await
+}
+
+fn configured_youtube_client() -> Result<Option<String>, YtDlpError> {
+    let client = match env::var("WOTOHA_YTDLP_YOUTUBE_CLIENT") {
+        Ok(client) => Some(client),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => return Err(YtDlpError::YoutubeClientConfiguration),
+    };
+    parse_youtube_client(client)
+}
+
+fn parse_youtube_client(configured: Option<String>) -> Result<Option<String>, YtDlpError> {
+    let client = configured.unwrap_or_else(|| DEFAULT_YOUTUBE_CLIENT.to_owned());
+    if client.is_empty() {
+        return Ok(None);
+    }
+    if client.len() > MAX_YOUTUBE_CLIENT_BYTES
+        || !client
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(YtDlpError::YoutubeClientConfiguration);
+    }
+    Ok(Some(client))
+}
+
+async fn run_youtube_passes<F, Fut>(
+    configured_client: Option<String>,
+    mut extract: F,
+) -> Result<YtDlpInfo, YtDlpError>
+where
+    F: FnMut(YoutubeExtractionPass) -> Fut,
+    Fut: std::future::Future<Output = Result<YtDlpInfo, YtDlpError>>,
+{
+    if let Some(client) = configured_client {
+        match extract(YoutubeExtractionPass::ConfiguredClient(client)).await {
+            Ok(info) if info.url.as_deref().is_some_and(|url| !url.is_empty()) => return Ok(info),
+            Ok(_) => tracing::debug!(
+                reason = "missing_playable_format",
+                "configured YouTube client returned no playable format; trying default clients"
+            ),
+            Err(error) if should_stop_youtube_pass_fallback(&error) => return Err(error),
+            Err(_) => tracing::debug!("configured YouTube client failed; trying default clients"),
+        }
+        wotoha_core::operational_metrics::operational_metrics().record_yt_dlp_format_fallback();
+    }
+
+    match extract(YoutubeExtractionPass::DefaultClients).await {
         Ok(info) if info.url.as_deref().is_some_and(|url| !url.is_empty()) => Ok(info),
         Ok(_) => {
             wotoha_core::operational_metrics::operational_metrics().record_yt_dlp_format_fallback();
@@ -355,7 +516,7 @@ async fn extract_with_format_fallback(raw_url: &str) -> Result<YtDlpInfo, YtDlpE
                 reason = "missing_playable_format",
                 "YouTube fast extraction returned no playable format; retrying once with full format discovery"
             );
-            extract(raw_url, None).await
+            extract(YoutubeExtractionPass::FullFormat).await
         }
         Err(error) if should_retry_with_full_format_discovery(&error) => {
             wotoha_core::operational_metrics::operational_metrics().record_yt_dlp_format_fallback();
@@ -363,43 +524,105 @@ async fn extract_with_format_fallback(raw_url: &str) -> Result<YtDlpInfo, YtDlpE
                 reason = "requested_format_unavailable",
                 "YouTube fast extraction found no requested format; retrying once with full format discovery"
             );
-            extract(raw_url, None).await
+            extract(YoutubeExtractionPass::FullFormat).await
         }
         Err(error) => Err(error),
     }
 }
 
-async fn extract(raw_url: &str, extractor_args: Option<&str>) -> Result<YtDlpInfo, YtDlpError> {
+fn should_stop_youtube_pass_fallback(error: &YtDlpError) -> bool {
+    if matches!(error, YtDlpError::Busy(_) | YtDlpError::Timeout(_))
+        || is_transient_extraction_error(error)
+    {
+        return true;
+    }
+    let YtDlpError::Failed { message, .. } = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    ["429", "too many requests", "rate limit", "rate-limit"]
+        .iter()
+        .any(|marker| message.contains(marker))
+}
+
+async fn extract_with_toolchain(
+    raw_url: &str,
+    extractor_args: Option<&str>,
+    full_format: bool,
+    toolchain: &ToolchainSelection,
+    backend_override: Option<YtDlpBackend>,
+    allow_fallback: bool,
+) -> Result<YtDlpInfo, YtDlpError> {
     let slots = YTDLP_SLOTS.get_or_init(|| Semaphore::new(concurrency()));
     let _permit = timeout(QUEUE_TIMEOUT, slots.acquire())
         .await
         .map_err(|_| YtDlpError::Busy(QUEUE_TIMEOUT))?
         .expect("yt-dlp semaphore stays open");
-    if python_worker_requested()? {
-        return match extract_with_python_worker(raw_url, extractor_args.is_some()).await {
+    let backend = match backend_override {
+        Some(backend) => backend,
+        None if python_worker_requested()? => YtDlpBackend::PythonWorker,
+        None => YtDlpBackend::Cli,
+    };
+    if backend == YtDlpBackend::PythonWorker {
+        let managed_start_backoff = toolchain.python.origin == YtDlpOrigin::Managed
+            && managed_worker_start_failure_is_recent(&toolchain.python);
+        if managed_start_backoff && allow_fallback {
+            log_backend_selection("python-worker", &toolchain.image_python);
+        } else {
+            log_backend_selection("python-worker", &toolchain.python);
+        }
+        let mut result = if managed_start_backoff && allow_fallback {
+            Err(YtDlpError::PythonWorkerUnavailable)
+        } else {
+            extract_with_python_worker(raw_url, extractor_args, full_format, &toolchain.python)
+                .await
+        };
+        if allow_fallback
+            && toolchain.python.origin == YtDlpOrigin::Managed
+            && result.as_ref().is_err_and(is_worker_start_failure)
+        {
+            log_backend_selection("python-worker", &toolchain.image_python);
+            managed::warn_managed_once(
+                format!("python-worker:{}", toolchain.python.version),
+                &format!(
+                    "managed yt-dlp Python worker {} did not start; using image version",
+                    toolchain.python.version
+                ),
+            );
+            result = extract_with_python_worker(
+                raw_url,
+                extractor_args,
+                full_format,
+                &toolchain.image_python,
+            )
+            .await;
+        }
+        return match result {
             Ok(info) => Ok(info),
-            Err(error) if should_fallback_to_cli(&error) => {
+            Err(error) if allow_fallback && should_fallback_to_cli(&error) => {
+                log_backend_selection("cli", &toolchain.cli);
                 tracing::warn!(
                     reason = "python_worker_unavailable",
                     "yt-dlp Python worker unavailable; retrying once through the CLI backend"
                 );
                 wotoha_core::operational_metrics::operational_metrics()
                     .record_yt_dlp_worker_cli_fallback();
-                extract_with_cli(raw_url, extractor_args).await
+                extract_with_cli(raw_url, extractor_args, &toolchain.cli).await
             }
             Err(error) => Err(error),
         };
     }
-    extract_with_cli(raw_url, extractor_args).await
+    log_backend_selection("cli", &toolchain.cli);
+    extract_with_cli(raw_url, extractor_args, &toolchain.cli).await
 }
 
 async fn extract_with_cli(
     raw_url: &str,
     extractor_args: Option<&str>,
+    selection: &BackendSelection,
 ) -> Result<YtDlpInfo, YtDlpError> {
-    let executable = yt_dlp_path()?;
     let stdout = run_command(
-        &executable,
+        &selection.path,
         arguments(raw_url, cookies_file()?, extractor_args),
         extraction_timeout(),
     )
@@ -428,40 +651,128 @@ fn parse_python_worker_backend(backend: Option<&str>) -> Result<bool, YtDlpError
     }
 }
 
-async fn extract_with_python_worker(raw_url: &str, fast: bool) -> Result<YtDlpInfo, YtDlpError> {
+fn is_worker_start_failure(error: &YtDlpError) -> bool {
+    matches!(
+        error,
+        YtDlpError::PythonWorkerConfiguration
+            | YtDlpError::PythonWorkerUnavailable
+            | YtDlpError::PythonWorkerProtocol
+    )
+}
+
+fn remember_managed_worker_start_failure(selection: &BackendSelection) {
+    let failures = MANAGED_WORKER_START_FAILURES.get_or_init(Default::default);
+    failures
+        .lock()
+        .expect("yt-dlp worker failure cache lock poisoned")
+        .insert(
+            (selection.path.clone(), selection.version.clone()),
+            Instant::now(),
+        );
+}
+
+fn managed_worker_start_failure_is_recent(selection: &BackendSelection) -> bool {
+    let failures = MANAGED_WORKER_START_FAILURES.get_or_init(Default::default);
+    let now = Instant::now();
+    let mut failures = failures
+        .lock()
+        .expect("yt-dlp worker failure cache lock poisoned");
+    failures.retain(|_, failed_at| worker_start_failure_is_recent(*failed_at, now));
+    failures.contains_key(&(selection.path.clone(), selection.version.clone()))
+}
+
+fn worker_start_failure_is_recent(failed_at: Instant, now: Instant) -> bool {
+    now.duration_since(failed_at) < MANAGED_WORKER_FAILURE_BACKOFF
+}
+
+fn log_backend_selection(backend: &'static str, selection: &BackendSelection) -> bool {
+    let logged = LOGGED_TOOLCHAINS.get_or_init(Default::default);
+    let identity = (
+        selection.path.clone(),
+        selection.version.clone(),
+        selection.origin.as_str(),
+    );
+    let changed = {
+        let mut logged = logged.lock().expect("yt-dlp selection log lock poisoned");
+        if logged.get(backend) == Some(&identity) {
+            false
+        } else {
+            logged.insert(backend, identity);
+            true
+        }
+    };
+    if changed {
+        tracing::info!(
+            backend,
+            version = %selection.version,
+            origin = selection.origin.as_str(),
+            "selected yt-dlp version"
+        );
+    }
+    changed
+}
+
+async fn extract_with_python_worker(
+    raw_url: &str,
+    extractor_args: Option<&str>,
+    full_format: bool,
+    selection: &BackendSelection,
+) -> Result<YtDlpInfo, YtDlpError> {
     let pool = PYTHON_WORKERS
-        .get_or_try_init(|| async { PythonWorkerPool::start(concurrency()).await.map(Arc::new) })
-        .await?;
-    pool.extract(raw_url, fast).await
+        .get_or_init(|| async { Arc::new(PythonWorkerPool::start(concurrency())) })
+        .await;
+    pool.extract(raw_url, extractor_args, full_format, selection)
+        .await
 }
 
 impl PythonWorkerPool {
-    async fn start(worker_count: usize) -> Result<Self, YtDlpError> {
-        let workers =
-            futures::future::try_join_all((0..worker_count).map(|_| PythonWorker::start()))
-                .await?
-                .into_iter()
-                .map(|worker| Arc::new(Mutex::new(Some(worker))))
-                .collect();
-        Ok(Self {
+    fn start(worker_count: usize) -> Self {
+        let workers = (0..worker_count)
+            .map(|_| Arc::new(Mutex::new(None)))
+            .collect();
+        Self {
             workers,
             next_worker: AtomicUsize::new(0),
-        })
+        }
     }
 
-    async fn extract(&self, raw_url: &str, fast: bool) -> Result<YtDlpInfo, YtDlpError> {
+    async fn extract(
+        &self,
+        raw_url: &str,
+        extractor_args: Option<&str>,
+        full_format: bool,
+        selection: &BackendSelection,
+    ) -> Result<YtDlpInfo, YtDlpError> {
         let mut worker = PythonWorkerLease {
             guard: self.lock_available_worker().await,
             reusable: false,
         };
-        if worker.guard.is_none() {
-            *worker.guard = Some(PythonWorker::start().await?);
+        let selection_changed = worker.guard.as_ref().is_none_or(|current| {
+            managed::worker_selection_changed(
+                &current.selection_path,
+                &current.selection_version,
+                selection,
+            )
+        });
+        if selection_changed {
+            let replacement = match PythonWorker::start(selection).await {
+                Ok(replacement) => replacement,
+                Err(error) => {
+                    if selection.origin == YtDlpOrigin::Managed {
+                        remember_managed_worker_start_failure(selection);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(mut old) = worker.guard.replace(replacement) {
+                old.stop().await;
+            }
         }
         let result = worker
             .guard
             .as_mut()
             .expect("worker was started")
-            .extract(raw_url, fast)
+            .extract(raw_url, extractor_args, full_format)
             .await;
         worker.reusable = !matches!(
             &result,
@@ -487,10 +798,9 @@ impl PythonWorkerPool {
 }
 
 impl PythonWorker {
-    async fn start() -> Result<Self, YtDlpError> {
+    async fn start(selection: &BackendSelection) -> Result<Self, YtDlpError> {
         let python = python_path()?;
-        let expected_version = env::var("WOTOHA_YTDLP_PYTHON_EXPECTED_VERSION")
-            .map_err(|_| YtDlpError::PythonWorkerConfiguration)?;
+        let expected_version = &selection.version;
         let cookies = cookies_file()?;
         let deno = deno_path();
         let mut child = Command::new(python)
@@ -499,6 +809,12 @@ impl PythonWorker {
             .arg("-u")
             .arg("-c")
             .arg(PYTHON_WORKER_SCRIPT)
+            .arg(
+                selection
+                    .python_zipapp
+                    .as_ref()
+                    .map_or_else(String::new, |path| path.display().to_string()),
+            )
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -524,6 +840,8 @@ impl PythonWorker {
             stdin,
             stdout: BufReader::new(stdout),
             request_id: 0,
+            selection_path: selection.path.clone(),
+            selection_version: selection.version.clone(),
         };
         let init = serde_json::json!({
             "op": "init",
@@ -540,13 +858,11 @@ impl PythonWorker {
             read_worker_response(&mut worker.stdout).await
         })
         .await
-        .map_err(|_| YtDlpError::Timeout(extraction_timeout()))?
+        .map_err(|_| YtDlpError::PythonWorkerUnavailable)?
         .map_err(|_| YtDlpError::PythonWorkerUnavailable)?;
         let response: PythonWorkerResponse =
             serde_json::from_slice(&response).map_err(|_| YtDlpError::PythonWorkerProtocol)?;
-        if response.id != 0
-            || !response.ok
-            || response.version.as_deref() != Some(&expected_version)
+        if response.id != 0 || !response.ok || response.version.as_deref() != Some(expected_version)
         {
             let _ = worker.child.kill().await;
             let _ = worker.child.wait().await;
@@ -577,15 +893,16 @@ impl PythonWorker {
         Ok(worker)
     }
 
-    async fn extract(&mut self, raw_url: &str, fast: bool) -> Result<YtDlpInfo, YtDlpError> {
+    async fn extract(
+        &mut self,
+        raw_url: &str,
+        extractor_args: Option<&str>,
+        full_format: bool,
+    ) -> Result<YtDlpInfo, YtDlpError> {
         self.request_id = self.request_id.wrapping_add(1).max(1);
         let request_id = self.request_id;
-        let request = serde_json::json!({
-            "op": "extract",
-            "id": request_id,
-            "url": raw_url,
-            "fast": fast,
-        });
+        let request =
+            python_worker_extract_request(raw_url, request_id, extractor_args, full_format);
         let request_bytes =
             serde_json::to_vec(&request).map_err(|_| YtDlpError::PythonWorkerProtocol)?;
         let started_at = Instant::now();
@@ -691,6 +1008,21 @@ impl PythonWorker {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
+}
+
+fn python_worker_extract_request(
+    raw_url: &str,
+    id: u64,
+    extractor_args: Option<&str>,
+    full_format: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "op": "extract",
+        "id": id,
+        "url": raw_url,
+        "extractor_args": extractor_args,
+        "full_format": full_format,
+    })
 }
 
 fn sanitize_python_worker_error(error: Option<&str>) -> String {
@@ -896,7 +1228,7 @@ fn arguments(raw_url: &str, cookies: Option<PathBuf>, extractor_args: Option<&st
         "--format".into(),
         "bestaudio[protocol^=http]/bestaudio/best".into(),
     ];
-    if let Some(extractor_args) = extractor_args {
+    if let Some(extractor_args) = extractor_args.filter(|value| !value.is_empty()) {
         args.push("--extractor-args".into());
         args.push(extractor_args.to_owned());
     }
@@ -947,6 +1279,7 @@ fn track_request_from_info(
     site: YtDlpSite,
 ) -> Result<TrackRequest, YtDlpError> {
     let info = select_primary_video(info)?;
+    let available_at = info.available_at;
     let stream_url = info
         .url
         .filter(|url| !url.is_empty())
@@ -990,7 +1323,8 @@ fn track_request_from_info(
             },
             expires_at_unix,
         )
-    };
+    }
+    .with_available_at_unix(available_at);
     let author = info
         .uploader
         .filter(|v| !v.is_empty())
@@ -1150,75 +1484,27 @@ fn sanitize_headers(
     Ok(result)
 }
 
-pub fn resolve_ytdlp_path() -> Result<PathBuf, YtDlpError> {
-    resolve_ytdlp_path_with_candidates(
-        env::var_os("WOTOHA_YTDLP_PATH").map(PathBuf::from),
-        Path::new("/wotoha/tools/yt-dlp"),
-        Path::new("/wotoha/tools/yt-dlp.sha256"),
-        Path::new("/app/tools/yt-dlp-fallback"),
-    )
+pub async fn resolve_ytdlp_toolchain() -> Result<ToolchainSelection, YtDlpError> {
+    managed::resolve_toolchain().await
 }
 
-fn yt_dlp_path() -> Result<PathBuf, YtDlpError> {
-    resolve_ytdlp_path()
+pub async fn resolve_ytdlp_path() -> Result<PathBuf, YtDlpError> {
+    Ok(managed::resolve_toolchain().await?.cli.path)
 }
 
-fn resolve_ytdlp_path_with_candidates(
-    explicit: Option<PathBuf>,
-    managed: &Path,
-    managed_digest: &Path,
-    fallback: &Path,
-) -> Result<PathBuf, YtDlpError> {
-    let path = if let Some(path) = explicit {
-        path
-    } else if managed.is_file() {
-        match verified_managed_ytdlp_override(managed, managed_digest) {
-            Ok(Some(path)) => path,
-            Ok(None) => unreachable!("managed yt-dlp was checked as a regular file"),
-            Err(error) => {
-                eprintln!(
-                    "wotoha: ignoring invalid managed yt-dlp override at {} ({error}); continuing with fallback resolution",
-                    managed.display()
-                );
-                fallback
-                    .is_file()
-                    .then(|| fallback.to_path_buf())
-                    .ok_or(YtDlpError::NotConfigured)?
-            }
-        }
-    } else {
-        fallback
-            .is_file()
-            .then(|| fallback.to_path_buf())
-            .ok_or(YtDlpError::NotConfigured)?
+pub async fn probe_ytdlp_version_dir(
+    raw_url: &str,
+    backend: YtDlpBackend,
+    directory: &Path,
+) -> Result<TrackRequest, YtDlpError> {
+    let selection = managed::verified_directory(directory).await?;
+    let toolchain = ToolchainSelection {
+        cli: selection.clone(),
+        python: selection.clone(),
+        image_python: selection,
     };
-    if !path.is_absolute() {
-        return Err(YtDlpError::RelativePath(path.display().to_string()));
-    }
-    Ok(path.to_path_buf())
-}
-
-fn verified_managed_ytdlp_override(
-    path: &Path,
-    digest_path: &Path,
-) -> Result<Option<PathBuf>, YtDlpError> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let expected = std::fs::read_to_string(digest_path)
-        .ok()
-        .and_then(|contents| contents.split_whitespace().next().map(str::to_owned));
-    let actual = std::fs::read(path)
-        .ok()
-        .map(|contents| format!("{:x}", Sha256::digest(contents)))
-        .unwrap_or_default();
-    if expected.as_deref() == Some(actual.as_str()) {
-        Ok(Some(path.to_path_buf()))
-    } else {
-        Err(YtDlpError::UnverifiedManagedTool {
-            path: path.display().to_string(),
-        })
-    }
+    let info = extract_with_format_fallback(raw_url, &toolchain, Some(backend), false).await?;
+    track_request_from_info(raw_url, info, YtDlpSite::YouTube)
 }
 
 fn cookies_file() -> Result<Option<PathBuf>, YtDlpError> {
@@ -1349,6 +1635,222 @@ fn is_googlevideo_url(raw_url: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn info(url: Option<&str>) -> YtDlpInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": "video-id",
+            "title": "track",
+            "url": url,
+            "protocol": "https"
+        }))
+        .unwrap()
+    }
+
+    fn failed(message: &str) -> YtDlpError {
+        YtDlpError::Failed {
+            status: "1".to_owned(),
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn youtube_client_configuration_defaults_disables_and_validates() {
+        let too_long = "x".repeat(33);
+        assert_eq!(
+            parse_youtube_client(None).unwrap().as_deref(),
+            Some("visionos")
+        );
+        assert_eq!(parse_youtube_client(Some(String::new())).unwrap(), None);
+        assert_eq!(
+            parse_youtube_client(Some("tvhtml5".to_owned())).unwrap(),
+            Some("tvhtml5".to_owned())
+        );
+        for invalid in ["VisionOS", "client-name", "a.b", too_long.as_str()] {
+            assert!(matches!(
+                parse_youtube_client(Some(invalid.to_owned())),
+                Err(YtDlpError::YoutubeClientConfiguration)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_configured_client_failure_uses_the_default_pass() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let result = run_youtube_passes(Some("visionos".to_owned()), {
+            let calls = Arc::clone(&calls);
+            move |args| {
+                let call_number = {
+                    let mut calls = calls.lock().unwrap();
+                    calls.push(args.clone());
+                    calls.len()
+                };
+                async move {
+                    if call_number == 1 {
+                        Err(failed("ordinary extraction failure"))
+                    } else {
+                        Ok(info(Some("https://media.example.invalid/video")))
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                YoutubeExtractionPass::ConfiguredClient("visionos".to_owned()),
+                YoutubeExtractionPass::DefaultClients,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn youtube_passes_stop_for_rate_limit_timeout_and_transient_errors() {
+        for error in [
+            failed("HTTP Error 429: Too Many Requests"),
+            YtDlpError::Timeout(Duration::from_secs(25)),
+            failed("connection reset by peer"),
+        ] {
+            assert!(should_stop_youtube_pass_fallback(&error));
+            let calls = Arc::new(std::sync::Mutex::new(0));
+            let result = run_youtube_passes(Some("visionos".to_owned()), {
+                let calls = Arc::clone(&calls);
+                move |_| {
+                    *calls.lock().unwrap() += 1;
+                    let error = match &error {
+                        YtDlpError::Busy(delay) => YtDlpError::Busy(*delay),
+                        YtDlpError::Timeout(delay) => YtDlpError::Timeout(*delay),
+                        YtDlpError::Failed { status, message } => YtDlpError::Failed {
+                            status: status.clone(),
+                            message: message.clone(),
+                        },
+                        _ => unreachable!(),
+                    };
+                    async move { Err(error) }
+                }
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(*calls.lock().unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_full_format_pass_runs_only_after_default_format_failure() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let result = run_youtube_passes(None, {
+            let calls = Arc::clone(&calls);
+            move |args| {
+                calls.lock().unwrap().push(args.clone());
+                async move {
+                    if args == YoutubeExtractionPass::DefaultClients {
+                        Err(failed("Requested format is not available"))
+                    } else {
+                        Ok(info(Some("https://media.example.invalid/full")))
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                YoutubeExtractionPass::DefaultClients,
+                YoutubeExtractionPass::FullFormat,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_youtube_pass_has_valid_cli_and_python_worker_arguments() {
+        let passes = [
+            YoutubeExtractionPass::ConfiguredClient("visionos".to_owned()),
+            YoutubeExtractionPass::DefaultClients,
+            YoutubeExtractionPass::FullFormat,
+        ];
+        let expected_args = [
+            Some("youtube:player_client=visionos;skip=hls,dash"),
+            Some(FAST_YOUTUBE_EXTRACTOR_ARGS),
+            None,
+        ];
+        for (pass, expected) in passes.iter().zip(expected_args) {
+            let cli = arguments(
+                "https://www.youtube.com/watch?v=x",
+                None,
+                pass.extractor_args().as_deref(),
+            );
+            if let Some(expected) = expected {
+                assert!(
+                    cli.windows(2)
+                        .any(|pair| { pair == ["--extractor-args", expected] })
+                );
+            } else {
+                assert!(!cli.iter().any(|argument| argument == "--extractor-args"));
+            }
+            let worker = python_worker_extract_request(
+                "https://www.youtube.com/watch?v=x",
+                1,
+                pass.extractor_args().as_deref(),
+                pass.full_format(),
+            );
+            assert_eq!(
+                worker["extractor_args"],
+                expected
+                    .map(serde_json::Value::from)
+                    .unwrap_or(serde_json::Value::Null)
+            );
+            assert_eq!(worker["full_format"], pass.full_format());
+        }
+    }
+
+    #[test]
+    fn managed_worker_start_failures_are_cached_per_selection_for_ten_minutes() {
+        let first = BackendSelection {
+            path: PathBuf::from("/tools/versions/2026.12.28/yt-dlp"),
+            version: "2026.12.28".to_owned(),
+            origin: YtDlpOrigin::Managed,
+            python_zipapp: Some(PathBuf::from("/tools/versions/2026.12.28/yt-dlp")),
+        };
+        let changed = BackendSelection {
+            path: PathBuf::from("/tools/versions/2026.12.29/yt-dlp"),
+            version: "2026.12.29".to_owned(),
+            origin: YtDlpOrigin::Managed,
+            python_zipapp: Some(PathBuf::from("/tools/versions/2026.12.29/yt-dlp")),
+        };
+        remember_managed_worker_start_failure(&first);
+        assert!(managed_worker_start_failure_is_recent(&first));
+        assert!(!managed_worker_start_failure_is_recent(&changed));
+
+        let now = Instant::now();
+        assert!(worker_start_failure_is_recent(
+            now - Duration::from_secs(599),
+            now
+        ));
+        assert!(!worker_start_failure_is_recent(
+            now - MANAGED_WORKER_FAILURE_BACKOFF,
+            now
+        ));
+    }
+
+    #[test]
+    fn selected_backend_logging_suppresses_unchanged_versions() {
+        let first = BackendSelection {
+            path: PathBuf::from("/tools/versions/2026.12.28/yt-dlp_linux"),
+            version: "2026.12.28".to_owned(),
+            origin: YtDlpOrigin::Managed,
+            python_zipapp: None,
+        };
+        let changed = BackendSelection {
+            path: PathBuf::from("/app/tools/yt-dlp-fallback"),
+            version: "2026.07.23".to_owned(),
+            origin: YtDlpOrigin::Image,
+            python_zipapp: None,
+        };
+        assert!(log_backend_selection("yt-dlp-selection-test", &first));
+        assert!(!log_backend_selection("yt-dlp-selection-test", &first));
+        assert!(log_backend_selection("yt-dlp-selection-test", &changed));
+    }
+
     #[test]
     fn python_worker_is_opt_in_and_rejects_unknown_backends() {
         assert!(!parse_python_worker_backend(None).unwrap());
@@ -1460,6 +1962,9 @@ mod tests {
     #[test]
     fn python_worker_limits_playlist_extraction_to_the_first_item() {
         assert!(PYTHON_WORKER_SCRIPT.contains("\"playlist_items\": \"1\""));
+        assert!(PYTHON_WORKER_SCRIPT.contains("request.get(\"extractor_args\")"));
+        assert!(PYTHON_WORKER_SCRIPT.contains("request.get(\"full_format\") is True"));
+        assert!(PYTHON_WORKER_SCRIPT.contains("sys.path.insert(0, sys.argv[1])"));
     }
 
     #[test]
@@ -1752,6 +2257,50 @@ mod tests {
     }
 
     #[test]
+    fn youtube_available_at_is_carried_to_the_prepared_source() {
+        let info = serde_json::from_value(serde_json::json!({
+            "id": "video-id",
+            "title": "Title",
+            "webpage_url": "https://www.youtube.com/watch?v=video-id",
+            "url": "https://rr1.googlevideo.com/videoplayback",
+            "protocol": "https",
+            "available_at": 1800000000
+        }))
+        .unwrap();
+        let request =
+            track_request_from_info("https://youtu.be/video-id", info, YtDlpSite::YouTube).unwrap();
+        assert_eq!(request.prepared.available_at_unix(), Some(1_800_000_000));
+    }
+
+    #[test]
+    fn available_at_rounds_finite_non_negative_numbers_and_ignores_other_values() {
+        for (value, expected) in [
+            (serde_json::json!(42.1), Some(43)),
+            (serde_json::json!(42.0), Some(42)),
+            (serde_json::json!(0.0), Some(0)),
+            (serde_json::json!(-0.5), None),
+            (serde_json::json!("later"), None),
+            (serde_json::json!(true), None),
+            (serde_json::json!({"seconds": 42}), None),
+            (serde_json::Value::Null, None),
+        ] {
+            let parsed = serde_json::from_value::<YtDlpInfo>(serde_json::json!({
+                "id": "video-id",
+                "url": "https://media.example.invalid/audio",
+                "available_at": value,
+            }))
+            .unwrap();
+            assert_eq!(parsed.available_at, expected, "value={value}");
+        }
+        let missing = serde_json::from_value::<YtDlpInfo>(serde_json::json!({
+            "id": "video-id",
+            "url": "https://media.example.invalid/audio",
+        }))
+        .unwrap();
+        assert_eq!(missing.available_at, None);
+    }
+
+    #[test]
     fn an_x_post_without_video_keeps_the_provider_error_text() {
         let info = serde_json::from_value(serde_json::json!({
             "id": "12345",
@@ -1901,132 +2450,6 @@ mod tests {
         assert!(!is_googlevideo_url(
             "https://googlevideo.com.example.test/videoplayback"
         ));
-    }
-
-    fn resolution_directory(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!(
-            "wotoha-ytdlp-resolution-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        directory
-    }
-
-    fn write_digest(path: &Path, digest_path: &Path) {
-        let contents = std::fs::read(path).unwrap();
-        std::fs::write(
-            digest_path,
-            format!("{:x}  {}\n", Sha256::digest(contents), path.display()),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn explicit_ytdlp_override_wins_and_must_be_absolute() {
-        let directory = resolution_directory("explicit");
-        let managed = directory.join("managed");
-        let digest = directory.join("managed.sha256");
-        let fallback = directory.join("fallback");
-        std::fs::write(&managed, b"managed").unwrap();
-        write_digest(&managed, &digest);
-        std::fs::write(&fallback, b"fallback").unwrap();
-
-        assert_eq!(
-            resolve_ytdlp_path_with_candidates(
-                Some(directory.join("administrator")),
-                &managed,
-                &digest,
-                &fallback,
-            )
-            .unwrap(),
-            directory.join("administrator")
-        );
-        assert!(matches!(
-            resolve_ytdlp_path_with_candidates(
-                Some(PathBuf::from("relative/yt-dlp")),
-                &managed,
-                &digest,
-                &fallback,
-            ),
-            Err(YtDlpError::RelativePath(_))
-        ));
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn valid_managed_override_beats_image_fallback() {
-        let directory = resolution_directory("managed");
-        let managed = directory.join("managed");
-        let digest = directory.join("managed.sha256");
-        let fallback = directory.join("fallback");
-        std::fs::write(&managed, b"managed").unwrap();
-        write_digest(&managed, &digest);
-        std::fs::write(&fallback, b"fallback").unwrap();
-
-        assert_eq!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
-            managed
-        );
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn no_managed_override_requires_image_fallback() {
-        let directory = resolution_directory("fallback");
-        let managed = directory.join("missing-managed");
-        let digest = directory.join("missing-managed.sha256");
-        let fallback = directory.join("fallback");
-        std::fs::write(&fallback, b"fallback").unwrap();
-
-        assert_eq!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
-            fallback
-        );
-        let _ = std::fs::remove_file(&fallback);
-        assert!(matches!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback),
-            Err(YtDlpError::NotConfigured)
-        ));
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn invalid_managed_digest_uses_image_fallback() {
-        let directory = resolution_directory("invalid");
-        let managed = directory.join("managed");
-        let digest = directory.join("managed.sha256");
-        let fallback = directory.join("fallback");
-        std::fs::write(&managed, b"managed").unwrap();
-        std::fs::write(
-            &digest,
-            format!("{}  {}\n", "0".repeat(64), managed.display()),
-        )
-        .unwrap();
-        std::fs::write(&fallback, b"fallback").unwrap();
-
-        assert_eq!(
-            resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
-            fallback
-        );
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn resolver_order_is_deterministic_when_candidates_are_repeated() {
-        let directory = resolution_directory("deterministic");
-        let managed = directory.join("managed");
-        let digest = directory.join("managed.sha256");
-        let fallback = directory.join("fallback");
-        std::fs::write(&fallback, b"fallback").unwrap();
-
-        for _ in 0..8 {
-            assert_eq!(
-                resolve_ytdlp_path_with_candidates(None, &managed, &digest, &fallback).unwrap(),
-                fallback
-            );
-        }
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[cfg(unix)]
