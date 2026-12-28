@@ -553,6 +553,8 @@ pub struct TrackStartOptions {
     pub prefetch_after: Option<Duration>,
     pub transition_after: Option<Duration>,
     pub source_start: Duration,
+    /// Seek a restored source's container before audio is handed to Songbird.
+    pub seek_container_before_playback: bool,
     pub tempo_envelope: Option<TempoEnvelope>,
     pub equalizer_enabled: bool,
     pub equalizer_transition: Option<EqTransition>,
@@ -565,6 +567,7 @@ impl Default for TrackStartOptions {
             prefetch_after: None,
             transition_after: None,
             source_start: Duration::ZERO,
+            seek_container_before_playback: false,
             tempo_envelope: None,
             equalizer_enabled: false,
             equalizer_transition: None,
@@ -604,6 +607,12 @@ pub trait VoiceRuntime: Clone + Send + Sync + 'static {
     /// obtaining a fresh provider source.  The playback layer enforces the
     /// one-refresh limit; runtimes must not perform retries themselves.
     fn is_retryable_playback_error(&self, _error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Returns true when a restored source failed before its first audio was
+    /// handed to Songbird and should be retried from the beginning.
+    fn is_restored_source_start_error(&self, _error: &Self::Error) -> bool {
         false
     }
 

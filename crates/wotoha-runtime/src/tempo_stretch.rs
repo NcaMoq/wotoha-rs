@@ -1,16 +1,27 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use songbird::input::{AsyncAdapterStream, AsyncReadOnlySource, Input, LiveInput, RawAdapter};
-use symphonia::core::{audio::SampleBuffer, errors::Error as SymphoniaError};
+use songbird::input::{
+    AsyncAdapterStream, AsyncReadOnlySource, Input, LiveInput, Parsed, RawAdapter,
+};
+use symphonia::core::{
+    audio::SampleBuffer,
+    errors::Error as SymphoniaError,
+    formats::{SeekMode, SeekTo},
+    units::Time,
+};
 use timestretch::{StreamProcessor, StretchError};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use wotoha_core::automix::TempoEnvelope;
+
+use crate::{seekable_http::BUFFER_BYTES, stream_error::HttpStreamError};
 
 use crate::transition_dsp::{EqualizerControl, OutputTimeline, ThreeBandEqualizer};
 
@@ -169,6 +180,303 @@ pub(crate) fn build_trimmed_input_with_equalizer(
         }
     });
     Ok(output)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RestoredStartError {
+    pub(crate) message: String,
+    pub(crate) http_status: Option<u16>,
+}
+
+const RESTORED_SEEK_PREROLL: Duration = Duration::from_millis(250);
+
+/// Seek and decode the first restored audio on a blocking worker before the
+/// resulting stream can be handed to Songbird's mixer.
+pub(crate) async fn build_seeked_input_with_equalizer(
+    input: Input,
+    source_start: Duration,
+    equalizer: Option<EqualizerControl>,
+    source_cancellation: CancellationToken,
+    buffer_limit: Arc<AtomicUsize>,
+    timeout: Duration,
+) -> Result<Input, RestoredStartError> {
+    let Input::Live(LiveInput::Parsed(parsed), _) = input else {
+        return Err(RestoredStartError {
+            message: "restored source must be parsed before seeking".into(),
+            http_status: None,
+        });
+    };
+    let sample_rate = parsed
+        .decoder
+        .codec_params()
+        .sample_rate
+        .filter(|rate| *rate > 0)
+        .ok_or_else(|| RestoredStartError {
+            message: "restored source seek requires a known sample rate".into(),
+            http_status: None,
+        })?;
+    let channels = output_channel_count(
+        parsed
+            .decoder
+            .codec_params()
+            .channels
+            .map(|channels| channels.count()),
+    );
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (reader, writer) = tokio::io::duplex(384 * 1024);
+    let source = AsyncReadOnlySource::new(CancelOnDropReader {
+        inner: reader,
+        cancelled: cancelled.clone(),
+    });
+    let adapter = AsyncAdapterStream::new(Box::new(source), 128 * 1024);
+    let output: Input = RawAdapter::new(adapter, sample_rate, channels as u32).into();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let worker = PcmWorker {
+        writer,
+        source_start,
+        source_skip_frames: 0,
+        output_channels: channels,
+        cancelled: cancelled.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        equalizer,
+    };
+    let worker_cancelled = cancelled.clone();
+    let warning_cancelled = worker_cancelled.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let mut ready_tx = Some(ready_tx);
+        let result =
+            decode_after_container_seek(parsed, worker, sample_rate, &buffer_limit, &mut ready_tx);
+        if let Err(error) = &result {
+            if let Some(ready_tx) = ready_tx.take() {
+                let _ = ready_tx.send(Err(error.clone()));
+            } else if !warning_cancelled.load(Ordering::Relaxed) {
+                tracing::warn!(
+                    error = error.message.as_str(),
+                    "restored source decoder stopped"
+                );
+            }
+        }
+        result
+    });
+
+    match tokio::time::timeout(timeout, ready_rx).await {
+        Ok(Ok(Ok(()))) => {
+            drop(task);
+            Ok(output)
+        }
+        Ok(Ok(Err(error))) => {
+            worker_cancelled.store(true, Ordering::Relaxed);
+            source_cancellation.cancel();
+            drop(output);
+            let _ = task.await;
+            Err(error)
+        }
+        Ok(Err(_)) => {
+            worker_cancelled.store(true, Ordering::Relaxed);
+            source_cancellation.cancel();
+            drop(output);
+            let _ = task.await;
+            Err(RestoredStartError {
+                message: "restored source worker ended before producing audio".into(),
+                http_status: None,
+            })
+        }
+        Err(_) => {
+            worker_cancelled.store(true, Ordering::Relaxed);
+            source_cancellation.cancel();
+            drop(output);
+            let _ = task.await;
+            Err(RestoredStartError {
+                message: "restored source seek and first decode exceeded its deadline".into(),
+                http_status: None,
+            })
+        }
+    }
+}
+
+fn decode_after_container_seek(
+    mut parsed: Parsed,
+    mut worker: PcmWorker,
+    sample_rate: u32,
+    buffer_limit: &AtomicUsize,
+    ready_tx: &mut Option<oneshot::Sender<Result<(), RestoredStartError>>>,
+) -> Result<(), RestoredStartError> {
+    let time_base = parsed
+        .format
+        .tracks()
+        .iter()
+        .find(|track| track.id == parsed.track_id)
+        .and_then(|track| track.codec_params.time_base)
+        .ok_or_else(|| RestoredStartError {
+            message: "restored source seek requires a container time base".into(),
+            http_status: None,
+        })?;
+    // Seek just before the saved timestamp so demuxers that land on the first
+    // packet after the requested timestamp still leave a packet-boundary tail
+    // to trim exactly to the saved position.
+    let seek_time = worker.source_start.saturating_sub(RESTORED_SEEK_PREROLL);
+    let seeked = parsed
+        .format
+        .seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::from(seek_time),
+                track_id: Some(parsed.track_id),
+            },
+        )
+        .map_err(restored_seek_error)?;
+    let requested_seconds = worker.source_start.as_secs_f64();
+    let actual_time = time_base.calc_time(seeked.actual_ts);
+    let actual_seconds = actual_time.seconds as f64 + actual_time.frac;
+    if seeked.track_id != parsed.track_id {
+        return Err(RestoredStartError {
+            message: "container seek selected a different audio track".into(),
+            http_status: None,
+        });
+    }
+    parsed.decoder.reset();
+    buffer_limit.store(BUFFER_BYTES, Ordering::Release);
+
+    let delta_seconds = requested_seconds - actual_seconds;
+    if !delta_seconds.is_finite() || delta_seconds < -1.0 / f64::from(sample_rate) {
+        return Err(RestoredStartError {
+            message: format!(
+                "container seek landed after the requested position (actual={actual_seconds:.9}s, requested={requested_seconds:.9}s)"
+            ),
+            http_status: None,
+        });
+    }
+    let timestamp_tick = time_base.calc_time(1);
+    let timestamp_uncertainty_frames =
+        ((timestamp_tick.seconds as f64 + timestamp_tick.frac) * f64::from(sample_rate)).ceil();
+    let remaining_frames = (delta_seconds.max(0.0) * f64::from(sample_rate)).ceil();
+    if remaining_frames + timestamp_uncertainty_frames > usize::MAX as f64 {
+        return Err(RestoredStartError {
+            message: "container seek remainder exceeds decoder limits".into(),
+            http_status: None,
+        });
+    }
+    // Packet timestamps are quantized to the container time base. Starting
+    // from the preceding packet can therefore leave up to one timestamp tick
+    // of pre-position audio in the first decoded block.
+    worker.source_skip_frames = remaining_frames as usize + timestamp_uncertainty_frames as usize;
+    let mut equalizer = worker.equalizer.take().map(|control| {
+        StreamEqualizer::new(
+            control,
+            sample_rate,
+            worker.output_channels,
+            OutputTimeline::trimmed(worker.source_start),
+        )
+    });
+
+    loop {
+        if worker.cancelled.load(Ordering::Relaxed) {
+            return Err(RestoredStartError {
+                message: "restored source seek was cancelled".into(),
+                http_status: None,
+            });
+        }
+        let packet = match parsed.format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                if ready_tx.is_some() {
+                    return Err(RestoredStartError {
+                        message: "container seek produced no decodable audio packet".into(),
+                        http_status: None,
+                    });
+                }
+                break;
+            }
+            Err(error) => return Err(restored_seek_error(error)),
+        };
+        if packet.track_id() != parsed.track_id {
+            continue;
+        }
+        let decoded = match parsed.decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(error) => return Err(restored_seek_error(error)),
+        };
+        let input_channels = decoded.spec().channels.count();
+        if input_channels == 0 {
+            return Err(RestoredStartError {
+                message: "decoded restored audio has no channels".into(),
+                http_status: None,
+            });
+        }
+        let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        buffer.copy_interleaved_ref(decoded);
+        let available_frames = buffer.samples().len() / input_channels;
+        let skip_frames = worker.source_skip_frames.min(available_frames);
+        worker.source_skip_frames -= skip_frames;
+        let source = &buffer.samples()[skip_frames * input_channels..];
+        if source.is_empty() {
+            continue;
+        }
+        let mut normalized = Vec::new();
+        let samples = normalize_channels(
+            source,
+            input_channels,
+            worker.output_channels,
+            &mut normalized,
+        )
+        .map_err(|message| RestoredStartError {
+            message,
+            http_status: None,
+        })?;
+        let mut discard = 0;
+        if let Some(equalizer) = equalizer.as_mut() {
+            let mut samples = samples.to_vec();
+            write_pcm_with_equalizer(
+                &mut worker.writer,
+                &mut samples,
+                &mut discard,
+                &worker.cancelled,
+                &worker.runtime,
+                worker.output_channels,
+                Some(equalizer),
+            )
+            .map_err(|message| RestoredStartError {
+                message,
+                http_status: None,
+            })?;
+        } else {
+            write_pcm(
+                &mut worker.writer,
+                samples,
+                &mut discard,
+                &worker.cancelled,
+                &worker.runtime,
+                worker.output_channels,
+            )
+            .map_err(|message| RestoredStartError {
+                message,
+                http_status: None,
+            })?;
+        }
+        if let Some(ready_tx) = ready_tx.take() {
+            let _ = ready_tx.send(Ok(()));
+        }
+    }
+    let _ = worker.runtime.block_on(worker.writer.shutdown());
+    Ok(())
+}
+
+fn restored_seek_error(error: SymphoniaError) -> RestoredStartError {
+    let http_status = match &error {
+        SymphoniaError::IoError(error) => error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<HttpStreamError>())
+            .map(|error| error.status()),
+        _ => None,
+    };
+    RestoredStartError {
+        message: error.to_string(),
+        http_status,
+    }
 }
 
 fn output_channel_count(metadata_channels: Option<usize>) -> usize {

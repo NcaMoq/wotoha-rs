@@ -127,7 +127,7 @@ fn is_audio_track(track: &Track) -> bool {
 }
 
 fn duration_from_codec_params(params: &CodecParameters) -> Option<Duration> {
-    if params.codec == CODEC_TYPE_OPUS {
+    if params.codec == CODEC_TYPE_OPUS && params.time_base.is_none() {
         return None;
     }
     let frames = params.n_frames?;
@@ -561,6 +561,13 @@ mod tests {
         ));
         assert_eq!(
             probe_duration_from_source(Box::new(opus_webm), "video.webm"),
+            Some(Duration::from_millis(2_008))
+        );
+        let streamed_webm = CursorSource(Cursor::new(
+            include_bytes!("../../../wotoha-runtime/fixtures/attachments/streamed.webm").as_slice(),
+        ));
+        assert_eq!(
+            probe_duration_from_source(Box::new(streamed_webm), "streamed.webm"),
             None
         );
 
@@ -582,8 +589,32 @@ mod tests {
         let mut opus = CodecParameters::new();
         opus.for_codec(symphonia::core::codecs::CODEC_TYPE_OPUS)
             .with_sample_rate(48_000)
+            .with_time_base(symphonia::core::units::TimeBase::new(1, 48_000))
             .with_n_frames(48_000 * 60);
-        assert_eq!(duration_from_codec_params(&opus), None);
+        assert_eq!(
+            duration_from_codec_params(&opus),
+            Some(Duration::from_secs(60))
+        );
+
+        let mut opus_webm_without_length = CodecParameters::new();
+        opus_webm_without_length
+            .for_codec(symphonia::core::codecs::CODEC_TYPE_OPUS)
+            .with_sample_rate(48_000)
+            .with_time_base(symphonia::core::units::TimeBase::new(1, 1_000));
+        assert_eq!(duration_from_codec_params(&opus_webm_without_length), None);
+    }
+
+    #[test]
+    fn probes_ogg_opus_duration_from_container_metadata() {
+        let opus = CursorSource(Cursor::new(
+            include_bytes!("../../../wotoha-runtime/fixtures/attachments/tone.opus").as_slice(),
+        ));
+        let duration = probe_duration_from_source(Box::new(opus), "tone.opus")
+            .expect("Ogg Opus should report a container duration");
+        assert!(
+            (duration.as_secs_f64() - 0.5065).abs() < 0.01,
+            "{duration:?}"
+        );
     }
 
     #[tokio::test]

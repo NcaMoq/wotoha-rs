@@ -247,6 +247,7 @@ struct PlayPanelRequest<'a> {
     public_defer: bool,
     reported_now_playing: bool,
     private_reply: Option<String>,
+    private_reply_outcome: Option<PlayReplyOutcome>,
     original_defer_deleted: bool,
     update_summary_sent: bool,
 }
@@ -255,6 +256,41 @@ struct PlayPanelRequest<'a> {
 enum EphemeralReplyCleanup {
     Keep,
     DeleteAfterDelay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlayReplyOutcome {
+    Success,
+    PartialFailure,
+    Failure,
+    LimitOnly,
+}
+
+impl PlayReplyOutcome {
+    fn color(self) -> u32 {
+        match self {
+            Self::Success | Self::LimitOnly => COLOR_INFO,
+            Self::PartialFailure | Self::Failure => COLOR_ERROR,
+        }
+    }
+}
+
+fn play_reply_embed(message: &str, outcome: PlayReplyOutcome) -> CreateEmbed {
+    CreateEmbed::new()
+        .description(message)
+        .color(Colour::new(outcome.color()))
+}
+
+fn batch_reply_outcome(added: usize, failed: usize, omitted: usize) -> PlayReplyOutcome {
+    if added == 0 {
+        PlayReplyOutcome::Failure
+    } else if failed > 0 {
+        PlayReplyOutcome::PartialFailure
+    } else if omitted > 0 {
+        PlayReplyOutcome::LimitOnly
+    } else {
+        PlayReplyOutcome::Success
+    }
 }
 
 fn ephemeral_reply_cleanup(has_additional_failure_sentence: bool) -> EphemeralReplyCleanup {
@@ -905,14 +941,39 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             self.schedule_idle_panel_delete(ctx, guild_key, current_panel.message_id);
             drop(_panel_guard);
             let response = if play.public_defer && !play.original_defer_deleted {
-                respond_to_public_play_defer_content(ctx, command, reply, cleanup, &self.startup)
-                    .await
+                respond_to_public_play_defer_content(
+                    ctx,
+                    command,
+                    reply,
+                    play.private_reply_outcome
+                        .unwrap_or(PlayReplyOutcome::Success),
+                    cleanup,
+                    &self.startup,
+                )
+                .await
             } else if play.original_defer_deleted {
-                respond_to_ephemeral_play_followup(ctx, command, reply, cleanup, &self.startup)
-                    .await
+                respond_to_ephemeral_play_followup(
+                    ctx,
+                    command,
+                    reply,
+                    play.private_reply_outcome
+                        .unwrap_or(PlayReplyOutcome::Success),
+                    cleanup,
+                    &self.startup,
+                )
+                .await
             } else {
-                respond_to_deferred_play_message(ctx, command, false, reply, cleanup, &self.startup)
-                    .await
+                respond_to_deferred_play_message(
+                    ctx,
+                    command,
+                    false,
+                    reply,
+                    play.private_reply_outcome
+                        .unwrap_or(PlayReplyOutcome::Success),
+                    cleanup,
+                    &self.startup,
+                )
+                .await
             };
             if play.update_summary_sent {
                 let gateway = self.clone();
@@ -1001,6 +1062,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -1012,6 +1074,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -1022,6 +1085,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     false,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -1043,14 +1107,24 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             if !play.public_defer {
                 let _ = message.delete(&ctx.http).await;
                 if play.original_defer_deleted {
-                    respond_to_ephemeral_play_followup(ctx, command, reply, cleanup, &self.startup)
-                        .await?;
+                    respond_to_ephemeral_play_followup(
+                        ctx,
+                        command,
+                        reply,
+                        play.private_reply_outcome
+                            .unwrap_or(PlayReplyOutcome::Success),
+                        cleanup,
+                        &self.startup,
+                    )
+                    .await?;
                 } else {
                     respond_to_deferred_play_message(
                         ctx,
                         command,
                         false,
                         reply,
+                        play.private_reply_outcome
+                            .unwrap_or(PlayReplyOutcome::Success),
                         cleanup,
                         &self.startup,
                     )
@@ -1061,6 +1135,8 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     reply,
+                    play.private_reply_outcome
+                        .unwrap_or(PlayReplyOutcome::Success),
                     cleanup,
                     &self.startup,
                 )
@@ -1079,6 +1155,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -1090,6 +1167,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     ctx,
                     command,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -1100,6 +1178,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     false,
                     "再生状態が変わったため、プレイヤーパネルを作成できませんでした。",
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -1109,13 +1188,24 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
 
         self.schedule_idle_panel_delete(ctx, guild_key, message.id);
         if !play.public_defer && !play.original_defer_deleted {
-            respond_to_deferred_play_message(ctx, command, false, reply, cleanup, &self.startup)
-                .await?;
+            respond_to_deferred_play_message(
+                ctx,
+                command,
+                false,
+                reply,
+                play.private_reply_outcome
+                    .unwrap_or(PlayReplyOutcome::Success),
+                cleanup,
+                &self.startup,
+            )
+            .await?;
         } else if let Some(private_reply) = play.private_reply.as_deref() {
             respond_to_ephemeral_play_followup(
                 ctx,
                 command,
                 private_reply,
+                play.private_reply_outcome
+                    .unwrap_or(PlayReplyOutcome::Success),
                 EphemeralReplyCleanup::Keep,
                 &self.startup,
             )
@@ -1238,6 +1328,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 ctx,
                 command,
                 &message,
+                PlayReplyOutcome::Failure,
                 EphemeralReplyCleanup::Keep,
                 &self.startup,
             )
@@ -1248,6 +1339,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 command,
                 false,
                 &message,
+                PlayReplyOutcome::Failure,
                 EphemeralReplyCleanup::Keep,
                 &self.startup,
             )
@@ -2145,7 +2237,10 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         CreateInteractionResponseMessage::new()
                             .ephemeral(true)
                             .allowed_mentions(CreateAllowedMentions::new())
-                            .content("対象のメッセージを読み取れませんでした。"),
+                            .embed(play_reply_embed(
+                                "対象のメッセージを読み取れませんでした。",
+                                PlayReplyOutcome::Failure,
+                            )),
                     ),
                 )
                 .await;
@@ -2217,7 +2312,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                         CreateInteractionResponseMessage::new()
                             .ephemeral(true)
                             .allowed_mentions(CreateAllowedMentions::new())
-                            .content(message),
+                            .embed(play_reply_embed(&message, PlayReplyOutcome::Failure)),
                     ),
                 )
                 .await;
@@ -2401,6 +2496,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 command,
                 public_defer,
                 &message,
+                PlayReplyOutcome::Failure,
                 EphemeralReplyCleanup::Keep,
                 &self.startup,
             )
@@ -2424,6 +2520,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 command,
                 public_defer,
                 MSG_JOIN_VOICE_FIRST,
+                PlayReplyOutcome::Failure,
                 EphemeralReplyCleanup::Keep,
                 &self.startup,
             )
@@ -2442,6 +2539,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     public_defer,
                     MSG_PLAYING_IN_ANOTHER_VOICE,
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -2454,6 +2552,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     public_defer,
                     MSG_JOIN_VOICE_FIRST,
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -2475,6 +2574,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     command,
                     public_defer,
                     "接続に失敗しました。しばらくしてから再試行してください。",
+                    PlayReplyOutcome::Failure,
                     EphemeralReplyCleanup::Keep,
                     &self.startup,
                 )
@@ -2501,6 +2601,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 command,
                 public_defer,
                 MSG_JOIN_ACTIVE_VOICE,
+                PlayReplyOutcome::Failure,
                 EphemeralReplyCleanup::Keep,
                 &self.startup,
             )
@@ -2581,6 +2682,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 command,
                 public_defer,
                 &message,
+                PlayReplyOutcome::Failure,
                 EphemeralReplyCleanup::Keep,
                 &self.startup,
             )
@@ -2670,6 +2772,10 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 expired_count,
             )
         });
+        let private_reply_outcome = batch.and_then(|batch| {
+            (failure_count > 0 || batch.omitted_count > 0)
+                .then(|| batch_reply_outcome(outcomes.len(), failure_count, batch.omitted_count))
+        });
         let avatar_source = command
             .user
             .avatar
@@ -2687,6 +2793,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     public_defer: publish_public_defer,
                     reported_now_playing: outcomes.len() == 1 && last_outcome.now_playing,
                     private_reply,
+                    private_reply_outcome,
                     original_defer_deleted,
                     update_summary_sent,
                 },
@@ -3359,17 +3466,19 @@ async fn respond_to_deferred_play_message(
     command: &CommandInteraction,
     public_defer: bool,
     message: &str,
+    outcome: PlayReplyOutcome,
     cleanup: EphemeralReplyCleanup,
     startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
     if public_defer {
-        respond_to_public_play_defer(ctx, command, error_embed(message)).await
+        respond_to_public_play_defer(ctx, command, play_reply_embed(message, outcome)).await
     } else {
         command
             .edit_response(
                 &ctx.http,
                 EditInteractionResponse::new()
-                    .content(message)
+                    .content("")
+                    .embed(play_reply_embed(message, outcome))
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await?;
@@ -3389,6 +3498,7 @@ async fn respond_to_ephemeral_play_followup(
     ctx: &Context,
     command: &CommandInteraction,
     message: &str,
+    outcome: PlayReplyOutcome,
     cleanup: EphemeralReplyCleanup,
     startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
@@ -3398,7 +3508,7 @@ async fn respond_to_ephemeral_play_followup(
             CreateInteractionResponseFollowup::new()
                 .flags(MessageFlags::EPHEMERAL)
                 .allowed_mentions(CreateAllowedMentions::new())
-                .content(message),
+                .embed(play_reply_embed(message, outcome)),
         )
         .await?;
     if cleanup == EphemeralReplyCleanup::DeleteAfterDelay {
@@ -3509,6 +3619,7 @@ async fn respond_to_public_play_defer_content(
     ctx: &Context,
     command: &CommandInteraction,
     content: &str,
+    outcome: PlayReplyOutcome,
     cleanup: EphemeralReplyCleanup,
     startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
@@ -3519,7 +3630,7 @@ async fn respond_to_public_play_defer_content(
             CreateInteractionResponseFollowup::new()
                 .flags(MessageFlags::EPHEMERAL)
                 .allowed_mentions(CreateAllowedMentions::new())
-                .content(content),
+                .embed(play_reply_embed(content, outcome)),
         )
         .await;
     if !original_deleted && let Err(error) = command.delete_response(&ctx.http).await {
@@ -3544,6 +3655,7 @@ async fn respond_to_deleted_public_play_defer_content(
     ctx: &Context,
     command: &CommandInteraction,
     content: &str,
+    outcome: PlayReplyOutcome,
     cleanup: EphemeralReplyCleanup,
     startup: &Arc<StartupState>,
 ) -> serenity::Result<()> {
@@ -3554,7 +3666,7 @@ async fn respond_to_deleted_public_play_defer_content(
             CreateInteractionResponseFollowup::new()
                 .flags(MessageFlags::EPHEMERAL)
                 .allowed_mentions(CreateAllowedMentions::new())
-                .content(content),
+                .embed(play_reply_embed(content, outcome)),
         )
         .await?;
     if cleanup == EphemeralReplyCleanup::DeleteAfterDelay {
@@ -3662,18 +3774,21 @@ mod tests {
     };
 
     use super::{
-        BOT_BASE_NICKNAME, BUILD_VERSION, DISCORD_NICKNAME_MAX_CHARS, EMBED_FIELD_LIMIT,
-        EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY, EphemeralReplyCleanup, MESSAGE_PLAY_COMMAND_NAME,
-        ModeNicknameState, PLAY_COMMAND_FILE_OPTION, PLAY_COMMAND_URL_OPTION,
-        PanelFinalizationDecision, batch_private_reply, component_action, deferred_play_response,
-        ephemeral_reply_cleanup, guild_delete_is_removal, matches_file_option,
-        matches_message_play_command, matches_play_option, message_play_command,
-        message_play_summary, ordered_bounded_map, panel_finalization_decision, play_command,
-        playback_failure_message, queue_addition_reply, queue_lines, render_mode_nickname,
-        reply_title, should_send_version_activity, truncate_embed_text, update_notice_message,
-        version_activity,
+        BOT_BASE_NICKNAME, BUILD_VERSION, COLOR_ERROR, COLOR_INFO, DISCORD_NICKNAME_MAX_CHARS,
+        EMBED_FIELD_LIMIT, EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY, EphemeralReplyCleanup,
+        MESSAGE_PLAY_COMMAND_NAME, ModeNicknameState, PLAY_COMMAND_FILE_OPTION,
+        PLAY_COMMAND_URL_OPTION, PanelFinalizationDecision, PlayReplyOutcome, batch_private_reply,
+        batch_reply_outcome, component_action, deferred_play_response, ephemeral_reply_cleanup,
+        guild_delete_is_removal, matches_file_option, matches_message_play_command,
+        matches_play_option, message_play_command, message_play_summary, ordered_bounded_map,
+        panel_finalization_decision, play_command, play_reply_embed, playback_failure_message,
+        queue_addition_reply, queue_lines, render_mode_nickname, reply_title,
+        should_send_version_activity, truncate_embed_text, update_notice_message, version_activity,
     };
-    use serenity::all::{ActivityType, Command, MessageFlags};
+    use serenity::all::{
+        ActivityType, Command, CreateAllowedMentions, CreateInteractionResponseMessage,
+        MessageFlags,
+    };
     use wotoha_contracts::PlaybackFailureKind;
     use wotoha_control::ComponentAction;
     use wotoha_core::{
@@ -3775,6 +3890,7 @@ mod tests {
     fn update_summary_message_allows_only_the_here_mention_when_permitted() {
         let permitted = serde_json::to_value(update_notice_message("Summary", true)).unwrap();
         assert_eq!(permitted["content"], "@here\nSummary");
+        assert!(permitted["embeds"].as_array().is_none_or(Vec::is_empty));
         assert_eq!(
             permitted["allowed_mentions"]["parse"],
             serde_json::json!(["everyone"])
@@ -3794,6 +3910,7 @@ mod tests {
 
         let ordinary = serde_json::to_value(update_notice_message("Summary", false)).unwrap();
         assert_eq!(ordinary["content"], "Summary");
+        assert!(ordinary["embeds"].as_array().is_none_or(Vec::is_empty));
         assert!(
             ordinary["allowed_mentions"]["parse"]
                 .as_array()
@@ -3812,6 +3929,65 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn play_reply_payloads_use_outcome_colors_and_embed_descriptions() {
+        for (outcome, description, color) in [
+            (
+                PlayReplyOutcome::Success,
+                "「Track」を再生中です",
+                COLOR_INFO,
+            ),
+            (
+                PlayReplyOutcome::PartialFailure,
+                "キューに追加しました。1曲は再生できませんでした。",
+                COLOR_ERROR,
+            ),
+            (
+                PlayReplyOutcome::Failure,
+                "再生できる音源を確認できませんでした。",
+                COLOR_ERROR,
+            ),
+            (
+                PlayReplyOutcome::LimitOnly,
+                "キューに追加しました。上限のため1曲は追加されませんでした。",
+                COLOR_INFO,
+            ),
+        ] {
+            let payload = serde_json::to_value(
+                CreateInteractionResponseMessage::new()
+                    .ephemeral(true)
+                    .allowed_mentions(CreateAllowedMentions::new())
+                    .embed(play_reply_embed(description, outcome)),
+            )
+            .unwrap();
+            assert_eq!(payload["embeds"][0]["description"], description);
+            assert_eq!(payload["embeds"][0]["color"], color);
+            assert!(
+                payload
+                    .get("content")
+                    .is_none_or(|content| content.is_null())
+            );
+            assert_eq!(payload["flags"], MessageFlags::EPHEMERAL.bits());
+            assert!(
+                payload["allowed_mentions"]["parse"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn batch_reply_color_is_selected_from_counts() {
+        assert_eq!(batch_reply_outcome(2, 0, 0), PlayReplyOutcome::Success);
+        assert_eq!(
+            batch_reply_outcome(2, 1, 0),
+            PlayReplyOutcome::PartialFailure
+        );
+        assert_eq!(batch_reply_outcome(0, 2, 1), PlayReplyOutcome::Failure);
+        assert_eq!(batch_reply_outcome(2, 0, 1), PlayReplyOutcome::LimitOnly);
     }
 
     #[test]
