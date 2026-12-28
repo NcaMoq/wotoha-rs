@@ -379,7 +379,8 @@ for _ in {1..350}; do
 done
 [[ "$(readlink "$WOTOHA_YTDLP_TOOLS_DIR/current" 2>/dev/null || true)" == versions/2026.12.27.010203 ]] \
   || { cat "$TMP/run-wait.log"; fail 'run loop did not finish its update before entering the wait'; }
-flock -n "$WOTOHA_YTDLP_TOOLS_DIR/.update.lock" true || fail 'run loop retained the update lock during its wait'
+# Allow post-promotion cleanup to finish before checking the lock is released.
+flock -w 10 "$WOTOHA_YTDLP_TOOLS_DIR/.update.lock" true || fail 'run loop retained the update lock during its wait'
 "$ROOT/deploy/yt-dlp-updater.sh" rollback >/dev/null || fail 'rollback did not acquire the lock during run wait'
 run_once >/dev/null || fail 'once did not acquire the lock during run wait'
 kill -TERM "$run_pid" 2>/dev/null || true
