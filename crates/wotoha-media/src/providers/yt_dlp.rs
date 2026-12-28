@@ -1444,18 +1444,25 @@ fn python_worker_extract_request(
 }
 
 fn sanitize_python_worker_error(error: Option<&str>) -> String {
+    let Some(error) = error else {
+        return "yt-dlp Python API extraction failed".to_owned();
+    };
+    if SiteFailure::ALL
+        .into_iter()
+        .any(|failure| failure.text() == error)
+    {
+        return error.to_owned();
+    }
     match error {
-        Some(
-            "Sign in to confirm your age"
-            | "Sign in required"
-            | "Video unavailable in this region"
-            | "HTTP Error 429: Too Many Requests"
-            | "Requested format is not available"
-            | "Unable to extract client id"
-            | "Transient connection error"
-            | "X tweet did not expose playable media"
-            | "yt-dlp returned no playable video",
-        ) => error.expect("matched Some value").to_owned(),
+        "Sign in to confirm your age"
+        | "Sign in required"
+        | "Video unavailable in this region"
+        | "HTTP Error 429: Too Many Requests"
+        | "Requested format is not available"
+        | "Unable to extract client id"
+        | "Transient connection error"
+        | "X tweet did not expose playable media"
+        | "yt-dlp returned no playable video" => error.to_owned(),
         _ => "yt-dlp Python API extraction failed".to_owned(),
     }
 }
@@ -2614,6 +2621,70 @@ mod tests {
             sanitize_python_worker_error(Some("https://media.test/path?signature=secret")),
             "yt-dlp Python API extraction failed"
         );
+        assert_eq!(
+            sanitize_python_worker_error(Some(
+                "Twitch channel is not currently live https://media.test/path?signature=secret"
+            )),
+            "yt-dlp Python API extraction failed"
+        );
+    }
+
+    #[test]
+    fn every_python_worker_return_text_survives_sanitization() {
+        let classify_texts = python_worker_return_literals("classify");
+        let new_site_texts = python_worker_return_literals("classify_new_site");
+        let legacy_texts = python_worker_return_literals("classify_legacy");
+        assert!(!classify_texts.is_empty());
+        assert!(!new_site_texts.is_empty());
+        assert!(!legacy_texts.is_empty());
+
+        for text in &new_site_texts {
+            assert!(
+                SiteFailure::ALL
+                    .into_iter()
+                    .any(|failure| failure.text() == text.as_str()),
+                "worker site text has no SiteFailure table entry: {text}"
+            );
+        }
+
+        for (function, texts) in [
+            ("classify", classify_texts),
+            ("classify_new_site", new_site_texts.clone()),
+            ("classify_legacy", legacy_texts),
+        ] {
+            for text in texts {
+                assert_eq!(
+                    sanitize_python_worker_error(Some(&text)),
+                    text,
+                    "worker return from {function}"
+                );
+            }
+        }
+
+        for text in new_site_texts {
+            let failure = SiteFailure::ALL
+                .into_iter()
+                .find(|failure| failure.text() == text.as_str())
+                .expect("every new-site worker text has a SiteFailure entry");
+            for site in [YtDlpSite::Niconico, YtDlpSite::Bandcamp, YtDlpSite::Twitch] {
+                if !failure.applies_to(site) {
+                    continue;
+                }
+                let sanitized = sanitize_python_worker_error(Some(&text));
+                let resolved = resolve_error(
+                    site,
+                    YtDlpError::Failed {
+                        status: "python-worker".to_owned(),
+                        message: sanitized,
+                    },
+                );
+                assert_eq!(
+                    resolved_site_failure_kind(resolved),
+                    Some(failure.kind()),
+                    "worker site text: {text}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3168,6 +3239,33 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    fn python_worker_return_literals(function_name: &str) -> Vec<String> {
+        let marker = format!("def {function_name}(");
+        let function_start = PYTHON_WORKER_SCRIPT
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing worker function {function_name}"));
+        let body_start = function_start
+            + PYTHON_WORKER_SCRIPT[function_start..]
+                .find('\n')
+                .expect("worker function signature ends with newline")
+            + 1;
+        let body = &PYTHON_WORKER_SCRIPT[body_start..];
+        let body_end = body.find("\ndef ").unwrap_or(body.len());
+        body[..body_end]
+            .lines()
+            .filter_map(|line| {
+                let expression = line.trim().strip_prefix("return ")?;
+                let quote = expression.chars().next()?;
+                if quote != '\'' && quote != '"' {
+                    return None;
+                }
+                let content = &expression[quote.len_utf8()..];
+                let end = content.find(quote)?;
+                Some(content[..end].to_owned())
+            })
+            .collect()
     }
 
     #[test]
