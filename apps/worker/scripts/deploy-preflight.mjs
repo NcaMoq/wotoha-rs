@@ -17,6 +17,7 @@ const expected = {
   database: "wotoha-production",
   secretFile: ".secrets.production",
   webOrigin: "https://wotoha.ncamoq.com",
+  webAppEnabled: "false",
 };
 const configPath = resolve(workerDir, "wrangler.production.toml");
 const issues = [];
@@ -37,6 +38,7 @@ if (!existsSync(configPath)) {
   const webOrigin = readQuotedValue(config, "WEB_ORIGIN");
   const redirectUri = readQuotedValue(config, "DISCORD_REDIRECT_URI");
   const clientId = readQuotedValue(config, "DISCORD_CLIENT_ID");
+  const webAppEnabled = readQuotedValue(config, "WEB_APP_ENABLED");
 
   if (name !== expected.name) issues.push(`Worker name must be ${expected.name}.`);
   if (!accountId || !/^[0-9a-f]{32}$/iu.test(accountId)) issues.push("Set account_id to the 32-character Cloudflare account ID.");
@@ -60,6 +62,8 @@ if (!existsSync(configPath)) {
   }
 
   if (!clientId || !/^\d{17,20}$/u.test(clientId)) issues.push("Set DISCORD_CLIENT_ID to the Discord application ID.");
+  if (webAppEnabled !== expected.webAppEnabled) issues.push("Keep WEB_APP_ENABLED=false in the production Worker configuration.");
+  if (!/required\s*=\s*\[[^\]]*"SESSION_HISTORY_TOKEN"/u.test(config)) issues.push("Declare SESSION_HISTORY_TOKEN as a required production Worker secret.");
 }
 
 const webOutput = resolve(workerDir, "../web/dist/index.html");
@@ -80,8 +84,12 @@ if (requireSecrets) {
         const separator = line.indexOf("=");
         return [line.slice(0, separator).trim(), line.slice(separator + 1).trim().replace(/^['"]|['"]$/gu, "")];
       }));
-    for (const key of ["INTERNAL_BOT_TOKEN", "DISCORD_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY", "DISCORD_BOT_TOKEN"]) {
+    for (const key of ["INTERNAL_BOT_TOKEN", "SESSION_HISTORY_TOKEN", "DISCORD_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY", "DISCORD_BOT_TOKEN"]) {
       if (!secretValues.get(key) || secretValues.get(key).startsWith("REPLACE_")) issues.push(`Set ${key} in ${expected.secretFile}.`);
+    }
+    if ((secretValues.get("SESSION_HISTORY_TOKEN") ?? "").length < 32) issues.push(`SESSION_HISTORY_TOKEN in ${expected.secretFile} must be at least 32 characters.`);
+    if (secretValues.get("SESSION_HISTORY_TOKEN") === secretValues.get("INTERNAL_BOT_TOKEN")) {
+      issues.push(`SESSION_HISTORY_TOKEN in ${expected.secretFile} must be different from INTERNAL_BOT_TOKEN.`);
     }
     const sessionKey = secretValues.get("SESSION_ENCRYPTION_KEY") ?? "";
     if (sessionKey) {

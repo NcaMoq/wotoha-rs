@@ -59,6 +59,16 @@ Playback telemetry is off by default. To collect it, set
 bridge settings also enable syncing those records to the configured Worker D1.
 See [Privacy](../PRIVACY.md) for the data description and limitations.
 
+Public session history is independently off by default. Configure
+`WOTOHA_SESSION_HISTORY_URL` and `WOTOHA_SESSION_HISTORY_TOKEN` in `runtime.env`
+to enable it; use the dedicated Worker `SESSION_HISTORY_TOKEN` (at least 32
+characters). `WOTOHA_SESSION_HISTORY_PUBLIC_URL` is optional and defaults to the
+Worker origin. The Bot writes `session-history.json` next to
+`reconnect.json` and uploads a session when its queue becomes idle. History
+links are public to anyone who has the URL and do not expire. Operators remove
+a public page by deleting its D1 `session_histories` row using the ID in the
+`/s/{id}` URL. See [Privacy](../PRIVACY.md).
+
 ## Update and rollback
 
 After the container workflow publishes a digest, record the current digest for

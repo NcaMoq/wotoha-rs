@@ -214,6 +214,10 @@ impl<P: PlaybackService> ControlService<P> {
         self.playback.has_current_track(guild_id)
     }
 
+    pub fn current_voice_session_id(&self, guild_id: GuildKey) -> Option<u64> {
+        self.playback.current_voice_session_id(guild_id)
+    }
+
     pub async fn skip(&self, guild_id: GuildKey) -> Option<bool> {
         self.playback.skip(guild_id).await
     }

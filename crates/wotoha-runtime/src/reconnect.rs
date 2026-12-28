@@ -191,6 +191,10 @@ impl ReconnectStore {
     }
 }
 
+pub fn reconnect_sidecar_path(file_name: &str) -> PathBuf {
+    ReconnectStore::from_env().sidecar_path(file_name)
+}
+
 /// Writes a deterministic, network-free handoff used by the container smoke test.
 /// It exercises the same atomic persistence path as production restart handling.
 pub fn reconnect_self_check_write() -> io::Result<()> {

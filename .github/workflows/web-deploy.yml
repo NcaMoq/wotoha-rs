@@ -71,18 +71,27 @@ jobs:
         run: npm run db:migrate:local
         working-directory: apps/worker
 
+      - name: Apply local D1 migrations to parked-mode Worker
+        run: npx wrangler d1 migrations apply wotoha-production --local --config wrangler.production.toml --persist-to "$RUNNER_TEMP/wrangler-parked-state"
+        working-directory: apps/worker
+
       - name: Run Worker integration tests
         working-directory: apps/worker
         shell: bash
         env:
           WOTOHA_TEST_BASE_URL: http://127.0.0.1:8787
+          WOTOHA_TEST_PARKED_BASE_URL: http://127.0.0.1:8788
         run: |
           set -euo pipefail
           npx wrangler dev --local --config wrangler.toml > "$RUNNER_TEMP/wrangler.log" 2>&1 &
           worker_pid=$!
+          npx wrangler dev --local --config wrangler.production.toml --port 8788 --inspector-port 9230 --persist-to "$RUNNER_TEMP/wrangler-parked-state" > "$RUNNER_TEMP/wrangler-parked.log" 2>&1 &
+          parked_worker_pid=$!
           cleanup() {
             kill "$worker_pid" 2>/dev/null || true
             wait "$worker_pid" 2>/dev/null || true
+            kill "$parked_worker_pid" 2>/dev/null || true
+            wait "$parked_worker_pid" 2>/dev/null || true
             rm -f .dev.vars
           }
           trap cleanup EXIT
@@ -100,6 +109,22 @@ jobs:
           if [[ "$ready" != "true" ]]; then
             echo "Local Worker did not become ready. Recent log output:"
             tail -n 60 "$RUNNER_TEMP/wrangler.log"
+            exit 1
+          fi
+
+          parked_ready=false
+          for _ in $(seq 1 30); do
+            status="$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8788/ || true)"
+            if [[ "$status" == "200" ]]; then
+              parked_ready=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ "$parked_ready" != "true" ]]; then
+            echo "Parked local Worker did not become ready. Recent log output:"
+            tail -n 60 "$RUNNER_TEMP/wrangler-parked.log"
             exit 1
           fi
 
@@ -143,6 +168,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           INTERNAL_BOT_TOKEN: ${{ secrets.INTERNAL_BOT_TOKEN }}
+          SESSION_HISTORY_TOKEN: ${{ secrets.SESSION_HISTORY_TOKEN }}
           DISCORD_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_SECRET }}
           SESSION_ENCRYPTION_KEY: ${{ secrets.SESSION_ENCRYPTION_KEY }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
@@ -153,6 +179,7 @@ jobs:
           for name in \
             CLOUDFLARE_API_TOKEN \
             INTERNAL_BOT_TOKEN \
+            SESSION_HISTORY_TOKEN \
             DISCORD_CLIENT_SECRET \
             SESSION_ENCRYPTION_KEY \
             DISCORD_BOT_TOKEN; do
@@ -166,6 +193,7 @@ jobs:
           const fs = require('node:fs');
           const names = [
             'INTERNAL_BOT_TOKEN',
+            'SESSION_HISTORY_TOKEN',
             'DISCORD_CLIENT_SECRET',
             'SESSION_ENCRYPTION_KEY',
             'DISCORD_BOT_TOKEN',
@@ -226,51 +254,33 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: npx wrangler deploy --config wrangler.production.toml --secrets-file .secrets.production
 
-      - name: Verify production OAuth callback origin
+      - name: Verify production parked landing page
         shell: bash
         run: |
           node --input-type=module <<'NODE'
-          const canonicalOrigin = 'https://wotoha.ncamoq.com';
-          const fallbackOrigin = 'https://wotoha-web.ncamoqi.workers.dev';
-
-          async function inspectOAuthStart(origin) {
-            const response = await fetch(`${origin}/api/auth/discord`, {
-              redirect: 'manual',
-              cache: 'no-store',
-            });
-            const location = response.headers.get('location');
-            if (response.status !== 302 || !location) {
-              throw new Error(`Unexpected OAuth start response from ${origin}: HTTP ${response.status}`);
-            }
-            return new URL(location);
-          }
-
-          let verified = false;
-          let lastIssue = 'OAuth callback origin did not match the canonical host.';
-          for (let attempt = 0; attempt < 12; attempt += 1) {
+          const origin = 'https://wotoha.ncamoq.com';
+          let lastError;
+          for (let attempt = 1; attempt <= 12; attempt += 1) {
             try {
-              const authorization = await inspectOAuthStart(canonicalOrigin);
-              const callback = authorization.searchParams.get('redirect_uri');
-              const expectedCallback = `${canonicalOrigin}/api/auth/discord/callback`;
-              if (authorization.origin !== 'https://discord.com' || callback !== expectedCallback) {
-                throw new Error(`OAuth callback mismatch: ${callback ?? 'missing'}`);
-              }
-
-              const fallback = await inspectOAuthStart(fallbackOrigin);
-              if (`${fallback.origin}${fallback.pathname}` !== `${canonicalOrigin}/api/auth/discord`) {
-                throw new Error('The workers.dev sign-in URL did not redirect to the canonical domain.');
-              }
-
-              verified = true;
+              const root = await fetch(`${origin}/`, { redirect: 'manual', cache: 'no-store' });
+              if (root.status !== 200) throw new Error(`Parked landing page returned HTTP ${root.status}.`);
+              const oauth = await fetch(`${origin}/api/auth/discord`, { redirect: 'manual', cache: 'no-store' });
+              if (oauth.status !== 404) throw new Error(`Parked OAuth route returned HTTP ${oauth.status}.`);
+              const missing = await fetch(`${origin}/s/AAAAAAAAAAAAAAAAAAAAAA`, { cache: 'no-store' });
+              if (missing.status !== 404) throw new Error(`Unknown session history returned HTTP ${missing.status}.`);
+              const put = await fetch(`${origin}/internal/session-history/AAAAAAAAAAAAAAAAAAAAAA`, {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{}', cache: 'no-store',
+              });
+              if (put.status !== 401) throw new Error(`Unauthenticated history upload returned HTTP ${put.status}.`);
+              console.log('Production parked landing page and session-history routes verified.');
+              lastError = undefined;
               break;
             } catch (error) {
-              lastIssue = error instanceof Error ? error.message : 'OAuth smoke check failed.';
-              if (attempt < 11) await new Promise((resolve) => setTimeout(resolve, 5000));
+              lastError = error;
+              if (attempt < 12) await new Promise((resolve) => setTimeout(resolve, 5000));
             }
           }
-
-          if (!verified) throw new Error(lastIssue);
-          console.log('Production OAuth callback and fallback origins verified.');
+          if (lastError) throw lastError;
           NODE
 
       - name: Remove temporary deployment secrets

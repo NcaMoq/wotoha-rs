@@ -32,6 +32,9 @@ services:
       WOTOHA_CLOUDFLARE_BOT_TOKEN: ${INTERNAL_BOT_TOKEN:?set INTERNAL_BOT_TOKEN in .local-bot.env}
       WOTOHA_CLOUDFLARE_SYNC_TARGET: local-dev
       WOTOHA_CLOUDFLARE_ACK_OUTBOX: "false"
+      WOTOHA_SESSION_HISTORY_URL: http://127.0.0.1:8787
+      WOTOHA_SESSION_HISTORY_TOKEN: ${SESSION_HISTORY_TOKEN:-}
+      WOTOHA_SESSION_HISTORY_PUBLIC_URL: ${SESSION_HISTORY_PUBLIC_URL:-}
     depends_on:
       wotoha-data-init:
         condition: service_completed_successfully

@@ -61,6 +61,8 @@ The service connects only to the local Worker at `127.0.0.1:8787`, uses a dedica
 
 The development Compose service explicitly sets `WOTOHA_TELEMETRY_ENABLED=true` so local playback and per-listener events are recorded in its isolated data volume and synced to local D1. Bot telemetry is otherwise off by default; deployments enable it by setting `WOTOHA_TELEMETRY_ENABLED=true` in the Bot environment. See [Privacy](../../PRIVACY.md) for the data description.
 
+Session history is separate from telemetry. The development Worker example has a dedicated `SESSION_HISTORY_TOKEN`; use that same local-only token as `WOTOHA_SESSION_HISTORY_TOKEN` for the Bot. Set `WOTOHA_SESSION_HISTORY_URL` to the local Worker origin; `WOTOHA_SESSION_HISTORY_PUBLIC_URL` is optional and defaults to it. Empty or invalid required settings leave recording off. Local session uploads are stored in local D1 table `session_histories`, and the public page is available at `/s/{id}` without login or expiry.
+
 ## Commands
 
 ~~~sh
@@ -79,7 +81,7 @@ The machine-readable HTTP API contract is openapi.json. Worker implementation is
 
 The D1 schema is maintained as forward-only SQL migrations in [crates/wotoha-telemetry/migrations/d1](../../crates/wotoha-telemetry/migrations/d1). Local development applies them to local D1. Production applies them through the Web and Worker GitHub Actions deployment workflow.
 
-Production D1 stores synced playback and listening history, Recap documents, Likes, guild settings, sessions, and Worker-owned records. When Bot telemetry is enabled, Bot-side SQLite is the source for local telemetry collection, retryable Outbox state, and on-prem Recap generation. D1 is not the real-time playback state store.
+Production D1 stores synced playback and listening history, public session histories, Recap documents, Likes, guild settings, sessions, and Worker-owned records. When Bot telemetry is enabled, Bot-side SQLite is the source for local telemetry collection, retryable Outbox state, and on-prem Recap generation. D1 is not the real-time playback state store. Production sets `WEB_APP_ENABLED=false`; `/api/*` and other old application routes are parked while `/`, `/s/{id}`, and the authenticated internal history upload remain available.
 
 ## Production configuration
 

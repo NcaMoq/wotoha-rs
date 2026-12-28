@@ -40,3 +40,4 @@ url.workspace = true
 wotoha-contracts = { path = "../wotoha-contracts" }
 wotoha-control = { path = "../wotoha-control" }
 wotoha-core = { path = "../wotoha-core" }
+wotoha-telemetry = { path = "../wotoha-telemetry" }

@@ -185,11 +185,13 @@ struct PlaybackCoordinatorInner<M: MediaBackend, R: VoiceRuntime> {
     next_event_worker_id: AtomicU64,
     event_concurrency: Arc<Semaphore>,
     telemetry: parking_lot::RwLock<Option<TelemetryRecorder>>,
+    session_history: parking_lot::RwLock<Option<Arc<wotoha_telemetry::SessionHistory>>>,
     shutdown: CancellationToken,
     request_contexts: DashMap<(GuildKey, wotoha_core::TrackRequestId), RequestContext>,
     telemetry_playback: Mutex<HashMap<(GuildKey, PlaybackId), TelemetryPlaybackState>>,
 }
 
+#[derive(Clone)]
 enum TelemetryPlaybackState {
     Pending {
         session_id: u64,
@@ -197,7 +199,7 @@ enum TelemetryPlaybackState {
     },
     Started {
         session_id: u64,
-        record_id: String,
+        record_id: Option<String>,
     },
 }
 
@@ -663,6 +665,7 @@ where
                 next_event_worker_id: AtomicU64::new(1),
                 event_concurrency: Arc::new(Semaphore::new(GLOBAL_EVENT_CONCURRENCY)),
                 telemetry: parking_lot::RwLock::new(None),
+                session_history: parking_lot::RwLock::new(None),
                 shutdown: CancellationToken::new(),
                 request_contexts: DashMap::new(),
                 telemetry_playback: Mutex::new(HashMap::new()),
@@ -675,6 +678,12 @@ where
     /// Attach the optional best-effort telemetry recorder before the coordinator is shared.
     pub fn with_telemetry(self, telemetry: TelemetryRecorder) -> Self {
         *self.inner.telemetry.write() = Some(telemetry);
+        self
+    }
+
+    /// Attach optional public session history before the coordinator is shared.
+    pub fn with_session_history(self, history: Arc<wotoha_telemetry::SessionHistory>) -> Self {
+        *self.inner.session_history.write() = Some(history);
         self
     }
 
@@ -734,9 +743,20 @@ where
         if session.id != session_id {
             return;
         }
-        let Some(telemetry) = self.inner.telemetry.read().clone() else {
+        let telemetry = self.inner.telemetry.read().clone();
+        let history = self.inner.session_history.read().clone();
+        if telemetry.is_none() && history.is_none() {
             return;
-        };
+        }
+        let lifecycle_state_matches = self
+            .inner
+            .telemetry_playback
+            .lock()
+            .get(&(guild_id, playback_id))
+            .is_some_and(|state| telemetry_session_id(state) == session_id);
+        if !lifecycle_state_matches {
+            return;
+        }
         let context = self
             .inner
             .request_contexts
@@ -747,22 +767,28 @@ where
         } else {
             "restore"
         });
-        let start = PlaybackStart::from_request(
-            guild_id.get().to_string(),
-            request,
-            context
-                .and_then(|context| context.requested_by)
-                .map(|user_id| user_id.get().to_string()),
-            enqueue_type,
-        );
-        let id = telemetry.start(start, self.active_listener_ids(guild_id));
+        let id = telemetry.as_ref().map(|telemetry| {
+            let start = PlaybackStart::from_request(
+                guild_id.get().to_string(),
+                request,
+                context
+                    .and_then(|context| context.requested_by)
+                    .map(|user_id| user_id.get().to_string()),
+                enqueue_type,
+            );
+            telemetry.start(start, self.active_listener_ids(guild_id))
+        });
+        if let Some(history) = &history {
+            history.track_started(guild_id.get(), session_id, playback_id.get(), request);
+        }
         let (finish_reason, previous_id) = {
             let mut states = self.inner.telemetry_playback.lock();
-            match states.remove(&(guild_id, playback_id)) {
+            match states.get(&(guild_id, playback_id)).cloned() {
                 Some(TelemetryPlaybackState::Pending {
                     session_id: pending_session_id,
                     end_reason,
                 }) if pending_session_id == session_id => {
+                    states.remove(&(guild_id, playback_id));
                     if end_reason.is_none() {
                         states.insert(
                             (guild_id, playback_id),
@@ -775,9 +801,9 @@ where
                     (end_reason, None)
                 }
                 Some(TelemetryPlaybackState::Started {
-                    record_id: previous_id,
-                    ..
-                }) => {
+                    session_id: previous_session_id,
+                    record_id,
+                }) if previous_session_id == session_id => {
                     states.insert(
                         (guild_id, playback_id),
                         TelemetryPlaybackState::Started {
@@ -785,25 +811,25 @@ where
                             record_id: id.clone(),
                         },
                     );
-                    (None, Some(previous_id))
+                    (None, Some(record_id))
                 }
-                Some(TelemetryPlaybackState::Pending { .. }) | None => {
-                    states.insert(
-                        (guild_id, playback_id),
-                        TelemetryPlaybackState::Started {
-                            session_id,
-                            record_id: id.clone(),
-                        },
-                    );
-                    (None, None)
-                }
+                Some(TelemetryPlaybackState::Pending { .. })
+                | Some(TelemetryPlaybackState::Started { .. })
+                | None => (Some("disconnected"), None),
             }
         };
-        if let Some(previous_id) = previous_id {
+        if let Some(Some(previous_id)) = previous_id
+            && let Some(telemetry) = &telemetry
+        {
             telemetry.finish(&previous_id, "replaced");
         }
         if let Some(reason) = finish_reason {
-            telemetry.finish(&id, reason);
+            if let (Some(telemetry), Some(id)) = (&telemetry, &id) {
+                telemetry.finish(id, reason);
+            }
+            if let Some(history) = &history {
+                history.track_ended(guild_id.get(), session_id, playback_id.get());
+            }
         }
         if !self.session_is_current(guild_id, session_id) {
             self.finish_telemetry(guild_id, playback_id, "disconnected");
@@ -814,7 +840,10 @@ where
         let Some(session) = self.get_session(guild_id) else {
             return;
         };
-        if session.id != session_id || self.inner.telemetry.read().is_none() {
+        if session.id != session_id
+            || (self.inner.telemetry.read().is_none()
+                && self.inner.session_history.read().is_none())
+        {
             return;
         }
         self.inner.telemetry_playback.lock().insert(
@@ -858,7 +887,7 @@ where
     }
 
     fn finish_telemetry(&self, guild_id: GuildKey, playback_id: PlaybackId, reason: &str) {
-        let started_id = {
+        let started = {
             let mut states = self.inner.telemetry_playback.lock();
             match states.get_mut(&(guild_id, playback_id)) {
                 Some(TelemetryPlaybackState::Pending { end_reason, .. }) => {
@@ -869,17 +898,25 @@ where
                 }
                 Some(TelemetryPlaybackState::Started { .. }) => {
                     match states.remove(&(guild_id, playback_id)) {
-                        Some(TelemetryPlaybackState::Started { record_id, .. }) => Some(record_id),
+                        Some(TelemetryPlaybackState::Started {
+                            session_id,
+                            record_id,
+                        }) => Some((session_id, record_id)),
                         _ => None,
                     }
                 }
                 None => None,
             }
         };
-        if let Some(id) = started_id
-            && let Some(telemetry) = self.inner.telemetry.read().as_ref()
-        {
-            telemetry.finish(&id, reason);
+        if let Some((session_id, record_id)) = started {
+            if let Some(record_id) = record_id
+                && let Some(telemetry) = self.inner.telemetry.read().as_ref()
+            {
+                telemetry.finish(&record_id, reason);
+            }
+            if let Some(history) = self.inner.session_history.read().clone() {
+                history.track_ended(guild_id.get(), session_id, playback_id.get());
+            }
         }
     }
 
@@ -888,12 +925,12 @@ where
             let mut states = self.inner.telemetry_playback.lock();
             let started_ids = states
                 .iter()
-                .filter_map(|((state_guild_id, _), state)| match state {
+                .filter_map(|((state_guild_id, playback_id), state)| match state {
                     TelemetryPlaybackState::Started {
                         session_id: state_session_id,
                         record_id,
                     } if *state_guild_id == guild_id && *state_session_id == session_id => {
-                        Some(record_id.clone())
+                        Some((*playback_id, record_id.clone()))
                     }
                     _ => None,
                 })
@@ -904,9 +941,17 @@ where
             started_ids
         };
         if let Some(telemetry) = self.inner.telemetry.read().clone() {
-            for id in started_ids {
-                telemetry.finish(&id, reason);
+            for (_, id) in &started_ids {
+                if let Some(id) = id {
+                    telemetry.finish(id, reason);
+                }
             }
+        }
+        if let Some(history) = self.inner.session_history.read().clone() {
+            for (playback_id, _) in started_ids {
+                history.track_ended(guild_id.get(), session_id, playback_id.get());
+            }
+            history.end_session(guild_id.get(), session_id);
         }
     }
 
@@ -1738,6 +1783,10 @@ where
 
         let playback = session.playback.lock();
         playback.logical.current().is_some()
+    }
+
+    pub fn current_voice_session_id(&self, guild_id: GuildKey) -> Option<u64> {
+        self.get_session(guild_id).map(|session| session.id)
     }
 
     pub async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {
@@ -2685,6 +2734,9 @@ where
                     {
                         playback.loop_restart_cancel = None;
                     }
+                }
+                if let Some(history) = self.inner.session_history.read().clone() {
+                    history.queue_idle(guild_id.get(), session_id);
                 }
                 return;
             };
@@ -4970,6 +5022,10 @@ where
         Self::has_current_track(self, guild_id)
     }
 
+    fn current_voice_session_id(&self, guild_id: GuildKey) -> Option<u64> {
+        Self::current_voice_session_id(self, guild_id)
+    }
+
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {
         Self::toggle_shuffle(self, guild_id).await
     }
@@ -5502,6 +5558,7 @@ mod tests {
         config::LoudnessConfig,
     };
     use wotoha_telemetry::TelemetryRecorder;
+    use wotoha_telemetry::{SessionHistory, SessionHistoryConfig};
 
     #[test]
     fn available_at_wait_is_absent_past_future_and_capped() {
@@ -10835,8 +10892,19 @@ mod tests {
             NEXT_PATH.fetch_add(1, Ordering::Relaxed)
         ));
         let recorder = TelemetryRecorder::open(&path).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let history = Arc::new(SessionHistory::open(
+            SessionHistoryConfig::new(
+                "http://127.0.0.1:1",
+                "history-test-token-0123456789abcdef",
+                "http://127.0.0.1:1",
+            )
+            .unwrap(),
+            directory.path().join("session-history.json"),
+        ));
         let playback = PlaybackCoordinator::new(MockMedia::default(), MockRuntime::default())
-            .with_telemetry(recorder.clone());
+            .with_telemetry(recorder.clone())
+            .with_session_history(history.clone());
         let guild_id = GuildKey::new(209);
         let session_id = playback.get_or_create_session(guild_id).id;
         let request = track_request("telemetry-race");
@@ -10858,6 +10926,9 @@ mod tests {
         ));
         playback.start_telemetry(guild_id, session_id, playback_id, &request, None);
         assert!(playback.inner.telemetry_playback.lock().is_empty());
+        let summary = history.active_panel_summary(guild_id.get()).unwrap();
+        assert_eq!(summary.play_count, 1);
+        assert!(!summary.session_ended);
 
         let never_started = PlaybackId::new(2);
         playback.begin_telemetry_start(guild_id, session_id, never_started);
@@ -10868,7 +10939,196 @@ mod tests {
         playback.begin_telemetry_start(guild_id, session_id, disconnected);
         playback.clear_guild_telemetry(guild_id, session_id, "disconnected");
         assert!(playback.inner.telemetry_playback.lock().is_empty());
+        playback.start_telemetry(guild_id, session_id, disconnected, &request, None);
+        assert!(history.active_panel_summary(guild_id.get()).is_none());
 
+        history.flush().await.unwrap();
+        recorder.interrupt_all();
+    }
+
+    #[tokio::test]
+    async fn session_history_works_with_telemetry_off_and_collapses_loop_replays() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = Arc::new(SessionHistory::open(
+            SessionHistoryConfig::new(
+                "http://127.0.0.1:1",
+                "history-test-token-0123456789abcdef",
+                "http://127.0.0.1:1",
+            )
+            .unwrap(),
+            directory.path().join("session-history.json"),
+        ));
+        let playback = PlaybackCoordinator::new(MockMedia::default(), MockRuntime::default())
+            .with_session_history(history.clone());
+        let guild_id = GuildKey::new(213);
+        let session_id = playback.get_or_create_session(guild_id).id;
+        let request = track_request("history-loop");
+
+        let first = PlaybackId::new(20);
+        playback.begin_telemetry_start(guild_id, session_id, first);
+        playback.start_telemetry(guild_id, session_id, first, &request, None);
+        playback.finish_telemetry(guild_id, first, "skipped");
+
+        let repeated = PlaybackId::new(21);
+        playback.begin_telemetry_start(guild_id, session_id, repeated);
+        playback.start_telemetry(guild_id, session_id, repeated, &request, Some("loop"));
+        playback.finish_telemetry(guild_id, repeated, "completed");
+        let history_session_id = history
+            .active_panel_summary(guild_id.get())
+            .unwrap()
+            .session_id;
+        history.end_session(guild_id.get(), session_id);
+
+        let summary = history
+            .panel_summary_for_session(&history_session_id)
+            .unwrap();
+        assert_eq!(summary.play_count, 2);
+        assert!(summary.public_url.is_none());
+        assert!(playback.inner.telemetry_playback.lock().is_empty());
+        history.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn coordinator_uploads_idle_revision_after_queue_end_and_skip_last_track() {
+        async fn wait_for_started_track(
+            history: &SessionHistory,
+            guild_id: u64,
+        ) -> wotoha_telemetry::HistoryPanelSummary {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(summary) = history.active_panel_summary(guild_id)
+                        && summary.play_count > 0
+                    {
+                        return summary;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("track should be recorded as started")
+        }
+
+        async fn wait_for_ended_track(
+            history: &SessionHistory,
+            guild_id: u64,
+        ) -> wotoha_telemetry::HistoryPanelSummary {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(summary) = history.active_panel_summary(guild_id)
+                        && summary.total_played_ms > 0
+                    {
+                        return summary;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("queue should become idle")
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let history = Arc::new(SessionHistory::open(
+            SessionHistoryConfig::new(
+                "http://127.0.0.1:1",
+                "history-test-token-0123456789abcdef",
+                "http://127.0.0.1:1",
+            )
+            .unwrap(),
+            directory.path().join("session-history.json"),
+        ));
+        let media = MockMedia::default();
+        let runtime = MockRuntime::default();
+        let playback = PlaybackCoordinator::new(media.clone(), runtime.clone())
+            .with_session_history(history.clone());
+
+        let ended_guild = GuildKey::new(215);
+        media.resolve_with("end-of-queue", Ok(track_request("end-of-queue")));
+        playback
+            .enqueue_impl(ended_guild, "end-of-queue")
+            .await
+            .unwrap();
+        runtime.wait_for_play_count(1).await;
+        wait_for_started_track(&history, ended_guild.get()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let ended_play = runtime.played()[0].clone();
+        playback
+            .advance(
+                ended_guild,
+                ended_play.session_id,
+                ended_play.playback_id,
+                TrackEndReason::Completed,
+            )
+            .await;
+        playback.finish_telemetry(ended_guild, ended_play.playback_id, "completed");
+        let ended_session = wait_for_ended_track(&history, ended_guild.get()).await;
+        assert!(!ended_session.session_ended);
+
+        let skipped_guild = GuildKey::new(216);
+        media.resolve_with("skip-last", Ok(track_request("skip-last")));
+        playback
+            .enqueue_impl(skipped_guild, "skip-last")
+            .await
+            .unwrap();
+        runtime.wait_for_play_count(2).await;
+        wait_for_started_track(&history, skipped_guild.get()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(playback.skip(skipped_guild).await, Some(false));
+        let skipped_session = wait_for_ended_track(&history, skipped_guild.get()).await;
+        assert!(!skipped_session.session_ended);
+        history.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_history_ignores_failed_pending_start_and_tracks_automix_overlap_with_telemetry()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let history = Arc::new(SessionHistory::open(
+            SessionHistoryConfig::new(
+                "http://127.0.0.1:1",
+                "history-test-token-0123456789abcdef",
+                "http://127.0.0.1:1",
+            )
+            .unwrap(),
+            directory.path().join("session-history.json"),
+        ));
+        let recorder = TelemetryRecorder::open(directory.path().join("telemetry.sqlite3")).unwrap();
+        let playback = PlaybackCoordinator::new(MockMedia::default(), MockRuntime::default())
+            .with_telemetry(recorder.clone())
+            .with_session_history(history.clone());
+        let guild_id = GuildKey::new(214);
+        let session_id = playback.get_or_create_session(guild_id).id;
+        let first_request = track_request("history-automix-a");
+        let second_request = track_request("history-automix-b");
+
+        let failed = PlaybackId::new(22);
+        playback.begin_telemetry_start(guild_id, session_id, failed);
+        playback.cancel_telemetry_start(guild_id, failed);
+        assert!(history.active_panel_summary(guild_id.get()).is_none());
+        assert!(playback.inner.telemetry_playback.lock().is_empty());
+
+        let outgoing = PlaybackId::new(23);
+        let incoming = PlaybackId::new(24);
+        playback.begin_telemetry_start(guild_id, session_id, outgoing);
+        playback.start_telemetry(guild_id, session_id, outgoing, &first_request, None);
+        playback.begin_telemetry_start(guild_id, session_id, incoming);
+        playback.start_telemetry(guild_id, session_id, incoming, &second_request, None);
+        playback.finish_telemetry(guild_id, outgoing, "replaced");
+        playback.finish_telemetry(guild_id, incoming, "completed");
+        let history_session_id = history
+            .active_panel_summary(guild_id.get())
+            .unwrap()
+            .session_id;
+        history.end_session(guild_id.get(), session_id);
+
+        assert_eq!(
+            history
+                .panel_summary_for_session(&history_session_id)
+                .unwrap()
+                .play_count,
+            2
+        );
+        assert!(playback.inner.telemetry_playback.lock().is_empty());
+        history.flush().await.unwrap();
         recorder.interrupt_all();
     }
 
@@ -10887,6 +11147,7 @@ mod tests {
         let session = playback.get_or_create_session(guild_id);
         let session_id = session.id;
         let request = track_request("telemetry-session-guard");
+        playback.begin_telemetry_start(guild_id, session_id, PlaybackId::new(12));
 
         // Hold the request-context shard so start_telemetry is paused after it
         // acquires the session entry. A queued writer then reproduces the old
@@ -10947,7 +11208,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clearing_telemetry_for_old_session_keeps_new_session_pending_start() {
+    async fn clearing_telemetry_for_old_session_keeps_new_history_session() {
         static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "wotoha-telemetry-session-clear-{}-{}.sqlite3",
@@ -10955,34 +11216,55 @@ mod tests {
             NEXT_PATH.fetch_add(1, Ordering::Relaxed)
         ));
         let recorder = TelemetryRecorder::open(&path).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let history = Arc::new(SessionHistory::open(
+            SessionHistoryConfig::new(
+                "http://127.0.0.1:1",
+                "history-test-token-0123456789abcdef",
+                "http://127.0.0.1:1",
+            )
+            .unwrap(),
+            directory.path().join("session-history.json"),
+        ));
         let playback = PlaybackCoordinator::new(MockMedia::default(), MockRuntime::default())
-            .with_telemetry(recorder.clone());
+            .with_telemetry(recorder.clone())
+            .with_session_history(history.clone());
         let guild_id = GuildKey::new(212);
         let old_session_id = playback.get_or_create_session(guild_id).id;
         let request = track_request("telemetry-old-session");
         let old_playback_id = PlaybackId::new(13);
         playback.begin_telemetry_start(guild_id, old_session_id, old_playback_id);
         playback.start_telemetry(guild_id, old_session_id, old_playback_id, &request, None);
+        let old_history_session_id = history
+            .active_panel_summary(guild_id.get())
+            .unwrap()
+            .session_id;
 
         playback.inner.sessions.remove(&guild_id);
         let new_session_id = playback.get_or_create_session(guild_id).id;
         assert_ne!(old_session_id, new_session_id);
         let new_playback_id = PlaybackId::new(14);
         playback.begin_telemetry_start(guild_id, new_session_id, new_playback_id);
+        playback.start_telemetry(guild_id, new_session_id, new_playback_id, &request, None);
 
         playback.clear_guild_telemetry(guild_id, old_session_id, "disconnected");
 
-        let states = playback.inner.telemetry_playback.lock();
-        assert!(!states.contains_key(&(guild_id, old_playback_id)));
-        assert!(matches!(
-            states.get(&(guild_id, new_playback_id)),
-            Some(TelemetryPlaybackState::Pending {
-                session_id,
-                end_reason: None,
-            }) if *session_id == new_session_id
-        ));
-        drop(states);
-        playback.cancel_telemetry_start(guild_id, new_playback_id);
+        {
+            let states = playback.inner.telemetry_playback.lock();
+            assert!(!states.contains_key(&(guild_id, old_playback_id)));
+            assert!(matches!(
+                states.get(&(guild_id, new_playback_id)),
+                Some(TelemetryPlaybackState::Started {
+                    session_id,
+                    ..
+                }) if *session_id == new_session_id
+            ));
+        }
+        let summary = history.active_panel_summary(guild_id.get()).unwrap();
+        assert_eq!(summary.play_count, 1);
+        assert!(!summary.session_ended);
+        assert_ne!(summary.session_id, old_history_session_id);
+        history.flush().await.unwrap();
         recorder.interrupt_all();
     }
 

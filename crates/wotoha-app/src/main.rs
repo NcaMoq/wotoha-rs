@@ -36,9 +36,9 @@ use wotoha_core::{
 use wotoha_media::{MediaResolver, YtDlpBackend, resolve_ytdlp_toolchain};
 use wotoha_runtime::{
     DiscordGateway, SongbirdRuntime, recommended_cache_settings, reconnect_self_check_read,
-    reconnect_self_check_write, self_check_embedded_models,
+    reconnect_self_check_write, reconnect_sidecar_path, self_check_embedded_models,
 };
-use wotoha_telemetry::TelemetryRecorder;
+use wotoha_telemetry::{SessionHistory, SessionHistoryConfig, TelemetryRecorder};
 use wotoha_voice::PlaybackCoordinator;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -157,6 +157,12 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .unwrap_or_else(|| PathBuf::from("/wotoha"))
         .join("telemetry.sqlite3");
     let telemetry = open_telemetry(config.telemetry_enabled, &telemetry_path);
+    let session_history = SessionHistoryConfig::from_env().map(|settings| {
+        Arc::new(SessionHistory::open(
+            settings,
+            reconnect_sidecar_path("session-history.json"),
+        ))
+    });
     let resolver_warmup = resolver.clone();
     let warmup_task = tokio::spawn(async move {
         append_debug_log("main: media provider warmup starting");
@@ -180,6 +186,10 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.playback.automix_planner_mode,
         config.playback.automix_beatmatch,
     );
+    let playback = match session_history.as_ref() {
+        Some(history) => playback.with_session_history(history.clone()),
+        None => playback,
+    };
     let playback = match telemetry.as_ref() {
         Some(telemetry) => playback.with_telemetry(telemetry.clone()),
         None => playback,
@@ -190,11 +200,12 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let player_panel_updates = state_updates.resubscribe();
     let playback = ConfiguredPlayback::new(playback, config.playback.clone());
     let control = ControlService::new(playback);
-    let handler = DiscordGateway::new_with_state_updates(
+    let handler = DiscordGateway::new_with_state_updates_and_history(
         control.clone(),
         playback_runtime,
         mode_nickname_updates,
         player_panel_updates,
+        session_history,
     );
     let shutdown_handler = handler.clone();
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
@@ -961,6 +972,10 @@ where
 
     fn has_current_track(&self, guild_id: GuildKey) -> bool {
         self.inner.has_current_track(guild_id)
+    }
+
+    fn current_voice_session_id(&self, guild_id: GuildKey) -> Option<u64> {
+        self.inner.current_voice_session_id(guild_id)
     }
 
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {

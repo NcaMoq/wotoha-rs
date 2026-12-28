@@ -69,6 +69,16 @@ pub fn normalize_page_url(raw: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// Normalize a public page only when its host belongs to a supported service.
+/// `normalize_page_url` also preserves safe unknown hosts for existing
+/// telemetry, while session history publishes links only for known services.
+pub fn normalize_known_page_url(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    service_for_host(&host)?;
+    normalize_page_url(raw)
+}
+
 fn service_for_host(host: &str) -> Option<&'static str> {
     if host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com") {
         Some("youtube")
@@ -163,6 +173,7 @@ fn is_sensitive_query_key(key: &str) -> bool {
             | "auth_key"
             | "signature"
             | "sig"
+            | "key"
             | "secret"
             | "credential"
             | "policy"

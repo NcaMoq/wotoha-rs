@@ -786,6 +786,10 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
         None
     }
     fn has_current_track(&self, guild_id: GuildKey) -> bool;
+    /// Current in-memory voice session identity, if one exists.
+    fn current_voice_session_id(&self, _guild_id: GuildKey) -> Option<u64> {
+        None
+    }
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool>;
     async fn toggle_shuffle_for_request(
         &self,

@@ -17,6 +17,7 @@ ENVIRONMENT = "production"
 WEB_ORIGIN = "https://wotoha.ncamoq.com"
 DISCORD_REDIRECT_URI = "https://wotoha.ncamoq.com/api/auth/discord/callback"
 DISCORD_CLIENT_ID = "1238488423208063107"
+WEB_APP_ENABLED = "false"
 
 [[d1_databases]]
 binding = "DB"
@@ -35,7 +36,12 @@ new_sqlite_classes = ["GuildRoom"]
 [assets]
 directory = "../web/dist"
 binding = "ASSETS"
-run_worker_first = ["/api/*", "/internal/*"]
+run_worker_first = [
+  "/", "/api/*", "/internal/*", "/s/*",
+  "/login", "/login/*", "/servers", "/servers/*", "/history", "/history/*",
+  "/likes", "/likes/*", "/replay", "/replay/*", "/discover", "/discover/*",
+  "/activity", "/activity/*",
+]
 
 [secrets]
-required = ["INTERNAL_BOT_TOKEN", "DISCORD_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY", "DISCORD_BOT_TOKEN"]
+required = ["INTERNAL_BOT_TOKEN", "SESSION_HISTORY_TOKEN", "DISCORD_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY", "DISCORD_BOT_TOKEN"]

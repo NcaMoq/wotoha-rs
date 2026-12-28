@@ -48,6 +48,32 @@ const ACTIVITY_ARTWORK_CONTENT_TYPES = new Set([
   "image/png",
   "image/webp",
 ]);
+const HISTORY_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
+const HISTORY_MAX_BYTES = 1024 * 1024;
+const PARKED_PAGES = new Set(["/login", "/servers", "/history", "/likes", "/replay", "/discover", "/activity"]);
+
+interface SessionHistoryEntry {
+  title: string;
+  artist: string | null;
+  provider_id: string;
+  page_url: string | null;
+  artwork_url: string | null;
+  duration_ms: number | null;
+  started_at_ms: number;
+  play_count: number;
+  played_ms: number;
+}
+
+interface SessionHistoryPayload {
+  schema_version: number;
+  revision: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  total_played_ms: number;
+  play_count: number;
+  dropped_count: number;
+  entries: SessionHistoryEntry[];
+}
 
 interface GuildMemberProfile {
   user_id: string;
@@ -1196,11 +1222,318 @@ async function saveRecap(env: Env, value: Record<string, unknown>, user: boolean
   return json({ ok: true }, 201);
 }
 
+function validHistoryUrl(value: unknown, artwork = false): value is string {
+  if (typeof value !== "string" || value.length > 1024) return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+    const privateQueryKeys = new Set([
+      "token", "access_token", "refresh_token", "oauth_token", "client_secret", "sig", "signature",
+      "auth", "auth_key", "key", "secret", "credential", "policy", "jwt", "hdnea", "expires", "exp",
+      "download_token", "secret_token",
+    ]);
+    if ([...url.searchParams.keys()].some((key) => {
+      const lowered = key.toLowerCase();
+      return privateQueryKeys.has(lowered) || lowered.startsWith("x-amz-") || lowered.startsWith("x-goog-") || lowered.startsWith("x-ms-");
+    })) return false;
+    const host = url.hostname.toLowerCase();
+    if (artwork) return host !== "cdn.discordapp.com" && host !== "media.discordapp.net";
+    return host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be" ||
+      host === "soundcloud.com" || host.endsWith(".soundcloud.com") ||
+      host === "spotify.com" || host.endsWith(".spotify.com") || host === "spotify.link" ||
+      host === "music.apple.com" || host === "bandcamp.com" || host.endsWith(".bandcamp.com") ||
+      host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com") ||
+      host === "vimeo.com" || host.endsWith(".vimeo.com") || host === "twitch.tv" || host.endsWith(".twitch.tv") ||
+      host === "nicovideo.jp" || host.endsWith(".nicovideo.jp") || host === "nico.ms";
+  } catch {
+    return false;
+  }
+}
+
+function validSessionHistory(value: unknown): value is SessionHistoryPayload {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const payload = value as Record<string, unknown>;
+  if (Object.keys(payload).some((key) => !["schema_version", "revision", "created_at_ms", "updated_at_ms", "total_played_ms", "play_count", "dropped_count", "entries"].includes(key))) return false;
+  if (payload.schema_version !== 1 || !Number.isSafeInteger(payload.revision) || Number(payload.revision) < 1 ||
+      !Number.isSafeInteger(payload.created_at_ms) || Number(payload.created_at_ms) < 0 || Number(payload.created_at_ms) > 8_640_000_000_000_000 ||
+      !Number.isSafeInteger(payload.updated_at_ms) || Number(payload.updated_at_ms) < Number(payload.created_at_ms) || Number(payload.updated_at_ms) > 8_640_000_000_000_000 ||
+      !Number.isSafeInteger(payload.total_played_ms) || Number(payload.total_played_ms) < 0 ||
+      !Number.isSafeInteger(payload.play_count) || Number(payload.play_count) < 0 ||
+      !Number.isSafeInteger(payload.dropped_count) || Number(payload.dropped_count) < 0 ||
+      !Array.isArray(payload.entries) || payload.entries.length > 1000) return false;
+  return payload.entries.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const entry = item as Record<string, unknown>;
+    if (Object.keys(entry).some((key) => !["title", "artist", "provider_id", "page_url", "artwork_url", "duration_ms", "started_at_ms", "play_count", "played_ms"].includes(key))) return false;
+    return typeof entry.title === "string" && [...entry.title].length <= 300 &&
+      (entry.artist === null || (typeof entry.artist === "string" && [...entry.artist].length <= 200)) &&
+      typeof entry.provider_id === "string" && entry.provider_id.length > 0 && entry.provider_id.length <= 64 &&
+      (entry.page_url === null || (typeof entry.page_url === "string" && entry.page_url.length <= 16_384)) &&
+      (entry.artwork_url === null || (typeof entry.artwork_url === "string" && entry.artwork_url.length <= 16_384)) &&
+      (entry.duration_ms === null || (Number.isSafeInteger(entry.duration_ms) && Number(entry.duration_ms) >= 0)) &&
+      Number.isSafeInteger(entry.started_at_ms) && Number(entry.started_at_ms) >= 0 && Number(entry.started_at_ms) <= 8_640_000_000_000_000 &&
+      Number.isSafeInteger(entry.play_count) && Number(entry.play_count) >= 1 &&
+      Number.isSafeInteger(entry.played_ms) && Number(entry.played_ms) >= 0;
+  });
+}
+
+function sanitizeHistoryUrls(payload: SessionHistoryPayload): SessionHistoryPayload {
+  return {
+    ...payload,
+    entries: payload.entries.map((entry) => ({
+      ...entry,
+      page_url: entry.page_url && validHistoryUrl(entry.page_url) ? entry.page_url : null,
+      artwork_url: entry.artwork_url && validHistoryUrl(entry.artwork_url, true) ? entry.artwork_url : null,
+    })),
+  };
+}
+
+async function readBoundedJson(request: Request, limit: number): Promise<unknown> {
+  const reader = request.body?.getReader();
+  if (!reader) throw new HttpError(400, "invalid_body");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new HttpError(413, "body_too_large");
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid_json");
+  }
+}
+
+async function putSessionHistory(request: Request, env: Env, id: string): Promise<Response> {
+  const token = env.SESSION_HISTORY_TOKEN ?? "";
+  const supplied = request.headers.get("Authorization")?.replace(/^Bearer\s+/iu, "") ?? "";
+  if (token.length < 32 || token === env.INTERNAL_BOT_TOKEN || !constantTimeSecretEqual(supplied, token)) {
+    throw new HttpError(401, "unauthorized");
+  }
+  if (!HISTORY_ID_PATTERN.test(id)) throw new HttpError(400, "invalid_session_id");
+  if ((request.headers.get("Content-Type") ?? "").split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+    throw new HttpError(415, "unsupported_media_type");
+  }
+  const rawPayload = await readBoundedJson(request, HISTORY_MAX_BYTES);
+  if (!validSessionHistory(rawPayload)) throw new HttpError(400, "invalid_session_history");
+  const payload = sanitizeHistoryUrls(rawPayload);
+  const now = Date.now();
+  await env.DB.prepare(`INSERT INTO session_histories (id, revision, created_at_ms, updated_at_ms, payload_json)
+    VALUES (?1, ?2, ?3, ?4, ?5)
+    ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, created_at_ms=excluded.created_at_ms,
+      updated_at_ms=excluded.updated_at_ms, payload_json=excluded.payload_json
+    WHERE excluded.revision >= session_histories.revision`)
+    .bind(id, payload.revision, payload.created_at_ms, Math.max(payload.created_at_ms, Math.min(payload.updated_at_ms, now)), JSON.stringify(payload)).run();
+  return json({ ok: true });
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/gu, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[character]!);
+}
+
+function formatPlayedDuration(milliseconds: number): string {
+  const minutes = Math.floor(milliseconds / 60_000);
+  if (minutes < 60) return `${minutes}分`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours}時間${rest}分` : `${hours}時間`;
+}
+
+function formatTrackDuration(milliseconds: number): string {
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const seconds = totalSeconds % 60;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const minutes = totalMinutes % 60;
+  const hours = Math.floor(totalMinutes / 60);
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+    : `${totalMinutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function formatSessionSummary(count: number, milliseconds: number): string {
+  return milliseconds < 60_000
+    ? `${count}曲を再生しました`
+    : `${count}曲を${formatPlayedDuration(milliseconds)}再生しました`;
+}
+
+function formatTokyoDateTime(milliseconds: number): string {
+  const local = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).format(milliseconds).replace(" ", "T");
+  return `${local}+09:00`;
+}
+
+function sessionHistoryNotFound(request: Request): Response {
+  const nonceBytes = crypto.getRandomValues(new Uint8Array(18));
+  const nonce = btoa(String.fromCharCode(...nonceBytes)).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
+  const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>履歴が見つかりません | 音葉</title><style nonce="${nonce}">:root{color-scheme:light dark;font-family:system-ui,-apple-system,"Noto Sans JP",sans-serif;background:#101013;color:#f5f4f7}body{margin:0;padding:32px 16px}.wrap{max-width:640px;margin:12vh auto}.brand{color:#9be8ff;display:inline-flex;align-items:center;gap:10px}.brand img{width:36px;height:36px;border-radius:9px}h1{font-size:1.5rem;margin-top:32px}.message{color:#aaa7b0}@media(prefers-color-scheme:light){:root{background:#f5f4f7;color:#17171b}.brand{color:#245c70}.message{color:#6e6b75}}</style></head><body><main class="wrap"><a class="brand" href="/"><img src="/wotoha-icon.webp" alt="">音葉</a><h1>セッション履歴</h1><p class="message">このセッション履歴は見つかりません</p></main></body></html>`;
+  return new Response(request.method === "HEAD" ? null : html, {
+    status: 404,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "private, no-store",
+      "Content-Security-Policy": `default-src 'none'; img-src 'self'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'`,
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "X-Robots-Tag": "noindex",
+    },
+  });
+}
+
+async function getSessionHistory(request: Request, env: Env, id: string): Promise<Response> {
+  if (!HISTORY_ID_PATTERN.test(id)) throw new HttpError(404, "このセッション履歴は見つかりません");
+  const row = await env.DB.prepare("SELECT payload_json FROM session_histories WHERE id = ?1").bind(id).first<{ payload_json: string }>();
+  if (!row) throw new HttpError(404, "このセッション履歴は見つかりません");
+  let payload: unknown;
+  try { payload = JSON.parse(row.payload_json) as unknown; } catch { payload = null; }
+  if (!validSessionHistory(payload)) throw new HttpError(404, "このセッション履歴は見つかりません");
+  const history = sanitizeHistoryUrls(payload);
+  const nonceBytes = crypto.getRandomValues(new Uint8Array(18));
+  const nonce = btoa(String.fromCharCode(...nonceBytes)).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
+  const count = history.play_count;
+  const sessionTime = formatTokyoDateTime(history.created_at_ms);
+  const sessionDate = new Intl.DateTimeFormat("ja-JP", {
+    timeZone: "Asia/Tokyo", dateStyle: "long",
+  }).format(history.created_at_ms);
+  let previousTrackDate = sessionDate;
+  const tracks = history.entries.map((entry) => {
+    const title = escapeHtml(entry.title);
+    const titleHtml = entry.page_url
+      ? `<a href="${escapeHtml(entry.page_url)}" rel="noopener noreferrer">${title}</a>`
+      : title;
+    const art = entry.artwork_url
+      ? `<span class="art-wrap"><span class="art placeholder" aria-hidden="true">音</span><img class="art${entry.provider_id === "youtube" ? " youtube-art" : ""}" src="${escapeHtml(entry.artwork_url)}" alt="" loading="lazy"></span>`
+      : `<div class="art placeholder" aria-hidden="true">音</div>`;
+    const artist = entry.artist ? `<p class="artist"><bdi dir="auto">${escapeHtml(entry.artist)}</bdi></p>` : "";
+    const length = entry.duration_ms === null ? "" : formatTrackDuration(entry.duration_ms);
+    const repeated = entry.play_count > 1 ? `×${entry.play_count}` : "";
+    const time = formatTokyoDateTime(entry.started_at_ms);
+    const date = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", dateStyle: "long" }).format(entry.started_at_ms);
+    const clock = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(entry.started_at_ms);
+    const dateChanged = date !== previousTrackDate;
+    previousTrackDate = date;
+    const meta = [length, repeated].filter(Boolean).map((value) => `<span>${escapeHtml(value)}</span>`).join("");
+    const startTime = `${dateChanged ? `${escapeHtml(date)} ` : ""}${escapeHtml(clock)}`;
+    return `<li>${art}<div class="track-copy"><h2 dir="auto"><bdi>${titleHtml}</bdi></h2>${artist}<p class="meta">${meta}<time datetime="${time}" class="start-time">${startTime}</time></p></div></li>`;
+  }).join("");
+  const html = `<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta property="og:title" content="音葉のセッション履歴">
+  <meta property="og:description" content="音葉で再生した曲のセッション履歴です。">
+  <title>セッション履歴 | 音葉</title>
+  <style nonce="${nonce}">
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, "Noto Sans JP", sans-serif; background: #101013; color: #f5f4f7; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 32px 16px; }
+    .wrap { max-width: 760px; margin: auto; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; color: #9be8ff; font-size: .9rem; letter-spacing: .12em; }
+    .brand-icon { width: 36px; height: 36px; border-radius: 9px; }
+    h1 { font-size: clamp(1.6rem, 5vw, 2.4rem); margin: .4rem 0; }
+    .summary, .meta, .artist, .date { color: #aaa7b0; }
+    .summary { margin-bottom: 4px; }
+    .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+    .start-time { margin-left: auto; }
+    ol { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
+    li { display: flex; align-items: center; gap: 16px; background: #19191e; border: 1px solid #2a2a30; border-radius: 14px; padding: 12px; min-width: 0; }
+    .art { width: 64px; height: 64px; flex: none; object-fit: cover; border-radius: 9px; }
+    .art-wrap { position: relative; display: block; width: 64px; height: 64px; flex: none; overflow: hidden; border-radius: 9px; }
+    .art-wrap .art { position: absolute; inset: 0; }
+    .youtube-art { transform: scale(1.28); }
+    .placeholder { display: grid; place-items: center; background: #24242b; color: #9be8ff; }
+    .track-copy { flex: 1; min-width: 0; }
+    h2 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }
+    a { color: inherit; }
+    p { margin: .35rem 0 0; overflow-wrap: anywhere; }
+    .dropped { color: #aaa7b0; margin-top: 20px; }
+    .timezone { color: #aaa7b0; font-size: .9rem; margin-bottom: 24px; }
+    footer { color: #77737e; font-size: .85rem; margin-top: 28px; }
+    @media (prefers-color-scheme: light) {
+      :root { background: #f5f4f7; color: #17171b; }
+      .summary, .meta, .artist, .date, .dropped, .timezone { color: #6e6b75; }
+      .brand { color: #245c70; }
+      li { background: #fff; border-color: #e2e0e7; }
+      .placeholder { background: #e9e8ee; color: #28748a; }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <a class="brand" href="/"><img class="brand-icon" src="/wotoha-icon.webp" alt="">音葉</a>
+    <h1>セッション履歴</h1>
+    <p class="date"><time datetime="${sessionTime}">${escapeHtml(sessionDate)}</time></p>
+    <p class="summary">${escapeHtml(formatSessionSummary(count, history.total_played_ms))}</p>
+    <p class="timezone">時刻は日本時間です。</p>
+    <ol>${tracks}</ol>
+    ${history.dropped_count ? `<p class="dropped">古い曲 ${history.dropped_count} 件は表示上限のため省略しました。</p>` : ""}
+    <footer>このページは、リンクを知っている人なら誰でも見られます。</footer>
+  </main>
+  <script nonce="${nonce}">document.querySelectorAll("img.art").forEach((image) => { const hideBroken = () => { if (image instanceof HTMLImageElement && image.complete && image.naturalWidth === 0) image.hidden = true; }; image.addEventListener("error", hideBroken); hideBroken(); });</script>
+</body>
+</html>`;
+  const headers = new Headers({
+    "Content-Type": "text/html; charset=utf-8", "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex", "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": `default-src 'none'; img-src 'self' https:; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'`,
+  });
+  return new Response(request.method === "HEAD" ? null : html, { status: 200, headers });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
-    const isWorkerRoute = path === "/api" || path.startsWith("/api/") ||
+    if (path.startsWith("/s/")) {
+      const id = path.slice(3);
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response(null, { status: 405, headers: { Allow: "GET, HEAD", "Cache-Control": "private, no-store" } });
+      }
+      try {
+        return await getSessionHistory(request, env, id);
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 404) {
+          return sessionHistoryNotFound(request);
+        }
+        return errorResponse(error);
+      }
+    }
+    const historyPut = path.match(/^\/internal\/session-history\/([^/]+)$/u);
+    if (historyPut && request.method === "PUT") {
+      try {
+        return await putSessionHistory(request, env, historyPut[1]!);
+      } catch (error) {
+        return errorResponse(error);
+      }
+    }
+    const isApiOrInternal = path === "/api" || path.startsWith("/api/") ||
       path === "/internal" || path.startsWith("/internal/");
+    if (env.WEB_APP_ENABLED !== "true") {
+      if (isApiOrInternal) return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+      if (path === "/") {
+        const introUrl = new URL(request.url);
+        introUrl.pathname = "/intro/";
+        return env.ASSETS.fetch(new Request(introUrl, request));
+      }
+      if (PARKED_PAGES.has(path.replace(/\/$/u, ""))) {
+        return new Response(null, { status: 302, headers: { Location: "/", "Cache-Control": "no-store" } });
+      }
+    }
+    const isWorkerRoute = isApiOrInternal;
     if (!isWorkerRoute) return env.ASSETS.fetch(request);
 
     const origin = request.headers.get("Origin");

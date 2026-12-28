@@ -52,6 +52,8 @@ Production and development use separate Worker configuration, D1, Durable Object
 | --- | --- | --- |
 | Current playback, queue, and voice occupancy | Rust Bot memory | Live playback control |
 | Playback and per-listener records, retry state, and Recap input | Bot-side SQLite when telemetry is enabled | Telemetry collection, Outbox retry, on-prem Recap generation |
+| Public session-history snapshots | Bot-side `session-history.json`, then Worker D1 | Bounded playback summary, uploaded after the queue becomes idle |
+| Public session-history page | Worker `GET /s/{id}` backed by D1 | Login-free, non-expiring link known only to people given the URL |
 | Synced history, Recap documents, Likes, guild settings, and Worker records | D1 for that environment | Web API persistence and retrieval |
 | Live room snapshot and command relay | GuildRoom Durable Object | Browser state updates and Bot command routing |
 | Web interface | Astro static build served by Worker Static Assets | Same-origin production UI and API |
@@ -71,6 +73,8 @@ Browser WebSockets receive room state. Playback commands use the HTTP API. Exter
 ## Telemetry and Recap path
 
 Playback telemetry is disabled by default. Set `WOTOHA_TELEMETRY_ENABLED=true` in the Bot environment to record playback and per-listener data. Valid Cloudflare bridge settings also sync telemetry; the live room bridge works independently. The development Compose file enables telemetry for its isolated Bot. See [Privacy](../PRIVACY.md) for what the Bot processes and records.
+
+Session history is a separate optional recorder and remains available when telemetry is off. The Bot keeps bounded state beside `reconnect.json`, writes it outside the audio path, and sends versioned revisions to the Worker only at queue idle/session end. D1 stores no guild, user, or member identity. `/s/{id}` pages are public, login-free, and non-expiring; the opaque URL is the only access control.
 
 1. When enabled, Rust playback lifecycle events are collected outside the audio processing loop and persisted in Bot-side SQLite.
 2. When Cloudflare bridge settings are also valid, the Bot sync worker sends bounded batches to the environment's Worker endpoint. The live guild state and remote command bridge works independently of telemetry.

@@ -51,6 +51,7 @@ use wotoha_core::{
     },
     url::summarize_url_for_logs,
 };
+use wotoha_telemetry::SessionHistory;
 
 use crate::{
     SongbirdRuntime,
@@ -66,9 +67,11 @@ use crate::{
     player_panel::{
         IdlePlayerPanel, PanelEditDecision, PanelHttpFailureAction, PlayReplyVisibility,
         PlayerPanelEntry, PlayerPanelRegistry, PlayerPanelView, display_text, edit_or_repost,
-        escape_markdown, panel_http_failure_action, play_reply_visibility, player_panel_edit,
-        player_panel_idle_edit, player_panel_message, publication_is_current, render_player_panel,
-        repost_failure_should_edit_old_panel, track_changed,
+        escape_markdown, idle_panel_should_delete_on_play, panel_http_failure_action,
+        play_reply_visibility, player_panel_edit, player_panel_history_idle_edit,
+        player_panel_history_idle_render_key, player_panel_idle_edit, player_panel_message,
+        publication_is_current, render_player_panel, repost_failure_should_edit_old_panel,
+        track_changed,
     },
     reconnect::{ReconnectStore, SavedPlayerPanel},
     update_notes::{UpdateNotes, should_mention_here},
@@ -184,6 +187,7 @@ pub struct DiscordGateway<P: PlaybackService, R: VoiceGatewayRuntime> {
     mode_nickname_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
     mode_nickname_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
     player_panel_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
+    session_history: Option<Arc<SessionHistory>>,
     reconnect_store: ReconnectStore,
     avatar_emojis: AvatarEmojiManager,
     update_notes: UpdateNotes,
@@ -416,6 +420,22 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         mode_nickname_updates: broadcast::Receiver<GuildKey>,
         player_panel_updates: broadcast::Receiver<GuildKey>,
     ) -> Self {
+        Self::new_with_state_updates_and_history(
+            control,
+            runtime,
+            mode_nickname_updates,
+            player_panel_updates,
+            None,
+        )
+    }
+
+    pub fn new_with_state_updates_and_history(
+        control: ControlService<P>,
+        runtime: R,
+        mode_nickname_updates: broadcast::Receiver<GuildKey>,
+        player_panel_updates: broadcast::Receiver<GuildKey>,
+        session_history: Option<Arc<SessionHistory>>,
+    ) -> Self {
         let reconnect_store = ReconnectStore::from_env();
         let update_notes = UpdateNotes::new(
             reconnect_store.sidecar_path("update-notices.json"),
@@ -439,6 +459,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             mode_nickname_locks: Arc::default(),
             mode_nickname_updates: Arc::new(tokio::sync::Mutex::new(Some(mode_nickname_updates))),
             player_panel_updates: Arc::new(tokio::sync::Mutex::new(Some(player_panel_updates))),
+            session_history,
             reconnect_store,
             avatar_emojis: AvatarEmojiManager::default(),
             update_notes,
@@ -1101,6 +1122,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 request_id: Some(snapshot.request_id),
                 last_payload,
                 generation: 0,
+                history_session_id: self.active_history_session_id(guild_key),
             },
         ) else {
             self.control.notify_state_update(guild_key);
@@ -1221,6 +1243,18 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         guild_key: GuildKey,
         current_message_id: serenity::all::MessageId,
     ) {
+        if let Some(mut idle) = self.player_panels.idle(guild_key) {
+            let session_ended = idle
+                .history_session_id
+                .as_deref()
+                .and_then(|id| self.session_history.as_ref()?.panel_summary_for_session(id))
+                .is_some_and(|summary| summary.session_ended);
+            idle.session_ended |= session_ended;
+            if !idle_panel_should_delete_on_play(&idle, session_ended) {
+                self.player_panels.set_idle(guild_key, idle);
+                return;
+            }
+        }
         let Some(idle) = self.player_panels.remove_idle(guild_key) else {
             return;
         };
@@ -1405,6 +1439,188 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         });
     }
 
+    async fn start_history_panel_updates(&self, ctx: &Context) {
+        let Some(history) = self.session_history.as_ref() else {
+            return;
+        };
+        let mut updates = history.subscribe();
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                let guild_id = match updates.recv().await {
+                    Ok(guild_id) => guild_id,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for guild_id in gateway.player_panels.idle_guild_ids() {
+                            gateway.refresh_idle_history_panel(&ctx, guild_id).await;
+                        }
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if gateway.startup.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                gateway
+                    .refresh_idle_history_panel(&ctx, GuildKey::new(guild_id))
+                    .await;
+            }
+        });
+    }
+
+    async fn refresh_idle_history_panel(&self, ctx: &Context, guild_id: GuildKey) {
+        if self.startup.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(idle) = self.player_panels.idle(guild_id) else {
+            return;
+        };
+        let _panel_guard = self.player_panels.lock(guild_id).await;
+        if self.startup.shutting_down.load(Ordering::Acquire)
+            || (!idle.session_ended
+                && (self.control.has_current_track(guild_id)
+                    || self.player_panels.contains(guild_id)))
+            || self.player_panels.idle(guild_id) != Some(idle.clone())
+        {
+            return;
+        }
+        let summary = self.session_history.as_ref().and_then(|history| {
+            idle.history_session_id
+                .as_deref()
+                .and_then(|id| history.panel_summary_for_session(id))
+        });
+        let mut summary = summary;
+        if idle.history_link_rejected
+            && let Some(summary) = summary.as_mut()
+        {
+            summary.public_url = None;
+        }
+        let mut render_key = player_panel_history_idle_render_key(summary.as_ref());
+        let mut history_link_rejected = idle.history_link_rejected;
+        if idle.render_key.contains("/s/")
+            && summary
+                .as_ref()
+                .and_then(|summary| summary.public_url.as_deref())
+                .is_none()
+        {
+            return;
+        }
+        if render_key == idle.render_key {
+            return;
+        }
+        let mut result = idle
+            .channel_id
+            .edit_message(
+                &ctx.http,
+                idle.message_id,
+                player_panel_history_idle_edit(summary.as_ref()),
+            )
+            .await;
+        let rejected_link = matches!(&result, Err(error) if error_status_code(error) == Some(400))
+            && summary
+                .as_ref()
+                .is_some_and(|summary| summary.public_url.is_some());
+        if rejected_link {
+            history_link_rejected = true;
+            let without_link = summary.as_ref().map(|summary| {
+                let mut summary = summary.clone();
+                summary.public_url = None;
+                summary
+            });
+            result = idle
+                .channel_id
+                .edit_message(
+                    &ctx.http,
+                    idle.message_id,
+                    player_panel_history_idle_edit(without_link.as_ref()),
+                )
+                .await;
+            render_key = player_panel_history_idle_render_key(without_link.as_ref());
+        }
+        if let Err(error) = result {
+            if is_unknown_message(&error) {
+                self.player_panels
+                    .remove_idle_message(guild_id, idle.message_id);
+                return;
+            }
+            warn!(
+                guild_id = guild_id.get(),
+                message_id = idle.message_id.get(),
+                error = %sanitize_log_message(&error.to_string()),
+                "failed to update idle session history panel"
+            );
+        } else if self.player_panels.idle(guild_id) == Some(idle.clone()) {
+            let mut updated = idle;
+            updated.render_key = render_key;
+            updated.history_link_rejected = history_link_rejected;
+            updated.session_ended |= summary
+                .as_ref()
+                .is_some_and(|summary| summary.session_ended);
+            self.player_panels.set_idle(guild_id, updated);
+        }
+    }
+
+    fn idle_history_metadata(
+        &self,
+        history_session_id: Option<&str>,
+    ) -> (bool, Option<String>, String) {
+        let mut summary = self.session_history.as_ref().and_then(|history| {
+            history_session_id.and_then(|id| history.panel_summary_for_session(id))
+        });
+        let session_ended = summary
+            .as_ref()
+            .is_some_and(|summary| summary.session_ended);
+        if let Some(summary) = summary.as_mut() {
+            summary.public_url = None;
+        }
+        (
+            session_ended,
+            history_session_id.map(str::to_owned),
+            player_panel_history_idle_render_key(summary.as_ref()),
+        )
+    }
+
+    fn active_history_session_id(&self, guild_id: GuildKey) -> Option<String> {
+        self.session_history
+            .as_ref()
+            .and_then(|history| history.active_panel_summary(guild_id.get()))
+            .map(|summary| summary.session_id)
+    }
+
+    fn idle_panel_edit(&self, history_session_id: Option<&str>) -> serenity::all::EditMessage {
+        let Some(history) = self.session_history.as_ref() else {
+            return player_panel_idle_edit();
+        };
+        let summary = history_session_id
+            .and_then(|id| history.panel_summary_for_session(id))
+            .map(|mut summary| {
+                summary.public_url = None;
+                summary
+            });
+        player_panel_history_idle_edit(summary.as_ref())
+    }
+
+    fn schedule_uploaded_idle_history_refresh(&self, ctx: &Context, guild_id: GuildKey) {
+        let idle = self.player_panels.idle(guild_id);
+        let published = self
+            .session_history
+            .as_ref()
+            .and_then(|history| {
+                idle.as_ref()
+                    .and_then(|idle| idle.history_session_id.as_deref())
+                    .and_then(|id| history.panel_summary_for_session(id))
+            })
+            .is_some_and(|summary| summary.public_url.is_some());
+        if !published {
+            return;
+        }
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            gateway.refresh_idle_history_panel(&ctx, guild_id).await;
+        });
+    }
+
     async fn refresh_player_panel(&self, ctx: &Context, guild_key: GuildKey) {
         self.refresh_player_panel_with_repost(ctx, guild_key, false)
             .await;
@@ -1531,6 +1747,12 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         let Some(mut panel) = self.player_panels.get(guild_key) else {
             return PanelRefreshResult::NoPanel;
         };
+        if let Some(session_id) = self.active_history_session_id(guild_key) {
+            panel.history_session_id = Some(session_id);
+            if !self.player_panels.update(guild_key, panel.clone()) {
+                return PanelRefreshResult::NoPanel;
+            }
+        }
         let Some(snapshot) = self.control.now_playing_snapshot(guild_key).await else {
             return PanelRefreshResult::NoPlayback(panel.generation);
         };
@@ -1710,7 +1932,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             }
             let result = panel
                 .channel_id
-                .edit_message(&ctx.http, panel.message_id, player_panel_idle_edit())
+                .edit_message(
+                    &ctx.http,
+                    panel.message_id,
+                    self.idle_panel_edit(panel.history_session_id.as_deref()),
+                )
                 .await;
 
             match self.panel_finalization_decision(guild_key, generation) {
@@ -1751,14 +1977,21 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     && idle_edit_succeeded
                     && !idle_message_missing
                 {
+                    let (session_ended, history_session_id, render_key) =
+                        self.idle_history_metadata(panel.history_session_id.as_deref());
                     self.player_panels.set_idle(
                         guild_key,
                         IdlePlayerPanel {
                             channel_id: panel.channel_id,
                             message_id: panel.message_id,
+                            session_ended,
+                            history_session_id,
+                            render_key,
+                            history_link_rejected: false,
                         },
                     );
                 }
+                self.schedule_uploaded_idle_history_refresh(ctx, guild_key);
             }
             PanelFinalizationDecision::Refresh => {
                 self.invalidate_and_refresh_panel(ctx, guild_key, panel);
@@ -1844,7 +2077,11 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             }
             match panel
                 .channel_id
-                .edit_message(&ctx.http, panel.message_id, player_panel_idle_edit())
+                .edit_message(
+                    &ctx.http,
+                    panel.message_id,
+                    self.idle_panel_edit(panel.history_session_id.as_deref()),
+                )
                 .await
             {
                 Ok(_) => {
@@ -1864,14 +2101,23 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                             );
                         }
                         Some(_) => {}
-                        None => self.player_panels.set_idle(
-                            guild_key,
-                            IdlePlayerPanel {
-                                channel_id: panel.channel_id,
-                                message_id: panel.message_id,
-                            },
-                        ),
+                        None => {
+                            let (session_ended, history_session_id, render_key) =
+                                self.idle_history_metadata(panel.history_session_id.as_deref());
+                            self.player_panels.set_idle(
+                                guild_key,
+                                IdlePlayerPanel {
+                                    channel_id: panel.channel_id,
+                                    message_id: panel.message_id,
+                                    session_ended,
+                                    history_session_id,
+                                    render_key,
+                                    history_link_rejected: false,
+                                },
+                            );
+                        }
                     }
+                    self.schedule_uploaded_idle_history_refresh(ctx, guild_key);
                     return;
                 }
                 Err(error) if is_unknown_message(&error) => {
@@ -1903,15 +2149,24 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                                 );
                             }
                             Some(_) => {}
-                            None => self.player_panels.set_idle(
-                                guild_key,
-                                IdlePlayerPanel {
-                                    channel_id: panel.channel_id,
-                                    message_id: panel.message_id,
-                                },
-                            ),
+                            None => {
+                                let (session_ended, history_session_id, render_key) =
+                                    self.idle_history_metadata(panel.history_session_id.as_deref());
+                                self.player_panels.set_idle(
+                                    guild_key,
+                                    IdlePlayerPanel {
+                                        channel_id: panel.channel_id,
+                                        message_id: panel.message_id,
+                                        session_ended,
+                                        history_session_id,
+                                        render_key,
+                                        history_link_rejected: false,
+                                    },
+                                );
+                            }
                         }
                     }
+                    self.schedule_uploaded_idle_history_refresh(ctx, guild_key);
                     return;
                 }
             }
@@ -1963,6 +2218,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             request_id: None,
             last_payload: String::new(),
             generation: 0,
+            history_session_id: self.active_history_session_id(guild_key),
         };
         if restored {
             let start_epoch = self.player_panels.epoch(guild_key);
@@ -2085,6 +2341,15 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 "persisted voice reconnect handoff"
             );
         }
+        if let Some(history) = &self.session_history {
+            match tokio::time::timeout(Duration::from_secs(5), history.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    error!(error = %error, "failed to persist session history at shutdown")
+                }
+                Err(_) => error!("session history shutdown persistence timed out"),
+            }
+        }
     }
 
     async fn restore_voice_connections(&self, ctx: &Context) {
@@ -2092,10 +2357,14 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             Ok(connections) => connections,
             Err(error) => {
                 error!(error = %error, "failed to consume voice reconnect handoff");
+                if let Some(history) = &self.session_history {
+                    history.end_unrestored_sessions(&HashSet::new());
+                }
                 return;
             }
         };
 
+        let mut restored_history_guilds = HashSet::new();
         for (guild_id, channel_id, playback, saved_panel) in connections {
             match self.runtime.ensure_joined(guild_id, channel_id).await {
                 Ok(_) => {
@@ -2124,6 +2393,13 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                             "skipped voice reconnect because the channel is empty"
                         );
                         continue;
+                    }
+                    restored_history_guilds.insert(guild_id.get());
+                    if let (Some(history), Some(voice_session_id)) = (
+                        self.session_history.as_ref(),
+                        self.control.current_voice_session_id(guild_id),
+                    ) {
+                        history.restore_voice_session(guild_id.get(), voice_session_id);
                     }
                     let mut playback_restored = false;
                     if let Some(snapshot) = playback {
@@ -2174,6 +2450,9 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                     self.restore_saved_panel(ctx, guild_id, saved_panel, false);
                 }
             }
+        }
+        if let Some(history) = &self.session_history {
+            history.end_unrestored_sessions(&restored_history_guilds);
         }
     }
 
@@ -3046,6 +3325,7 @@ where
             .await;
         self.start_mode_nickname_updates(&ctx).await;
         self.start_player_panel_updates(&ctx).await;
+        self.start_history_panel_updates(&ctx).await;
         self.schedule_avatar_emoji_load(&ctx);
         self.start_avatar_emoji_cleanup_task(&ctx);
         if self.startup.boot_tasks_done.swap(true, Ordering::AcqRel) {

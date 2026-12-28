@@ -6,11 +6,16 @@
 
 pub mod legacy;
 mod recap;
+mod session_history;
 mod store;
 mod url;
 
 pub use recap::{generate_guild_recap, generate_user_recap};
-pub use url::normalize_page_url;
+pub use session_history::{
+    HistoryPanelSummary, SessionHistory, SessionHistoryConfig, is_valid_public_history_origin,
+    is_valid_public_history_url,
+};
+pub use url::{normalize_known_page_url, normalize_page_url};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -159,11 +164,19 @@ pub fn safe_artwork_url(value: &str) -> Option<String> {
         return None;
     }
     let parsed = ::url::Url::parse(value).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "https"
+        || parsed.port_or_known_default() != Some(443)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
     let secretish_query = [
         "token",
+        "access_token",
+        "refresh_token",
+        "oauth_token",
+        "client_secret",
         "sig",
         "signature",
         "auth",
@@ -174,12 +187,17 @@ pub fn safe_artwork_url(value: &str) -> Option<String> {
         "policy",
         "jwt",
         "hdnea",
+        "expires",
+        "exp",
+        "download_token",
+        "secret_token",
     ];
     if parsed.query_pairs().any(|(key, _)| {
         let key = key.to_ascii_lowercase();
         secretish_query.contains(&key.as_str())
             || key.starts_with("x-amz-")
             || key.starts_with("x-goog-")
+            || key.starts_with("x-ms-")
     }) {
         return None;
     }
