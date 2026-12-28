@@ -7,6 +7,7 @@ mod cancellable_http;
 mod discord;
 mod embedded_rten;
 mod hls_security;
+mod mpeg_ts;
 mod neural_resampler;
 mod niconico_hls;
 mod play_request;

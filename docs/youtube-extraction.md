@@ -38,6 +38,11 @@ name, curl exit code, and HTTP status without printing a URL. It retries after
 15 minutes up to three consecutive times, then returns to the configured
 interval.
 
+Each release asset download uses eight curl retries, and the release metadata
+request uses five. Both retry all errors after a one-second delay, with the
+existing per-request total time limits unchanged. SIGTERM cancels the active
+curl child and removes the incomplete update.
+
 Settings in `.env` are:
 
 - `WOTOHA_YTDLP_UPDATE_ENABLED=true` enables updates. Set it to `false` to
@@ -121,14 +126,54 @@ operator is authorized to use, with an absolute path and owner-only
 permissions. Cookie contents are not logged. Wotoha does not bypass provider
 access controls.
 
-YouTube, X, and SoundCloud share the same bounded yt-dlp CLI/Python-worker
-resolver and playback URL validation. X posts with multiple videos use yt-dlp's
-first playable video, and posts without video keep the existing no-media error.
+YouTube, X, SoundCloud, NicoNico, Bandcamp tracks, and Twitch channels and VODs
+share the same bounded yt-dlp resolver and provider-specific playback URL
+validation. The CLI and Python worker both return extraction metadata and
+playback headers; Bandcamp always selects the CLI because the Python worker
+environment has no curl_cffi impersonation backend. Bandcamp albums and Twitch
+clips remain unsupported. X posts with multiple videos use yt-dlp's first
+playable video, and posts without video keep the existing no-media error.
 SoundCloud playlist and set URLs use only their first track because extraction
 limits playlist items to `1`; `--no-playlist` alone does not limit set URLs.
 X titles come from yt-dlp with URLs and line breaks removed. SoundCloud artwork
 uses a 500 px variant for recognized `sndcdn.com` artwork paths; default
-avatars are omitted.
+avatars are omitted. Twitch live titles use yt-dlp's `description`, falling
+back to the channel name after removing its `(live) <date>` suffix; artwork
+replaces size placeholders and changes a final `-0x0.` on
+`static-cdn.jtvnw.net` to `-640x360.`. Bandcamp uses yt-dlp's `track` field for
+the displayed title, falling back to removal of one exact `<uploader> - `
+prefix from `title`.
+
+NicoNico playback may use yt-dlp's `cookies` info field. It is one flat string
+with multiple `name=value` pairs and reserved cookie attributes between them;
+Wotoha splits it into individual cookies and retains only valid cookies whose
+Domain matches the stream host. The HLS reader accepts child URIs on hosts in
+the NicoNico playback policy, keeps Cookie on same-origin requests only, and
+refuses cross-origin HTTP redirects. Cookie values are redacted in Debug
+output and are not copied into metadata, telemetry, or reconnect state.
+Extracted cookies are ignored for all other sites.
+
+Twitch HLS playlists and segments can use a CloudFront hostname only when its
+single label is `d` followed by 11–14 lowercase letters or digits. The
+exception applies to prepared Twitch playback URLs only. Twitch TS segments
+are demuxed to AAC ADTS in the runtime; other HLS segment formats pass through
+unchanged. Incomplete TS tails and isolated corrupt packets are ignored, and a
+demux-failed segment is skipped; five consecutive demux failures end the
+stream. Encrypted TS and unsupported audio end it immediately. Twitch may
+deliver about 30 seconds of ads before a live stream; the Bot plays them as
+delivered.
+
+Transient extraction connection errors get two retries for SoundCloud, X, and
+Bandcamp, and three for NicoNico and Twitch. Site error classification strips
+the yt-dlp extractor and media identifier before matching, checks connection
+errors before permanent site errors, and recognizes `http error 404` rather
+than any bare `404`. YouTube, X, and SoundCloud keep their existing error
+classification. NicoNico and Twitch login guidance omits yt-dlp cookie and
+username command-line hints. NicoNico maintenance is classified as temporary;
+Twitch offline channels use a dedicated not-live failure message. Offline
+channels, access restrictions, and other listed permanent errors are not
+retried. Sources are refreshed immediately before playback using their
+existing provider identity and canonical keys.
 
 After a retryable playback-source failure, the Bot can request up to three
 fresh sources: immediately, after 0.5 seconds, and after 1.5 seconds. Skip,

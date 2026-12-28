@@ -63,6 +63,7 @@ use crate::{
         track_analysis_v2_from_legacy, track_analysis_v2_from_legacy_with_backend,
     },
     cancellable_http::CancellableHttpRequest,
+    hls_security::is_allowed_provider_redirect,
     niconico_hls::NiconicoHlsRequest,
     ranged_http::RangedHttpRequest,
     seekable_http::SeekableHttpRequest,
@@ -661,7 +662,11 @@ fn build_stream_client(provider_id: &'static str) -> Result<Client, SongbirdRunt
         .redirect(Policy::custom(move |attempt| {
             if attempt.previous().len() >= STREAM_REDIRECT_LIMIT {
                 attempt.error("too many redirects")
-            } else if is_allowed_prepared_url(provider_id, attempt.url().as_str()) {
+            } else if is_allowed_provider_redirect(
+                provider_id,
+                attempt.previous().first().map(|origin| origin.as_str()),
+                attempt.url().as_str(),
+            ) {
                 attempt.follow()
             } else {
                 attempt.error("redirect target host is not allowed for provider")
@@ -1444,8 +1449,17 @@ fn build_headers(headers: &[PreparedHeader]) -> Result<HeaderMap, SongbirdRuntim
     for header in headers {
         let name = HeaderName::from_bytes(header.name.as_bytes())
             .map_err(|_| SongbirdRuntimeError::InvalidHeaderName(header.name.to_string()))?;
-        let value = HeaderValue::from_str(header.value.as_ref())
-            .map_err(|_| SongbirdRuntimeError::InvalidHeaderValue(header.value.to_string()))?;
+        let sensitive = matches!(
+            name.as_str(),
+            "cookie" | "set-cookie" | "authorization" | "proxy-authorization"
+        );
+        let value = HeaderValue::from_str(header.value.as_ref()).map_err(|_| {
+            SongbirdRuntimeError::InvalidHeaderValue(if sensitive {
+                "[redacted]".to_owned()
+            } else {
+                header.value.to_string()
+            })
+        })?;
         out.insert(name, value);
     }
 
@@ -2296,9 +2310,22 @@ mod tests {
         AnalysisBackend, AnalysisCacheKey, AnalysisOutcome, CLASSICAL_FALLBACK_RETRY_TTL,
         ClassicalFallback, MAX_ANALYSIS_DURATION, MAX_V2_SHADOW_CACHE_ENTRIES, SongbirdRuntime,
         SongbirdRuntimeError, TrackEndReason, TrackLifecycle, analysis_outcome_to_v2,
-        analysis_source_supported, build_input, runtime_track_position, should_use_ranged_request,
+        analysis_source_supported, build_headers, build_input, runtime_track_position,
+        should_use_ranged_request,
     };
     use crate::stream_error::HttpStreamError;
+
+    #[test]
+    fn invalid_cookie_header_errors_redact_the_cookie_value() {
+        let error = build_headers(&[PreparedHeader::new(
+            "Cookie",
+            "sid=fixture-secret\r\nInjected=yes",
+        )])
+        .unwrap_err();
+        let error = error.to_string();
+        assert!(!error.contains("fixture-secret"));
+        assert!(error.contains("[redacted]"));
+    }
 
     #[test]
     fn runtime_position_waits_until_playable_and_stays_available_while_paused() {

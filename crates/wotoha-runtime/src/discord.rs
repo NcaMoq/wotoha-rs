@@ -342,6 +342,7 @@ fn update_restart_embed() -> CreateEmbed {
 
 fn playback_failure_message(kind: Option<PlaybackFailureKind>) -> &'static str {
     match kind {
+        Some(PlaybackFailureKind::NotLive) => "このチャンネルは現在配信していません。",
         Some(PlaybackFailureKind::AgeVerificationRequired) => {
             "この動画はYouTubeで年齢確認が必要なため、現在の設定では再生できません。"
         }
@@ -3668,15 +3669,25 @@ mod tests {
         ephemeral_reply_cleanup, guild_delete_is_removal, matches_file_option,
         matches_message_play_command, matches_play_option, message_play_command,
         message_play_summary, ordered_bounded_map, panel_finalization_decision, play_command,
-        queue_addition_reply, queue_lines, render_mode_nickname, reply_title,
-        should_send_version_activity, truncate_embed_text, update_notice_message, version_activity,
+        playback_failure_message, queue_addition_reply, queue_lines, render_mode_nickname,
+        reply_title, should_send_version_activity, truncate_embed_text, update_notice_message,
+        version_activity,
     };
     use serenity::all::{ActivityType, Command, MessageFlags};
+    use wotoha_contracts::PlaybackFailureKind;
     use wotoha_control::ComponentAction;
     use wotoha_core::{
         GuildPlayerState, PreparedSource, TrackMetadata, TrackRequest,
         ui::{BUTTON_AUTOMIX, BUTTON_LOOP, BUTTON_QUEUE, BUTTON_SHUFFLE, BUTTON_SKIP},
     };
+
+    #[test]
+    fn offline_twitch_has_a_dedicated_japanese_message() {
+        assert_eq!(
+            playback_failure_message(Some(PlaybackFailureKind::NotLive)),
+            "このチャンネルは現在配信していません。"
+        );
+    }
 
     #[test]
     fn only_success_only_private_play_replies_are_auto_deleted() {

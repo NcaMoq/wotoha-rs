@@ -190,6 +190,30 @@ pub fn is_allowed_prepared_url(provider_id: &str, raw_url: &str) -> bool {
     };
 
     is_allowed_url(raw_url, policy.playback)
+        || (provider_id == "twitch" && is_twitch_cloudfront_playback_url(raw_url))
+}
+
+fn is_twitch_cloudfront_playback_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url) else {
+        return false;
+    };
+    if !is_safe_url_shape(&url) {
+        return false;
+    }
+    let Some(host) = normalize_host(&url) else {
+        return false;
+    };
+    let Some(label) = host.strip_suffix(".cloudfront.net") else {
+        return false;
+    };
+    let Some(suffix) = label.strip_prefix('d') else {
+        return false;
+    };
+    (11..=14).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && !suffix.contains('.')
 }
 
 pub fn is_allowed_runtime_redirect_url(raw_url: &str) -> bool {
@@ -332,6 +356,10 @@ mod tests {
         assert!(is_allowed_track_url(
             "https://cloudkicker.bandcamp.com/track/94-days"
         ));
+        assert!(is_allowed_track_url("https://www.nicovideo.jp/watch/sm9"));
+        assert!(is_allowed_track_url("https://nico.ms/sm9"));
+        assert!(is_allowed_track_url("https://www.twitch.tv/RiotGames"));
+        assert!(is_allowed_track_url("https://m.twitch.tv/videos/106400740"));
         assert!(!is_allowed_track_url(
             "http://www.youtube.com/watch?v=dQw4w9WgXcQ"
         ));
@@ -387,6 +415,62 @@ mod tests {
             "soundcloud",
             "https://unrelated.soundcloud.cloud/audio/segment.m4s",
         ));
+        assert!(is_allowed_prepared_url(
+            "niconico",
+            "https://delivery.domand.nicovideo.jp/media/audio.m3u8",
+        ));
+        assert!(is_allowed_prepared_url(
+            "niconico",
+            "https://asset.domand.nicovideo.jp/media/key.bin",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "niconico",
+            "https://delivery.domand.nicovideo.jp.evil.example/media/audio.m3u8",
+        ));
+        assert!(is_allowed_prepared_url(
+            "bandcamp",
+            "https://t4.bcbits.com/stream/audio.mp3",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "bandcamp",
+            "https://bcbits.com.evil.example/stream/audio.mp3",
+        ));
+        assert!(is_allowed_prepared_url(
+            "twitch",
+            "https://usher.ttvnw.net/api/channel/hls/riotgames.m3u8",
+        ));
+        assert!(is_allowed_prepared_url(
+            "twitch",
+            "https://video-weaver.tyo01.hls.ttvnw.net/v1/playlist.m3u8",
+        ));
+        assert!(is_allowed_prepared_url(
+            "twitch",
+            "https://d2nvs31859zcd8.cloudfront.net/twitch/106400740/audio_only/index-dvr.m3u8",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "youtube",
+            "https://d2nvs31859zcd8.cloudfront.net/twitch/segment.ts",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "niconico",
+            "https://d2nvs31859zcd8.cloudfront.net/segment.ts",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "twitch",
+            "https://xd2nvs31859zcd8.cloudfront.net/segment.ts",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "twitch",
+            "https://d2nvs31859zcd8.extra.cloudfront.net/segment.ts",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "twitch",
+            "https://d2nvs31859zcd8.cloudfront.net.evil.example/segment.ts",
+        ));
+        assert!(!is_allowed_prepared_url(
+            "twitch",
+            "https://evil.example/playlist.m3u8",
+        ));
     }
 
     #[test]
@@ -399,6 +483,9 @@ mod tests {
         ));
         assert!(is_allowed_runtime_redirect_url(
             "https://video-weaver.tyo01.hls.ttvnw.net/v1/playlist.m3u8",
+        ));
+        assert!(!is_allowed_runtime_redirect_url(
+            "https://d2nvs31859zcd8.cloudfront.net/twitch/segment.ts",
         ));
         assert!(!is_allowed_runtime_redirect_url(
             "https://malicious.example/playlist.m3u8",

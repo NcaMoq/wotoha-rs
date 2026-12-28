@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     io::{Error as IoError, ErrorKind as IoErrorKind, Result as IoResult, SeekFrom},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -21,18 +22,29 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hls_security::{filtered_headers, validate_provider_url};
 use crate::stream_error::HttpStreamError;
+use wotoha_core::url::summarize_url_for_logs;
 
 const NICONICO_HLS_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const NICONICO_HLS_MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 const NICONICO_HLS_MAX_KEY_BYTES: usize = 1024;
 const NICONICO_HLS_MAX_MEDIA_PART_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NiconicoHlsRequest {
     client: Client,
     playlist_url: String,
     headers: HeaderMap,
     cancellation: Option<CancellationToken>,
+}
+
+impl fmt::Debug for NiconicoHlsRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NiconicoHlsRequest")
+            .field("playlist_url", &summarize_url_for_logs(&self.playlist_url))
+            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 impl NiconicoHlsRequest {
@@ -547,9 +559,7 @@ impl ParsedPlaylist {
             if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
                 let url = extract_attr(attrs, "URI")
                     .ok_or_else(|| AudioStreamError::Fail("missing EXT-X-MAP URI".into()))?;
-                let resolved = base
-                    .join(url)
-                    .map_err(|error| AudioStreamError::Fail(Box::new(error)))?;
+                let resolved = resolve_allowed_child(&base, url)?;
                 map = Some(MediaPart {
                     url: resolved.to_string(),
                     encryption: current_encryption.clone(),
@@ -566,9 +576,7 @@ impl ParsedPlaylist {
                 continue;
             }
 
-            let resolved = base
-                .join(line)
-                .map_err(|error| AudioStreamError::Fail(Box::new(error)))?;
+            let resolved = resolve_allowed_child(&base, line)?;
             segments.push(MediaPart {
                 url: resolved.to_string(),
                 encryption: current_encryption.clone(),
@@ -578,6 +586,17 @@ impl ParsedPlaylist {
 
         Ok(Self { map, segments })
     }
+}
+
+fn resolve_allowed_child(
+    base: &reqwest::Url,
+    raw_url: &str,
+) -> Result<reqwest::Url, AudioStreamError> {
+    let resolved = base
+        .join(raw_url)
+        .map_err(|error| AudioStreamError::Fail(Box::new(error)))?;
+    validate_provider_url("niconico", resolved.as_str())?;
+    Ok(resolved)
 }
 
 #[derive(Clone, Debug)]
@@ -607,9 +626,7 @@ fn parse_key(
 
     let key_uri = extract_attr(attrs, "URI")
         .ok_or_else(|| AudioStreamError::Fail("missing EXT-X-KEY URI".into()))?;
-    let key_url = base
-        .join(key_uri)
-        .map_err(|error| AudioStreamError::Fail(Box::new(error)))?;
+    let key_url = resolve_allowed_child(base, key_uri)?;
 
     let iv = extract_attr(attrs, "IV")
         .map(parse_iv)
@@ -754,10 +771,15 @@ mod tests {
 
     use cbc::Encryptor;
     use cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
-    use reqwest::{Client, header::HeaderMap};
+    use reqwest::{
+        Client,
+        header::{COOKIE, HeaderMap, HeaderValue},
+    };
     use songbird::input::AudioStreamError;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio_util::sync::CancellationToken;
+
+    use crate::hls_security::filtered_headers;
 
     use super::{
         EncryptionContext, MediaPart, NiconicoAsyncSource, NiconicoHlsRequest, ParsedPlaylist,
@@ -775,6 +797,61 @@ mod tests {
         assert_eq!(
             extract_attr("METHOD=AES-128,URI=\"https://example.com/key\"", "URI"),
             Some("https://example.com/key")
+        );
+    }
+
+    #[test]
+    fn accepts_real_cross_host_playlist_shape_and_only_sends_cookie_to_key_host() {
+        let base = "https://delivery.domand.nicovideo.jp/audio.m3u8";
+        let playlist = ParsedPlaylist::parse(
+            base,
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://delivery.domand.nicovideo.jp/key.bin\"\n#EXT-X-MAP:URI=\"https://asset.domand.nicovideo.jp/init.mp4\"\nhttps://asset.domand.nicovideo.jp/segment.ts\n",
+        )
+        .unwrap();
+        assert_eq!(
+            playlist.map.as_ref().unwrap().url,
+            "https://asset.domand.nicovideo.jp/init.mp4"
+        );
+        assert_eq!(
+            playlist.segments[0].url,
+            "https://asset.domand.nicovideo.jp/segment.ts"
+        );
+        let key_url = &playlist.segments[0].encryption.as_ref().unwrap().key_url;
+        assert_eq!(key_url, "https://delivery.domand.nicovideo.jp/key.bin");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static("nicosid=fixture"));
+        assert!(filtered_headers(base, key_url, &headers).contains_key(COOKIE));
+        assert!(
+            !filtered_headers(base, &playlist.map.as_ref().unwrap().url, &headers)
+                .contains_key(COOKIE)
+        );
+        assert!(!filtered_headers(base, &playlist.segments[0].url, &headers).contains_key(COOKIE));
+    }
+
+    #[test]
+    fn rejects_foreign_absolute_hls_child_uris() {
+        let base = "https://delivery.domand.nicovideo.jp/audio.m3u8";
+        let playlist =
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://evil.example/key\"\nsegment.ts\n";
+        assert!(ParsedPlaylist::parse(base, playlist).is_err());
+    }
+
+    #[test]
+    fn resolves_relative_hls_child_uris_on_the_playlist_origin() {
+        let playlist = ParsedPlaylist::parse(
+            "https://delivery.domand.nicovideo.jp/path/audio.m3u8",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\nsegment.ts\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            playlist.segments[0].url,
+            "https://delivery.domand.nicovideo.jp/path/segment.ts"
+        );
+        assert_eq!(
+            playlist.segments[0].encryption.as_ref().unwrap().key_url,
+            "https://delivery.domand.nicovideo.jp/path/key.bin"
         );
     }
 

@@ -636,7 +636,10 @@ fn should_refresh_on_prepare(request: &TrackRequest) -> bool {
 }
 
 fn refresh_after_prepared_cache_expiry(provider_id: &str) -> bool {
-    matches!(provider_id, "soundcloud" | "niconico" | "x")
+    matches!(
+        provider_id,
+        "soundcloud" | "niconico" | "x" | "bandcamp" | "twitch"
+    )
 }
 
 fn prepared_request_is_fresh(cached: &CachedPrepared) -> bool {
@@ -646,7 +649,7 @@ fn prepared_request_is_fresh(cached: &CachedPrepared) -> bool {
 
 fn prepared_cache_ttl(request: &TrackRequest) -> Duration {
     match request.provider_id.as_ref() {
-        "soundcloud" | "niconico" | "x" => TRANSIENT_PREPARED_CACHE_TTL,
+        "soundcloud" | "niconico" | "x" | "bandcamp" | "twitch" => TRANSIENT_PREPARED_CACHE_TTL,
         _ => PREPARED_CACHE_TTL,
     }
 }
@@ -719,7 +722,15 @@ impl MediaBackend for MediaResolver {
 
     fn playback_failure_kind(&self, error: &Self::Error) -> Option<PlaybackFailureKind> {
         match error {
-            ResolveError::YtDlp { source, .. } => source.playback_failure_kind(),
+            ResolveError::YtDlp { provider, source } => {
+                let provider_id = match *provider {
+                    "NicoNico" => "niconico",
+                    "Bandcamp" => "bandcamp",
+                    "Twitch" => "twitch",
+                    _ => "",
+                };
+                source.playback_failure_kind_for_provider(provider_id)
+            }
             ResolveError::AttachmentUnavailable => Some(PlaybackFailureKind::AttachmentUnavailable),
             ResolveError::UnsupportedAttachment => Some(PlaybackFailureKind::UnsupportedAttachment),
             _ => None,
@@ -902,9 +913,14 @@ mod tests {
     #[test]
     fn transient_sources_refresh_when_prepared_cache_expired() {
         let mut request = sample_request(None);
-        request.provider_id = "soundcloud".into();
-
-        assert!(should_refresh_on_prepare(&request));
+        for provider_id in ["soundcloud", "x", "niconico", "bandcamp", "twitch"] {
+            request.provider_id = provider_id.into();
+            assert!(
+                should_refresh_on_prepare(&request),
+                "{provider_id} should refresh immediately before playback"
+            );
+            assert_eq!(prepared_cache_ttl(&request), TRANSIENT_PREPARED_CACHE_TTL);
+        }
 
         request.provider_id = "youtube".into();
         assert!(!should_refresh_on_prepare(&request));

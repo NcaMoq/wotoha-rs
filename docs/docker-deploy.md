@@ -105,5 +105,10 @@ Keep the Bot and updater on the same image digest. A missing updater or invalid
 managed install only means the Bot uses the image version. The Bot can still
 be started independently with `docker compose up -d --no-deps wotoha`.
 
+For each check, release metadata requests use five curl retries and release
+asset downloads use eight. Both retry all errors after one second and retain
+their existing 30-second and 180-second total time limits respectively. The
+updater stops its curl child on SIGTERM and removes the incomplete update.
+
 See [YouTube extraction](youtube-extraction.md) for backend selection, update
 behavior, and canary details.

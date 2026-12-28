@@ -129,7 +129,7 @@ download_asset() {
   local asset_name="${output##*/}" status_file="${output}.http-status" curl_exit http_status=000
   [[ "$url" == "$expected_prefix"* ]] || return 1
   if run_child curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --connect-timeout 10 --max-time 180 --retry 3 --retry-all-errors --retry-delay 1 \
+    --connect-timeout 10 --max-time 180 --retry 8 --retry-all-errors --retry-delay 1 \
     --max-filesize "$limit" --remove-on-error --write-out '%{http_code}' \
     "$url" -o "$output" >"$status_file" 2>/dev/null; then
     curl_exit=0
@@ -351,7 +351,8 @@ perform_update() {
   release_url="https://api.github.com/repos/$repository/releases/latest"
   local metadata_status_file="$tmp/release.http-status" metadata_http_status=000 metadata_curl_exit
   if run_child curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --connect-timeout 10 --max-time 30 --max-filesize 4194304 --remove-on-error \
+    --connect-timeout 10 --max-time 30 --retry 5 --retry-all-errors --retry-delay 1 \
+    --max-filesize 4194304 --remove-on-error \
     --write-out '%{http_code}' "$release_url" -o "$release_file" >"$metadata_status_file" 2>/dev/null; then
     rm -f -- "$metadata_status_file"
   else

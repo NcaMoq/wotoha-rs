@@ -222,15 +222,99 @@ def send(value):
     sys.stdout.flush()
 
 
-def classify(error):
-    text = str(error).lower()
+def strip_extractor_error_prefix(message):
+    match = re.match(r"^ERROR:\s+\[[^\]]+\]\s+[^:]+:\s*(.*)$", message, re.DOTALL)
+    return match.group(1) if match else message
+
+
+def transient_error(text):
+    return any(token in text for token in (
+        "remote end closed connection",
+        "connection reset by peer",
+        "connection aborted",
+        "connection refused",
+        "connection timed out",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "network unreachable",
+    ))
+
+
+def classify_new_site(text, host):
+    if host in ("nicovideo.jp", "www.nicovideo.jp", "nico.ms"):
+        if "maintenance is in progress" in text:
+            return "NicoNico is undergoing maintenance"
+        if "scheduled to be released at" in text:
+            return "NicoNico video is scheduled for release later"
+        if "channel members only" in text or "premium members only" in text:
+            return "NicoNico video is available to members only"
+        if "ppv" in text or "payment information required" in text:
+            return "NicoNico video requires payment"
+        if any(token in text for token in (
+            "sensitive content", "login required", "invalid session", "re-login required", "no permission",
+        )):
+            return "NicoNico video requires a valid login with permission"
+        if "set to private" in text or "private" in text:
+            return "NicoNico video is private"
+        if any(token in text for token in ("geo", "region", "country", "not available in your area")):
+            return "NicoNico video is not available in your region"
+        if "page unavailable" in text or "http error 404" in text:
+            return "NicoNico video was not found"
+        if any(token in text for token in (
+            "does not exist", "deleted", "closed", "community deleted",
+            "removed by rights-holder", "possibly removed by admins", "may not exist",
+        )):
+            return "NicoNico video may not exist or was deleted"
+    elif host in ("twitch.tv", "www.twitch.tv", "m.twitch.tv"):
+        if "not currently live" in text or "channel is offline" in text:
+            return "Twitch channel is not currently live"
+        if "subscriber-only" in text or "subscriber only" in text:
+            return "Sign in to a Twitch account with access to this subscriber-only content"
+        if "does not exist" in text or "http error 404" in text:
+            return "The requested Twitch channel or video was not found"
+    elif host.endswith(".bandcamp.com"):
+        if any(token in text for token in ("paid", "payment", "premium", "purchase")):
+            return "This video requires payment or a premium membership"
+        if any(token in text for token in ("members-only", "members only", "subscriber-only", "subscriber only")):
+            return "This video is available to members only"
+        if any(token in text for token in ("not available in your country", "geo-restricted", "geoblocked", "region restricted")):
+            return "This video is not available in your region"
+        if "http error 404" in text or "not found" in text:
+            return "The requested video was not found"
+    return None
+
+
+def classify(error, source_url=""):
+    try:
+        host = (urllib.parse.urlsplit(source_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    text = strip_extractor_error_prefix(str(error)).lower()
+    is_new_site = host in (
+        "nicovideo.jp", "www.nicovideo.jp", "nico.ms",
+        "twitch.tv", "www.twitch.tv", "m.twitch.tv",
+    ) or host.endswith(".bandcamp.com")
+    if is_new_site and transient_error(text):
+        return "Transient connection error"
+    if is_new_site:
+        site_result = classify_new_site(text, host)
+        if site_result:
+            return site_result
+    return classify_legacy(text)
+
+
+def classify_legacy(text):
     if "yt-dlp returned no playable video" in text:
         return "yt-dlp returned no playable video"
     if "confirm your age" in text or "age-restricted" in text or "age restricted" in text:
         return "Sign in to confirm your age"
     if any(token in text for token in ("sign in", "authentication required", "login required", "members-only", "members only")):
         return "Sign in required"
-    if any(token in text for token in ("private video", "video is private", "video unavailable", "not available in your country", "geo-restricted", "geoblocked")):
+    if any(token in text for token in (
+        "private video", "video is private", "video unavailable",
+        "not available in your country", "geo-restricted", "geoblocked",
+    )):
         return "Video unavailable in this region"
     if "429" in text or "too many requests" in text or "rate limit" in text:
         return "HTTP Error 429: Too Many Requests"
@@ -245,17 +329,7 @@ def classify(error):
         return "Requested format is not available"
     if "unable to extract client id" in text:
         return "Unable to extract client id"
-    if any(token in text for token in (
-        "remote end closed connection",
-        "connection reset by peer",
-        "connection aborted",
-        "connection refused",
-        "connection timed out",
-        "temporary failure in name resolution",
-        "name or service not known",
-        "network is unreachable",
-        "network unreachable",
-    )):
+    if transient_error(text):
         return "Transient connection error"
     return "yt-dlp Python API extraction failed"
 
@@ -352,15 +426,15 @@ def main():
                     selected = {
                         key: sanitized.get(key)
                         for key in (
-                            "id", "title", "uploader", "channel", "webpage_url", "thumbnail",
-                            "duration", "is_live", "url", "protocol", "http_headers", "filesize",
+                            "id", "title", "track", "description", "uploader", "channel", "webpage_url", "thumbnail",
+                            "duration", "is_live", "url", "protocol", "http_headers", "cookies", "filesize",
                             "filesize_approx", "available_at",
                         )
                     }
                     result = {"id": request_id, "ok": True, "info": selected, "api_extract_ms": api_extract_ms}
                 except Exception as error:
                     api_extract_ms = (time.perf_counter() - started) * 1000.0
-                    result = {"id": request_id, "ok": False, "error": classify(error), "api_extract_ms": api_extract_ms}
+                    result = {"id": request_id, "ok": False, "error": classify(error, request.get("url", "")), "api_extract_ms": api_extract_ms}
                 finally:
                     if profile is not None:
                         user_after = usage_snapshot(resource.RUSAGE_SELF)

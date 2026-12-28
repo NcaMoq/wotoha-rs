@@ -102,6 +102,7 @@ pub enum TrackEndReason {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaybackFailureKind {
     TemporarySource,
+    NotLive,
     AgeVerificationRequired,
     AuthenticationRequired,
     AccessRestricted,

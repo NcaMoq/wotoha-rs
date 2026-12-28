@@ -37,6 +37,11 @@ MPL-2.0, charset-normalizer MIT, idna BSD-3-Clause, and urllib3 MIT. These
 packages are separate runtime dependencies and are loaded only when an
 administrator explicitly selects the Python worker backend.
 
+Bandcamp extraction always uses the bundled yt-dlp CLI, including when the
+Python worker backend is selected for other sites. Bandcamp requires browser
+impersonation; the image's CLI bundle includes curl_cffi while the Python
+worker environment does not add a curl_cffi dependency.
+
 The Compose updater downloads both official release artifacts, `yt-dlp_linux`
 and the `yt-dlp` Python zipapp, from the configured stable or nightly yt-dlp
 repository. It verifies the upstream detached signature on SHA2-256SUMS with

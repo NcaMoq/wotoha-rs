@@ -1,4 +1,3 @@
-mod html;
 mod http;
 mod provider;
 mod providers;

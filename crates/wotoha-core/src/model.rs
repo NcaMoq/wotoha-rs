@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -51,10 +52,31 @@ impl TrackMetadata {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PreparedHeader {
     pub name: Arc<str>,
     pub value: Arc<str>,
+}
+
+impl fmt::Debug for PreparedHeader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sensitive = matches!(
+            self.name.to_ascii_lowercase().as_str(),
+            "cookie" | "set-cookie" | "authorization" | "proxy-authorization"
+        );
+        formatter
+            .debug_struct("PreparedHeader")
+            .field("name", &self.name)
+            .field(
+                "value",
+                if sensitive {
+                    &"[redacted]" as &dyn fmt::Debug
+                } else {
+                    &self.value as &dyn fmt::Debug
+                },
+            )
+            .finish()
+    }
 }
 
 impl PreparedHeader {
@@ -252,8 +274,16 @@ impl TrackRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::{PreparedSource, TrackMetadata, TrackRequest};
+    use super::{PreparedHeader, PreparedSource, TrackMetadata, TrackRequest};
     use std::time::Duration;
+
+    #[test]
+    fn prepared_header_debug_redacts_cookie_values() {
+        let header = PreparedHeader::new("Cookie", "sid=fixture-secret");
+        let debug = format!("{header:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains("fixture-secret"));
+    }
 
     #[test]
     fn rejects_unbounded_external_duration_metadata() {

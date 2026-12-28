@@ -4,15 +4,18 @@ set -Eeuo pipefail
 name="${0##*/}"
 case "$name" in
   curl)
-    output="" maximum="" url="" write_out=""
+    output="" maximum="" max_time="" url="" write_out="" retries="" retry_delay="" retry_all_errors=false
     while (($#)); do
       case "$1" in
         -o|--output) output="$2"; shift 2 ;;
         --max-filesize) maximum="$2"; shift 2 ;;
+        --max-time) max_time="$2"; shift 2 ;;
         --write-out) write_out="$2"; shift 2 ;;
-        --proto|--proto-redir|--connect-timeout|--max-time|--retry|--retry-delay)
-          shift 2 ;;
+        --retry) retries="$2"; shift 2 ;;
+        --retry-delay) retry_delay="$2"; shift 2 ;;
+        --proto|--proto-redir|--connect-timeout) shift 2 ;;
         --fail|--silent|--show-error|--location|--remove-on-error|--retry-all-errors)
+          [[ "$1" != --retry-all-errors ]] || retry_all_errors=true
           shift ;;
         https://*) url="$1"; shift ;;
         *) shift ;;
@@ -20,6 +23,12 @@ case "$name" in
     done
     [[ -n "$url" && -n "$output" && -n "${FIXTURE_DIR:-}" ]]
     asset="${url##*/}"
+    expected_retries=8
+    expected_max_time=180
+    if [[ "$url" == */releases/latest ]]; then expected_retries=5; expected_max_time=30; fi
+    [[ "$retries" == "$expected_retries" && "$retry_delay" == 1 \
+      && "$retry_all_errors" == true && "$max_time" == "$expected_max_time" ]] \
+      || { printf 'unexpected curl retry policy for %s\n' "$asset" >&2; exit 65; }
     if [[ -n "${FAKE_CURL_STARTED_FILE:-}" ]]; then
       printf '%s\n' "$asset" >>"$FAKE_CURL_STARTED_FILE"
     fi

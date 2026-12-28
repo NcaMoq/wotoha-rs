@@ -96,10 +96,21 @@ The exact process is maintained in docs/deployment.md.
 - Worker API and Durable Object: apps/worker/src
 - Web API client and interface: apps/web/src
 
-The media crate routes YouTube, X, and SoundCloud track extraction through its
-shared bounded yt-dlp backend. Provider identity and public page URLs remain
-stable for caches and telemetry, and prepared stream URLs continue through the
-provider-specific HTTPS host policy before playback. Retryable playback-source
+The media crate routes YouTube, X, SoundCloud, NicoNico, Bandcamp tracks, and
+Twitch channels and VODs through its shared bounded yt-dlp backend. Provider
+identity and public page URLs remain stable for caches and telemetry, and
+prepared stream URLs continue through provider-specific HTTPS host policies
+before playback. Bandcamp always uses the bundled CLI because the Python worker
+environment does not include curl_cffi. NicoNico's flat cookie string is
+split into individual domain-scoped cookies. HLS child hosts must pass the
+NicoNico playback policy, and cookies are sent only to same-origin children.
+Twitch playback also accepts one-label CloudFront distribution hosts matching
+`d` plus 11–14 lowercase letters or digits; that exception is limited to
+Twitch playback and does not apply to runtime redirects. The runtime demuxes
+AAC from Twitch MPEG-TS segments before Symphonia receives them. Twitch places
+about 30 seconds of ads before a live stream, and the Bot plays those ads as
+delivered. NicoNico and Twitch get three retries for transient extraction
+failures; SoundCloud, X, and Bandcamp get two. Retryable playback-source
 failures can trigger up to three fresh-source attempts, with waits cancellable
 by skip, disconnect, session replacement, and Bot shutdown.
 
@@ -107,6 +118,8 @@ The Docker Compose `ytdlp-updater` service verifies and canary-checks both the
 yt-dlp CLI and Python zipapp before atomically switching the managed current
 version. It shares only `/wotoha/tools` with the Bot; the Bot mounts that path
 read-only. If the updater or managed version is unavailable, the media resolver
-uses the yt-dlp version bundled in the image.
+uses the yt-dlp version bundled in the image. Its curl requests retry all
+errors after one second: release metadata gets five retries and release assets
+get eight, within their existing total time limits.
 
 Use apps/worker/openapi.json as the HTTP API contract and the SQL migration directory as the D1 schema history.
