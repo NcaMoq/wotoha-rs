@@ -40,10 +40,10 @@ const PAGE_STYLES = [
   ".page-intro h1 { margin: 0; color: #fff; font-size: 28px; font-weight: 740; line-height: 1.25; letter-spacing: -.035em; }",
   ".summary { margin: 8px 0 0; color: rgba(255, 255, 255, .88); font-size: 14px; line-height: 1.55; }",
   ".track-list { margin: 0; padding: 0; list-style: none; }",
-  ".track-row { display: grid; min-width: 0; grid-template-columns: 20px 48px minmax(0, 1fr) 270px; align-items: center; column-gap: 16px; padding: 14px 0; border-bottom: 1px solid rgba(255, 255, 255, .2); }",
+  ".track-row { display: grid; min-width: 0; grid-template-columns: 20px 48px minmax(0, 1fr) 134px; align-items: center; column-gap: 16px; padding: 14px 0; border-bottom: 1px solid rgba(255, 255, 255, .2); }",
   ".track-row:last-child { border-bottom: 0; }",
   ".track-number { color: rgba(255, 255, 255, .84); font-size: 13px; font-variant-numeric: tabular-nums; text-align: left; }",
-  ".track-list--many .track-row { grid-template-columns: 34px 48px minmax(0, 1fr) 270px; }",
+  ".track-list--many .track-row { grid-template-columns: 34px 48px minmax(0, 1fr) 134px; }",
   ".track-list--many .track-number { text-align: right; }",
   ".track-artwork { position: relative; display: block; width: 48px; height: 48px; flex: 0 0 auto; overflow: hidden; border-radius: 11px; background: #a3b2b8; }",
   ".track-art-placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; background: #a3b2b8; }",
@@ -57,15 +57,12 @@ const PAGE_STYLES = [
   ".track-title a:hover, .track-title a:focus-visible { text-decoration: underline; text-underline-offset: 3px; }",
   ".track-title:has(a:focus-visible) { outline: 2px solid rgba(255, 255, 255, .92); outline-offset: 3px; border-radius: 2px; }",
   ".track-artist { min-width: 0; margin: 4px 0 0; overflow: hidden; color: rgba(255, 255, 255, .84); font-size: 13px; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }",
-  ".track-meta { display: grid; min-width: 0; grid-template-columns: 48px 76px minmax(0, 1fr); align-items: center; column-gap: 10px; color: rgba(255, 255, 255, .88); font-size: 13px; font-variant-numeric: tabular-nums; }",
+  ".track-meta { display: grid; min-width: 0; grid-template-columns: 48px 76px; align-items: center; column-gap: 10px; color: rgba(255, 255, 255, .88); font-size: 13px; font-variant-numeric: tabular-nums; }",
   ".track-repeat, .track-duration { min-width: 0; text-align: right; white-space: nowrap; }",
-  ".track-start-time { min-width: 0; text-align: right; overflow-wrap: anywhere; }",
   ".dropped-count { margin: 18px 0 0; color: rgba(255, 255, 255, .84); font-size: 13px; }",
-  ".page-footer { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 24px; color: rgba(255, 255, 255, .84); font-size: 12px; line-height: 1.55; }",
-  ".page-footer p { margin: 0; }",
   "@keyframes activity-marble-drift { 0% { background-position: 0% 0%, 100% 10%, 90% 100%, 50% 50%; transform: translate3d(-10%, -8%, 0) rotate(-9deg) scale(1.16); } 50% { background-position: 100% 85%, 0% 100%, 10% 0%, 54% 46%; transform: translate3d(9%, 6%, 0) rotate(8deg) scale(1.27); } 100% { background-position: 18% 100%, 100% 82%, 0% 18%, 46% 56%; transform: translate3d(-7%, 10%, 0) rotate(-6deg) scale(1.19); } }",
   "@keyframes activity-marble-flow { 0% { background-position: 100% 0%, 0% 100%, 65% 35%; transform: translate3d(9%, -7%, 0) rotate(8deg) scale(1.08); } 48% { background-position: 0% 100%, 100% 0%, 20% 80%; transform: translate3d(-8%, 7%, 0) rotate(-11deg) scale(1.2); } 100% { background-position: 78% 18%, 18% 82%, 100% 22%; transform: translate3d(6%, 10%, 0) rotate(6deg) scale(1.13); } }",
-  "@media (max-width: 600px) { .track-row { grid-template-columns: 20px 48px minmax(0, 1fr); column-gap: 12px; row-gap: 5px; align-items: start; } .track-list--many .track-row { grid-template-columns: 32px 48px minmax(0, 1fr); } .track-list--many .track-number { text-align: right; } .track-number { padding-top: 15px; } .track-copy { grid-column: 3; grid-row: 1; align-self: center; } .track-meta { display: flex; grid-column: 3; grid-row: 2; align-items: center; gap: 8px; font-size: 12px; } .track-meta .track-repeat:empty, .track-meta .track-duration:empty { display: none; } .track-start-time { margin-left: auto; text-align: right; } }",
+  "@media (max-width: 600px) { .track-row { grid-template-columns: 20px 48px minmax(0, 1fr); column-gap: 12px; row-gap: 5px; align-items: start; } .track-list--many .track-row { grid-template-columns: 32px 48px minmax(0, 1fr); } .track-list--many .track-number { text-align: right; } .track-number { padding-top: 15px; } .track-copy { grid-column: 3; grid-row: 1; align-self: center; } .track-meta { display: flex; grid-column: 3; grid-row: 2; align-items: center; gap: 8px; font-size: 12px; } .track-meta .track-repeat:empty, .track-meta .track-duration:empty { display: none; } .track-meta--empty { display: none; } }",
   "@media (prefers-reduced-motion: reduce) { .session-history-page::before, .session-history-page::after { animation: none; } }",
 ].join("\n");
 
@@ -158,7 +155,6 @@ export function renderSessionHistoryPage(request: Request, history: SessionHisto
   const sessionDate = new Intl.DateTimeFormat("ja-JP", {
     timeZone: "Asia/Tokyo", dateStyle: "long",
   }).format(history.created_at_ms);
-  let previousTrackDate = sessionDate;
   const tracks = history.entries.map((entry, index) => {
     const safeTitle = escapeHtml(entry.title);
     const title = entry.page_url
@@ -172,25 +168,18 @@ export function renderSessionHistoryPage(request: Request, history: SessionHisto
       : "";
     const length = entry.duration_ms === null ? "" : formatTrackDuration(entry.duration_ms);
     const repeated = entry.play_count > 1 ? "×" + entry.play_count : "";
-    const time = formatTokyoDateTime(entry.started_at_ms);
-    const date = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", dateStyle: "long" }).format(entry.started_at_ms);
-    const clock = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(entry.started_at_ms);
-    const dateChanged = date !== previousTrackDate;
-    previousTrackDate = date;
-    const startTime = (dateChanged ? date + " " : "") + clock;
+    const trackMetaClass = repeated || length ? "track-meta" : "track-meta track-meta--empty";
     return '<li class="track-row"><span class="track-number">' + (index + 1) + '</span>' + art +
       '<div class="track-copy"><h2 class="track-title" dir="auto">' + title + "</h2>" + artist + "</div>" +
-      '<div class="track-meta"><span class="track-repeat">' + escapeHtml(repeated) + '</span><span class="track-duration">' +
-      escapeHtml(length) + '</span><time datetime="' + escapeHtml(time) + '" class="track-start-time">' +
-      escapeHtml(startTime) + "</time></div></li>";
+      '<div class="' + trackMetaClass + '"><span class="track-repeat">' + escapeHtml(repeated) + '</span><span class="track-duration">' +
+      escapeHtml(length) + "</span></div></li>";
   }).join("");
   const trackListClass = history.entries.length >= 100 ? "track-list track-list--many" : "track-list";
   const content = renderHeader(sessionTime, sessionDate) +
     '<section class="page-intro"><h1>セッション履歴</h1><p class="summary">' +
     escapeHtml(formatSessionSummary(history.play_count, history.total_played_ms)) + "</p></section>" +
     '<ol class="' + trackListClass + '">' + tracks + "</ol>" +
-    (history.dropped_count ? '<p class="dropped-count">古い曲 ' + history.dropped_count + " 件は表示上限のため省略しました。</p>" : "") +
-    '<footer class="page-footer"><p>時刻は日本時間です。</p><p>このページは、リンクを知っている人なら誰でも見られます。</p></footer>';
+    (history.dropped_count ? '<p class="dropped-count">古い曲 ' + history.dropped_count + " 件は表示上限のため省略しました。</p>" : "");
   const script = 'document.querySelectorAll("img.track-image").forEach((image) => { const hideBroken = () => { if (image instanceof HTMLImageElement && image.complete && image.naturalWidth === 0) image.hidden = true; }; image.addEventListener("error", hideBroken); hideBroken(); });';
   return renderDocument(request, nonce, "セッション履歴 | 音葉", content, true, script, 200, true);
 }

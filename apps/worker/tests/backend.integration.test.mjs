@@ -110,8 +110,7 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.match(publicHtml, /https:\/\/www\.youtube\.com\/watch\?v=abcdefghijk/u);
   assert.match(publicHtml, /3:33/u);
   assert.match(publicHtml, /1:02:05/u);
-  assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00" class="track-start-time">23:10<\/time>/u);
-  assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00" class="track-start-time">2026年1月2日 01:00<\/time>/u);
+  assert.doesNotMatch(publicHtml, /track-start-time|23:10|2026年1月2日 01:00/u);
   assert.match(publicHtml, /<meta property="og:title" content="音葉のセッション履歴">/u);
   assert.match(publicHtml, /prefers-reduced-motion: reduce\).*animation: none/su);
   assert.match(publicHtml, /<header class="page-header"><a class="brand" href="\/">/u);
@@ -123,12 +122,10 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.match(publicHtml, /class="track-image youtube-art"/u);
   assert.match(publicHtml, /loading="lazy"/u);
   assert.match(publicHtml, /querySelectorAll\("img\.track-image"\).*naturalWidth === 0.*image\.hidden = true/su);
-  assert.match(publicHtml, /<footer class="page-footer"><p>時刻は日本時間です。<\/p><p>このページは、リンクを知っている人なら誰でも見られます。<\/p><\/footer>/u);
+  assert.doesNotMatch(publicHtml, /時刻は日本時間です。|このページは、リンクを知っている人なら誰でも見られます。/u);
   assert.doesNotMatch(publicHtml, / style="/u);
   assert.doesNotMatch(publicHtml, /cdn\.discordapp\.com/u);
   assert.doesNotMatch(publicHtml, /youtube\.com:8443/u);
-  assert.match(publicHtml, /時刻は日本時間です。/u);
-  assert.match(publicHtml, /このページは、リンクを知っている人なら誰でも見られます。/u);
   assert.doesNotMatch(publicHtml, / · /u);
   const shortHistoryId = randomBytes(16).toString("base64url");
   const shortPayload = {
@@ -147,6 +144,7 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.match(shortHtml, /1曲を再生しました/u);
   assert.doesNotMatch(shortHtml, /0分/u);
   assert.doesNotMatch(shortHtml, /長さ不明/u);
+  assert.match(shortHtml, /class="track-meta track-meta--empty"/u);
   const largeHistoryId = randomBytes(16).toString("base64url");
   const largePayload = {
     ...shortPayload,
