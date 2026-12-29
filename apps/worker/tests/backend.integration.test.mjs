@@ -83,11 +83,11 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
     dropped_count: 2,
     entries: [{
       title, artist: "Artist & band", provider_id: "youtube",
-      page_url: "https://www.youtube.com/watch?v=abcdefghijk", artwork_url: "https://cdn.discordapp.com/attachments/1/2/cover.jpg?token=private",
+      page_url: "https://www.youtube.com/watch?v=abcdefghijk", artwork_url: "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
       duration_ms: 213_000, started_at_ms: historyCreatedAt + 10 * 60_000, play_count: 2, played_ms: 125_000,
     }, {
       title: "Long track", artist: null, provider_id: "youtube", page_url: "https://youtube.com:8443/watch?v=abcdefghijk",
-      artwork_url: null, duration_ms: 3_725_000, started_at_ms: historyCreatedAt + 2 * 60 * 60_000, play_count: 1, played_ms: 20_000,
+      artwork_url: "https://cdn.discordapp.com/attachments/1/2/cover.jpg?token=private", duration_ms: 3_725_000, started_at_ms: historyCreatedAt + 2 * 60 * 60_000, play_count: 1, played_ms: 20_000,
     }],
   });
   const historyPath = `${base}/internal/session-history/${historyId}`;
@@ -99,22 +99,32 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.equal(publicHistory.status, 200);
   const publicHtml = await publicHistory.text();
   assert.match(publicHtml, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt; &amp; song/u);
+  assert.match(publicHtml, /title="&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt; &amp; song"/u);
   assert.doesNotMatch(publicHtml, /<script>alert/u);
   assert.doesNotMatch(publicHtml, /older revision/u);
   assert.match(publicHtml, /wotoha-icon\.webp/u);
   assert.match(publicHtml, /Artist &amp; band/u);
+  assert.match(publicHtml, /title="Artist &amp; band"/u);
   assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00"/u);
   assert.match(publicHtml, /古い曲 2 件/u);
   assert.match(publicHtml, /https:\/\/www\.youtube\.com\/watch\?v=abcdefghijk/u);
   assert.match(publicHtml, /3:33/u);
   assert.match(publicHtml, /1:02:05/u);
-  assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00" class="start-time">23:10<\/time>/u);
-  assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00" class="start-time">2026年1月2日 01:00<\/time>/u);
-  assert.match(publicHtml, /\.meta \{ display: flex; flex-wrap: wrap; align-items: center; gap: 16px; \}/u);
-  assert.match(publicHtml, /\.start-time \{ margin-left: auto; \}/u);
-  assert.match(publicHtml, /\.summary \{ margin-bottom: 4px; \}/u);
-  assert.match(publicHtml, /\.timezone \{ color: #[\da-f]{6}; font-size: \.9rem; margin-bottom: 24px; \}/iu);
-  assert.doesNotMatch(publicHtml, /desktop-date|mobile-date|desktop-time|time-only/u);
+  assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00" class="track-start-time">23:10<\/time>/u);
+  assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00" class="track-start-time">2026年1月2日 01:00<\/time>/u);
+  assert.match(publicHtml, /<meta property="og:title" content="音葉のセッション履歴">/u);
+  assert.match(publicHtml, /prefers-reduced-motion: reduce\).*animation: none/su);
+  assert.match(publicHtml, /<header class="page-header"><a class="brand" href="\/">/u);
+  assert.match(publicHtml, /<p class="session-date"><time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00">2026年1月1日<\/time><\/p>/u);
+  assert.match(publicHtml, /<section class="page-intro"><h1>セッション履歴<\/h1><p class="summary">2曲を2分再生しました<\/p>/u);
+  assert.match(publicHtml, /<ol class="track-list">/u);
+  assert.match(publicHtml, /<span class="track-number">1<\/span>/u);
+  assert.match(publicHtml, /<span class="track-art-placeholder" aria-hidden="true"><svg viewBox="0 0 24 24"/u);
+  assert.match(publicHtml, /class="track-image youtube-art"/u);
+  assert.match(publicHtml, /loading="lazy"/u);
+  assert.match(publicHtml, /querySelectorAll\("img\.track-image"\).*naturalWidth === 0.*image\.hidden = true/su);
+  assert.match(publicHtml, /<footer class="page-footer"><p>時刻は日本時間です。<\/p><p>このページは、リンクを知っている人なら誰でも見られます。<\/p><\/footer>/u);
+  assert.doesNotMatch(publicHtml, / style="/u);
   assert.doesNotMatch(publicHtml, /cdn\.discordapp\.com/u);
   assert.doesNotMatch(publicHtml, /youtube\.com:8443/u);
   assert.match(publicHtml, /時刻は日本時間です。/u);
@@ -137,8 +147,26 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.match(shortHtml, /1曲を再生しました/u);
   assert.doesNotMatch(shortHtml, /0分/u);
   assert.doesNotMatch(shortHtml, /長さ不明/u);
+  const largeHistoryId = randomBytes(16).toString("base64url");
+  const largePayload = {
+    ...shortPayload,
+    play_count: 100,
+    entries: Array.from({ length: 100 }, (_, index) => ({
+      ...shortPayload.entries[0],
+      title: "Track " + (index + 1),
+      started_at_ms: Date.now() + index,
+    })),
+  };
+  assert.equal((await fetch(base + "/internal/session-history/" + largeHistoryId, {
+    method: "PUT", headers: historyHeaders, body: JSON.stringify(largePayload),
+  })).status, 200);
+  const largeHtml = await (await fetch(base + "/s/" + largeHistoryId)).text();
+  assert.match(largeHtml, /<ol class="track-list track-list--many">/u);
   assert.equal(publicHistory.headers.get("referrer-policy"), "no-referrer");
-  assert.match(publicHistory.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/u);
+  const publicCsp = publicHistory.headers.get("content-security-policy") ?? "";
+  assert.match(publicCsp, /frame-ancestors 'none'/u);
+  assert.match(publicCsp, /style-src 'nonce-[^']+'; script-src 'nonce-[^']+'/u);
+  assert.doesNotMatch(publicCsp, /unsafe-inline/u);
   assert.equal(publicHistory.headers.get("x-robots-tag"), "noindex");
   assert.equal(publicHistory.headers.get("x-content-type-options"), "nosniff");
   assert.equal(publicHistory.headers.get("cache-control"), "private, no-store");
@@ -150,6 +178,13 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   const badHistoryHtml = await badHistory.text();
   assert.match(badHistoryHtml, /<!doctype html>/iu);
   assert.match(badHistoryHtml, /このセッション履歴は見つかりません/u);
+  assert.match(badHistoryHtml, /<header class="page-header"><a class="brand" href="\/">/u);
+  assert.match(badHistoryHtml, /<h1>セッション履歴<\/h1>/u);
+  const publicStyles = publicHtml.match(/<style nonce="[^"]+">([\s\S]*?)<\/style>/u)?.[1];
+  const notFoundStyles = badHistoryHtml.match(/<style nonce="[^"]+">([\s\S]*?)<\/style>/u)?.[1];
+  assert.equal(notFoundStyles, publicStyles);
+  assert.doesNotMatch(badHistory.headers.get("content-security-policy") ?? "", /script-src/u);
+
   assert.equal(badHistory.headers.get("content-type"), "text/html; charset=utf-8");
   const badHistoryHead = await fetch(`${base}/s/not-an-id`, { method: "HEAD" });
   assert.equal(badHistoryHead.status, 404);
