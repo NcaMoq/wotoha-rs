@@ -28,4 +28,12 @@ pub trait MediaProvider: Send + Sync {
         let _ = (request, probe_client);
         Ok(None)
     }
+
+    async fn refresh_playback_after_rejection(
+        &self,
+        request: &TrackRequest,
+        probe_client: &Client,
+    ) -> Result<Option<TrackRequest>, ResolveError> {
+        self.refresh_playback(request, probe_client).await
+    }
 }

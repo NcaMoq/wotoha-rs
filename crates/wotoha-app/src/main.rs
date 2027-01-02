@@ -477,20 +477,25 @@ async fn ytdlp_check(directory: PathBuf) -> Result<(), Box<dyn std::error::Error
     ] {
         let mut passed = 0_usize;
         for (index, url) in canaries.iter().enumerate() {
-            let reason = match tokio::time::timeout_at(
+            let (reason, recovered) = match tokio::time::timeout_at(
                 deadline,
                 resolver.check_ytdlp_candidate(&directory, backend, url),
             )
             .await
             {
-                Ok(Ok(())) => None,
-                Ok(Err(reason)) => Some(reason),
-                Err(_) => Some("timeout".to_owned()),
+                Ok(Ok(recovered)) => (None, recovered),
+                Ok(Err(reason)) => (Some(reason), false),
+                Err(_) => (Some("timeout".to_owned()), false),
             };
             let ok = reason.is_none();
             if let Some(reason) = reason {
                 println!(
                     "wotoha ytdlp-check: backend={name} canary={} result=fail reason={reason}",
+                    index + 1
+                );
+            } else if recovered {
+                println!(
+                    "wotoha ytdlp-check: backend={name} canary={} result=pass recovery=default-clients-new-session",
                     index + 1
                 );
             } else {

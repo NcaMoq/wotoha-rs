@@ -45,6 +45,22 @@ impl MediaProvider for YouTubeProvider {
             .map(Some)
             .map_err(|error| yt_dlp::resolve_error(YtDlpSite::YouTube, error))
     }
+
+    async fn refresh_playback_after_rejection(
+        &self,
+        request: &TrackRequest,
+        _probe_client: &Client,
+    ) -> Result<Option<TrackRequest>, ResolveError> {
+        tracing::info!(
+            provider_id = self.id(),
+            canonical_key = request.canonical_key.as_ref(),
+            "YouTube media source was rejected; refreshing with default clients and a new session"
+        );
+        yt_dlp::refresh_after_rejection(request)
+            .await
+            .map(Some)
+            .map_err(|error| yt_dlp::resolve_error(YtDlpSite::YouTube, error))
+    }
 }
 
 #[cfg(test)]
