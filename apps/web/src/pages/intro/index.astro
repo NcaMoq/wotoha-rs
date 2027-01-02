@@ -10,6 +10,8 @@ import { INVITE_URL, publicPages } from "../../lib/public-pages";
 <html lang="ja">
   <head>
     <PublicHead page={publicPages.home} />
+    {/* Google Search Console ownership. Keep it: removing it ends the verification. */}
+    <meta name="google-site-verification" content="wxBLfyrQkBBDr2gq6fxLRf0Gm9VuVexDTRALJPyELTo" />
     <style is:inline>
       .page { display: flex; flex-direction: column; min-height: 100svh; }
       /* --h: logo height. --trim: measured space above the heading's ink. The ink starts at the logo's top edge and the button ends at its bottom edge, to the pixel. */
