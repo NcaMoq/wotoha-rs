@@ -6,19 +6,13 @@
   font-display: swap;
 }
 
-@property --a { syntax: "<color>"; inherits: true; initial-value: #0d6f96; }
-@property --b { syntax: "<color>"; inherits: true; initial-value: #14707f; }
-@property --c { syntax: "<color>"; inherits: true; initial-value: #274b8f; }
+:root { --ink: #fff; --line: #343b41; --blue: #16b5eb; color-scheme: dark; background: #17191c; }
 * { box-sizing: border-box; }
-:root { color-scheme: dark; background: #0d5f84; }
-body { position: relative; isolation: isolate; min-height: 100svh; margin: 0; overflow-x: clip; color: #fff; font: 500 17px/1.8 "Noto Sans JP Intro", "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif; line-break: strict; overflow-wrap: anywhere; word-break: auto-phrase; -webkit-text-size-adjust: 100%; }
-body::before, body::after { position: fixed; z-index: -1; inset: -22%; content: ""; pointer-events: none; }
-body::before { background: radial-gradient(ellipse at 18% 22%, var(--a), transparent 48%), radial-gradient(ellipse at 84% 16%, var(--b), transparent 50%), radial-gradient(ellipse at 64% 88%, var(--c), transparent 52%), conic-gradient(from 145deg at 52% 48%, var(--a), var(--b) 130deg, var(--c) 250deg, var(--a)); filter: blur(48px); }
-body::after { background: radial-gradient(ellipse at 28% 74%, var(--b), transparent 42%), radial-gradient(ellipse at 74% 36%, var(--c), transparent 44%); filter: blur(70px); opacity: .5; }
+body { margin: 0; color: var(--ink); font: 400 17px/1.85 "Noto Sans JP Intro", "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif; line-break: strict; overflow-wrap: anywhere; word-break: auto-phrase; -webkit-text-size-adjust: 100%; }
 p, h1, h2, ol { margin: 0; padding: 0; }
-img { display: block; }
-a { color: #fff; text-underline-offset: .25em; text-decoration-thickness: 1px; }
-a:focus-visible, summary:focus-visible { outline: 2px solid #fff; outline-offset: 4px; border-radius: 4px; }
-.keep { display: inline-block; }
-.add { display: inline-block; padding: 14px 24px; border-radius: 10px; background: #fff; color: #0b2533; font-weight: 700; line-height: 1.5; text-decoration: none; }
-.add:hover { background: #dff6fd; }
+img { display: block; height: auto; }
+a { color: inherit; text-underline-offset: .25em; text-decoration-thickness: 1px; }
+a:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; border-radius: 4px; }
+.add { display: inline-block; padding: 14px 26px; border-radius: 10px; background: var(--blue); color: #08222e; font-weight: 700; line-height: 1.6; text-decoration: none; }
+.add:hover { background: #62d3f7; }
+.add:focus-visible { border-radius: 10px; }
