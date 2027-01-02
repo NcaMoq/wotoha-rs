@@ -17,7 +17,8 @@ const MAX_SUMMARY_CHARS: usize = 2_000;
 const MAX_SEND_FAILURES_PER_START: u8 = 2;
 
 const V0_7_1_SUMMARY: &str = "**音葉 v0.7.1 にアップデートしました**\n・手持ちの音声・動画ファイルを再生できるようになりました（`/play` に添付、またはメッセージを右クリック →「アプリ」→「音葉で再生」）\n・操作パネルは 1 枚だけになりました。曲を追加してもパネルは増えません\n・バグや細かい使い勝手を修正しました";
-const RELEASE_SUMMARIES: &[(&str, &str)] = &[("0.7.1", V0_7_1_SUMMARY)];
+const V0_7_2_SUMMARY: &str = "**音葉 v0.7.2 にアップデートしました**\n・再生が終わると、流した曲の一覧ページを開けるようになりました\n・ニコニコ動画と Twitch を再生できるようになりました\n・曲が途中で止まったとき、続きから自動で再開するようになりました\n・バグや細かい使い勝手を修正しました";
+const RELEASE_SUMMARIES: &[(&str, &str)] = &[("0.7.1", V0_7_1_SUMMARY), ("0.7.2", V0_7_2_SUMMARY)];
 
 #[derive(Clone)]
 pub(crate) struct UpdateNotes {
@@ -326,6 +327,11 @@ mod tests {
         );
         assert_eq!(summary_for("0.7.1"), Some(V0_7_1_SUMMARY));
         assert_eq!(
+            V0_7_2_SUMMARY,
+            "**音葉 v0.7.2 にアップデートしました**\n・再生が終わると、流した曲の一覧ページを開けるようになりました\n・ニコニコ動画と Twitch を再生できるようになりました\n・曲が途中で止まったとき、続きから自動で再開するようになりました\n・バグや細かい使い勝手を修正しました"
+        );
+        assert_eq!(summary_for("0.7.2"), Some(V0_7_2_SUMMARY));
+        assert_eq!(
             release_version(Some("v0.7.1-review")),
             Some("0.7.1".to_owned())
         );
@@ -413,6 +419,32 @@ mod tests {
         assert!(restarted.claim(32).await.is_none());
         restarted.record_new_guild(32).await;
         assert!(restarted.claim(32).await.is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn v0_7_2_notice_is_sent_once_for_unknown_and_v0_7_1_only() {
+        let path = test_path("v0-7-2");
+        fs::write(
+            &path,
+            br#"{"schema_version":1,"guild_versions":{"81":"unknown","82":"0.7.1","83":"0.7.2"}}"#,
+        )
+        .unwrap();
+        let notes = UpdateNotes::new(path.clone(), Some("0.7.2"));
+        notes.initialize_ready([81, 82, 83]).await;
+
+        for guild_id in [81, 82] {
+            let claim = notes
+                .claim(guild_id)
+                .await
+                .expect("prior version should receive the v0.7.2 summary");
+            assert_eq!(claim.content, V0_7_2_SUMMARY);
+            assert!(notes.claim(guild_id).await.is_none());
+            notes.sent(claim).await;
+            assert!(notes.claim(guild_id).await.is_none());
+        }
+
+        assert!(notes.claim(83).await.is_none());
         let _ = fs::remove_file(path);
     }
 
