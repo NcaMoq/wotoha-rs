@@ -385,6 +385,13 @@ test("parked Worker leaves the intro and public history available", {
   const parked = process.env.WOTOHA_TEST_PARKED_BASE_URL;
   assert.equal((await fetch(`${parked}/`)).status, 200);
   assert.equal((await fetch(`${parked}/api/auth/discord`, { redirect: "manual" })).status, 404);
+  for (const path of ["/intro", "/intro/"]) {
+    for (const method of ["GET", "HEAD"]) {
+      const redirect = await fetch(`${parked}${path}`, { method, redirect: "manual" });
+      assert.equal(redirect.status, 301, `${method} ${path} should redirect to the canonical landing page`);
+      assert.equal(redirect.headers.get("location"), "/");
+    }
+  }
   for (const path of ["/login", "/login/", "/servers", "/history", "/likes", "/replay", "/discover", "/activity"]) {
     const redirect = await fetch(`${parked}${path}`, { redirect: "manual" });
     assert.equal(redirect.status, 302, `${path} should redirect while the app is parked`);

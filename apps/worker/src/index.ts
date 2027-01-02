@@ -1361,6 +1361,9 @@ export default {
         introUrl.pathname = "/intro/";
         return env.ASSETS.fetch(new Request(introUrl, request));
       }
+      if ((path === "/intro" || path === "/intro/") && (request.method === "GET" || request.method === "HEAD")) {
+        return new Response(null, { status: 301, headers: { Location: "/", "Cache-Control": "no-store" } });
+      }
       if (PARKED_PAGES.has(path.replace(/\/$/u, ""))) {
         return new Response(null, { status: 302, headers: { Location: "/", "Cache-Control": "no-store" } });
       }

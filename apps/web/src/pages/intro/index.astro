@@ -1,6 +1,40 @@
 ---
-import "../../styles/global.css";
+import introFontUrl from "../../assets/fonts/noto-sans-jp-intro.woff2?url";
+// New characters use the system fallback until added to the chars file and the subset is regenerated.
+// Run: pyftsubset NotoSansJP-wght400-700.ttf --text-file=noto-sans-jp-intro.chars.txt --flavor=woff2 --layout-features='kern,palt,liga,calt,ccmp,locl,mark,mkmk'
 const inviteUrl = "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
+const privacyUrl = "https://github.com/ncamoq/wotoha-rs/blob/main/PRIVACY.md";
+const githubUrl = "https://github.com/ncamoq/wotoha-rs";
+const description = "音葉は、日本語で使える無料の Discord 音楽Botです。YouTube やニコニコ動画の URL、手持ちの mp3・mp4 をボイスチャンネルで再生できます。曲と曲を自然につなぐ AutoMix も使えます。";
+const fontFaceStyle = `@font-face { font-family: "Noto Sans JP Intro"; src: url("${introFontUrl}") format("woff2"); font-weight: 400 700; font-style: normal; font-display: swap; }`;
+const structuredData = JSON.stringify({
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      name: "音葉",
+      alternateName: "Wotoha",
+      applicationCategory: "MultimediaApplication",
+      operatingSystem: "Discord",
+      inLanguage: "ja",
+      url: "https://wotoha.ncamoq.com/",
+      image: "https://wotoha.ncamoq.com/wotoha-icon-512.png",
+      description,
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "JPY",
+      },
+    },
+    {
+      "@type": "WebSite",
+      name: "音葉",
+      alternateName: ["Wotoha", "音葉 Discord 音楽Bot"],
+      url: "https://wotoha.ncamoq.com/",
+      inLanguage: "ja",
+    },
+  ],
+}).replace(/</gu, "\\u003c");
 ---
 
 <!doctype html>
@@ -8,155 +42,331 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0d779b" />
-    <meta name="description" content="音葉はDiscordで音楽を再生するBotです。" />
-    <link rel="icon" type="image/webp" href="/favicon.webp" />
-    <title>音葉 | Discord 音楽 Bot</title>
+    <meta name="theme-color" content="#e8f7fd" />
+    <meta name="description" content={description} />
+    <link rel="preload" href={introFontUrl} as="font" type="font/woff2" crossorigin />
+    <style is:inline set:html={fontFaceStyle}></style>
+    <link rel="canonical" href="https://wotoha.ncamoq.com/" />
+    <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="ja_JP" />
+    <meta property="og:site_name" content="音葉" />
+    <meta property="og:title" content="音葉 | 無料で使える日本語の Discord 音楽Bot" />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content="https://wotoha.ncamoq.com/" />
+    <meta property="og:image" content="https://wotoha.ncamoq.com/wotoha-icon-512.png" />
+    <meta property="og:image:width" content="512" />
+    <meta property="og:image:height" content="512" />
+    <meta property="og:image:alt" content="音葉のアイコン" />
+    <meta name="twitter:card" content="summary" />
+    <title>音葉 | 無料で使える日本語の Discord 音楽Bot</title>
+    <script type="application/ld+json" set:html={structuredData}></script>
   </head>
   <body>
     <main class="intro-page">
-      <div class="intro-content">
-        <header class="page-header">
-          <a class="brand" href="/">
-            <img class="brand-icon" src="/wotoha-icon.webp" alt="" width="40" height="40" />
-            <span>音葉</span>
-          </a>
-        </header>
-        <section class="page-intro">
-          <h1><span class="heading-prefix">Discordで音楽を、</span><span class="heading-suffix">音葉で。</span></h1>
-          <p class="lead">音葉は、<span class="keep-together">ボイスチャンネル</span>で音楽を楽しむための<span class="keep-together">Discord Bot</span>です。</p>
-        </section>
-        <section class="how-to" aria-labelledby="how-to">
-          <h2 id="how-to">使い方</h2>
-          <ol>
-            <li>音葉をサーバーに招待します。</li>
-            <li><span class="keep-together">ボイスチャンネル</span>に入り、<span class="keep-together">テキストチャンネル</span>で <code>/play</code> を使います。</li>
-            <li>音声・動画ファイルのメッセージを右クリックし、「アプリ」→「<span class="keep-together">音葉で再生</span>」を選びます。</li>
+      <div class="hero-band">
+        <div class="intro-content">
+          <header class="page-header">
+            <a class="brand" href="/">
+              <img class="brand-icon" src="/wotoha-mark.webp" alt="" width="48" height="42" />
+              <span>音葉</span>
+            </a>
+            <nav class="header-nav" aria-label="ページ内ナビゲーション">
+              <a href="#how-to">入れ方と使い方</a>
+              <a href="#features">できること</a>
+              <a href="#sources">対応サイト</a>
+              <a href="#faq">よくある質問</a>
+            </nav>
+          </header>
+
+          <section class="hero" aria-labelledby="page-title">
+            <div class="hero-copy">
+              <h1 id="page-title">日本語で使える <span class="heading-product">Discord 音楽Bot</span></h1>
+              <p class="lead">音葉（おとは）は、ボイスチャンネルで音楽を流す無料の Bot です。</p>
+              <p class="lead">曲のページの URL を貼ると、通話中のみんなで同じ曲を聴けます。手持ちの mp3 や mp4 も流せます。</p>
+              <div class="hero-actions">
+                <a class="invite-button" href={inviteUrl} rel="noopener noreferrer">音葉をサーバーに追加する</a>
+                <a class="text-link" href="#how-to">入れ方と使い方を見る</a>
+              </div>
+            </div>
+            <figure class="panel-figure">
+              <div class="player-panel" role="img" aria-label="音葉の操作パネルのイメージ">
+                <div class="panel-content" aria-hidden="true">
+                  <p class="panel-label">再生中</p>
+                  <p class="panel-track">夜のドライブ</p>
+                  <p class="panel-artist">サンプルアーティスト</p>
+                  <div class="panel-progress">
+                    <span class="progress-rail"><span></span></span>
+                    <span>1:24 / 3:33</span>
+                  </div>
+                  <p class="panel-requester">requested by @you</p>
+                  <div class="panel-queue">
+                    <p class="queue-heading">次に再生</p>
+                    <p>1. 雨上がりの街</p>
+                    <p>2. 星を数えて</p>
+                  </div>
+                  <div class="panel-buttons">
+                    <span>Skip</span>
+                    <span>Loop</span>
+                    <span>Shuffle</span>
+                    <span>AutoMix</span>
+                    <span>招待</span>
+                  </div>
+                </div>
+              </div>
+              <figcaption>操作パネルのイメージ</figcaption>
+            </figure>
+          </section>
+        </div>
+      </div>
+
+      <div class="intro-content main-content">
+        <section class="content-section how-to" id="how-to" aria-labelledby="how-to-title">
+          <h2 id="how-to-title">音葉の入れ方と使い方</h2>
+          <p class="section-intro">最初の曲を流すまで、3 つの手順で済みます。</p>
+          <ol class="steps">
+            <li>
+              <h3>音葉をサーバーに追加する</h3>
+              <p>「音葉をサーバーに追加する」を押し、使いたいサーバーを選びます。追加できるのは「サーバー管理」の権限がある人です。</p>
+            </li>
+            <li>
+              <h3>ボイスチャンネルに入る</h3>
+              <p>曲を聴きたいボイスチャンネルに、先に入っておきます。音葉はそのチャンネルに来ます。</p>
+            </li>
+            <li>
+              <h3><code>/play</code> に URL を貼る</h3>
+              <p>テキストチャンネルで <code>/play</code> と入力し、曲のページの URL を貼ります。再生中に使うと、次の曲として並びます。</p>
+            </li>
           </ol>
+          <h3 class="mobile-title">スマホで使うとき</h3>
+          <p class="section-copy">スマホの Discord アプリでも <code>/play</code> を使えます。投稿されたファイルを流すときは、メッセージを長押しします。「アプリ」から「音葉で再生」を選んでください。</p>
         </section>
-        <nav aria-label="関連リンク">
-          <a class="invite" href={inviteUrl} rel="noopener noreferrer">音葉を招待</a>
-          <a href="https://github.com/ncamoq/wotoha-rs" rel="noopener noreferrer">GitHub</a>
-          <a href="https://github.com/ncamoq/wotoha-rs/blob/main/PRIVACY.md" rel="noopener noreferrer">プライバシー</a>
-        </nav>
+
+        <section class="content-section" id="features" aria-labelledby="features-title">
+          <h2 id="features-title">音葉でできること</h2>
+          <div class="features-grid">
+            <article class="feature">
+              <h3>操作パネルのボタンで操作できる</h3>
+              <p>スキップ、ループ、シャッフルをボタンで使えます。覚えるコマンドは <code>/play</code> だけです。再生中の曲と次の曲も、同じパネルで確認できます。</p>
+            </article>
+            <article class="feature">
+              <h3>AutoMix で曲を自然につなぐ</h3>
+              <p>曲のテンポや音量を調べ、次の曲へなめらかにつなぎます。つなぐのに向かない曲では、重ねずに次の曲へ切り替えます。</p>
+            </article>
+            <article class="feature">
+              <h3>手持ちの mp3・mp4 を流せる</h3>
+              <p>ファイルを <code>/play</code> に添付すると流せます。すでに投稿されたファイルは、右クリックして「アプリ」→「音葉で再生」を選びます。</p>
+            </article>
+            <article class="feature">
+              <h3>途中で止まっても続きから再開する</h3>
+              <p>通信が途切れると、止まったところから自動で再開を試みます。対象は YouTube の曲と手持ちのファイルです。</p>
+            </article>
+            <article class="feature">
+              <h3>流した曲を一覧で見返せる</h3>
+              <p>再生が終わると、流した曲の一覧ページを開けます。ログインはいりません。</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="content-section sources" id="sources" aria-labelledby="sources-title">
+          <h2 id="sources-title">再生できるサイトとファイル</h2>
+          <p class="section-intro">次のサイトは、ページの URL を <code>/play</code> に貼ると再生できます。</p>
+          <table>
+            <caption class="sr-only">対応しているサイトと再生できるもの</caption>
+            <thead>
+              <tr>
+                <th scope="col">サイト</th>
+                <th scope="col">再生できるもの</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">YouTube</th><td>動画</td></tr>
+              <tr><th scope="row"><span class="nowrap">ニコニコ動画</span></th><td>動画</td></tr>
+              <tr><th scope="row"><span class="nowrap">SoundCloud</span></th><td>曲（セットは最初の <span class="nowrap">1 曲</span>）</td></tr>
+              <tr><th scope="row">Twitch</th><td>配信中のチャンネル、過去の配信</td></tr>
+              <tr><th scope="row"><span class="nowrap">X</span><wbr />（旧 Twitter）</th><td>投稿の動画</td></tr>
+              <tr><th scope="row"><span class="nowrap">Bandcamp</span></th><td>曲</td></tr>
+              <tr><th scope="row">Vimeo</th><td>動画</td></tr>
+              <tr><th scope="row">ファイル</th><td>添付した mp3、m4a、flac、wav、ogg、opus、mp4、mov、webm など</td></tr>
+            </tbody>
+          </table>
+          <p class="source-note">再生できないものもあります。</p>
+          <ul class="unsupported-list">
+            <li>Spotify と Apple Music の URL</li>
+            <li>年齢確認やログインが必要な動画</li>
+            <li>削除された動画や非公開の動画</li>
+          </ul>
+        </section>
+
+        <section class="content-section faq" id="faq" aria-labelledby="faq-title">
+          <h2 id="faq-title">よくある質問</h2>
+          <details open>
+            <summary>音葉は無料ですか？</summary>
+            <p>無料です。有料プランはなく、すべての機能を使えます。</p>
+          </details>
+          <details>
+            <summary>曲名で検索できますか？</summary>
+            <p>できません。YouTube などで曲のページを開き、URL を貼ってください。</p>
+          </details>
+          <details>
+            <summary>音が出ないときは、どうすればいいですか？</summary>
+            <p>まず、音葉と同じボイスチャンネルにいるか確かめてください。次に、Discord で音葉の音量が 0 になっていないかを見ます。再生できない動画のときは、音葉がメッセージで知らせます。</p>
+          </details>
+          <details>
+            <summary>24 時間流し続けられますか？</summary>
+            <p>ループを使うと、同じ曲を流し続けられます。曲を自動で選んで流す機能はありません。</p>
+          </details>
+          <details>
+            <summary>複数のボイスチャンネルで同時に流せますか？</summary>
+            <p>同じサーバーでは、1 つのボイスチャンネルだけで流せます。</p>
+          </details>
+          <details>
+            <summary>どんな情報を保存しますか？</summary>
+            <p>再生を続けるために、曲やチャンネルの情報を保存します。会話の音声とメッセージの本文は保存しません。くわしくは「<a href={privacyUrl} rel="noopener noreferrer">音葉のプライバシー</a>」をご覧ください。</p>
+          </details>
+          <details>
+            <summary>曲の一覧ページは誰でも見られますか？</summary>
+            <p>リンクを知っている人なら見られます。載るのは曲と時間だけで、サーバー名や参加者の名前は載りません。</p>
+          </details>
+        </section>
+
+        <section class="content-section closing" aria-labelledby="closing-title">
+          <h2 id="closing-title">音葉をサーバーに追加する</h2>
+          <p>追加したら、ボイスチャンネルに入って <code>/play</code> を使ってみてください。</p>
+          <a class="invite-button" href={inviteUrl} rel="noopener noreferrer">音葉をサーバーに追加する</a>
+        </section>
+
+        <footer class="page-footer">
+          <nav aria-label="フッター">
+            <a href={githubUrl} rel="noopener noreferrer">音葉のソースコード（GitHub）</a>
+            <a href={privacyUrl} rel="noopener noreferrer">音葉のプライバシー</a>
+          </nav>
+          <p>音葉は個人が開発している Bot です。Discord や各配信サイトの公式サービスではありません。</p>
+        </footer>
       </div>
     </main>
   </body>
 </html>
 
-<style>
-  /* The colors are the two blues of the 音葉 icon, darkened so white text stays readable. */
-  @property --marble-a { syntax: "<color>"; inherits: true; initial-value: #0d779b; }
-  @property --marble-b { syntax: "<color>"; inherits: true; initial-value: #168d98; }
-  @property --marble-c { syntax: "<color>"; inherits: true; initial-value: #0d779b; }
-
-  :global(:root) {
-    color-scheme: dark;
-    font-family: Inter, "Noto Sans JP", system-ui, -apple-system, sans-serif;
-    background: #117f9a;
-    color: #fff;
+<style is:inline>
+  :root {
+    color-scheme: light;
+    font-family: "Noto Sans JP Intro", "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif;
+    background: #ffffff;
+    color: #0b2533;
   }
 
-  :global(html) {
-    width: 100%;
+  html {
     min-width: 0;
-    height: auto;
     min-height: 100%;
     margin: 0;
     overflow-x: clip;
-    overflow-y: auto;
-    background: #117f9a;
+    background: #ffffff;
+    scroll-padding-top: 20px;
   }
 
-  :global(body) {
-    width: 100%;
+  body {
     min-width: 0;
-    height: auto;
     min-height: 100svh;
     margin: 0;
-    overflow: visible;
-    background: #117f9a;
-    color: #fff;
+    overflow-x: clip;
+    font-family: "Noto Sans JP Intro", "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif;
+    background: #ffffff;
+    color: #0b2533;
   }
 
   * { box-sizing: border-box; }
 
-  .intro-page {
-    position: relative;
-    isolation: isolate;
-    width: 100%;
-    min-height: 100svh;
-    overflow-x: clip;
-    padding: 20px clamp(16px, 4vw, 54px) 22px;
-    color: #fff;
-    background: transparent;
+  .intro-page { width: 100%; min-height: 100svh; background: #ffffff; }
+  .hero-band { padding: 20px 0 0; background: #e8f7fd; }
+  .intro-content { width: min(calc(100% - 2 * clamp(16px, 4vw, 54px)), 1080px); min-width: 0; margin: 0 auto; }
+  .page-header { display: flex; min-height: 42px; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; }
+  .brand { display: inline-flex; min-width: 0; flex: 0 0 auto; align-items: center; gap: 10px; color: #0b2533; font-size: 16px; font-weight: 700; letter-spacing: .02em; text-decoration: none; }
+  .brand-icon { display: block; width: 48px; height: 42px; flex: 0 0 auto; object-fit: contain; }
+  .header-nav, .page-footer nav { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+  a { color: #0b6f99; text-underline-offset: 4px; }
+  a:hover { color: #095a7d; }
+  a:focus-visible, summary:focus-visible { outline: 2px solid #0b6f99; outline-offset: 4px; border-radius: 3px; }
+  .header-nav a, .page-footer a { font-weight: 600; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 380px); gap: clamp(28px, 5vw, 64px); align-items: center; margin-top: clamp(48px, 7vw, 76px); padding-bottom: 32px; }
+  .hero-copy { width: 100%; max-width: 640px; min-width: 0; }
+  h1 { max-width: 640px; margin: 0; color: #0b2533; font-size: clamp(36px, 4.8vw, 52px); font-weight: 700; line-height: 1.25; letter-spacing: 0; font-feature-settings: "palt"; word-break: auto-phrase; }
+  .heading-product { display: inline-block; }
+  .lead { max-width: 640px; margin: 18px 0 0; color: #3d5563; font-size: 17px; font-weight: 400; line-height: 1.8; word-break: auto-phrase; }
+  .hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; margin-top: 28px; }
+  .invite-button { display: inline-flex; min-height: 48px; align-items: center; justify-content: center; padding: 12px 20px; border: 0; border-radius: 6px; background: #0b6f99; color: #ffffff; font-size: 16px; font-weight: 700; text-decoration: none; }
+  .invite-button:hover { background: #095a7d; color: #ffffff; }
+  .invite-button:focus-visible { outline-color: #0b6f99; }
+  .text-link { color: #0b6f99; font-size: 16px; font-weight: 600; }
+  .panel-figure { width: 100%; max-width: 420px; margin: 0; justify-self: end; }
+  .player-panel { overflow: hidden; padding: 22px; border: 1px solid #5d6470; border-radius: 14px; background: #232428; color: #f2f3f5; }
+  .panel-content p { margin: 0; }
+  .panel-label { color: #b5bac1; font-size: 12px; font-weight: 700; letter-spacing: .04em; }
+  .panel-track { margin-top: 5px !important; color: #ffffff; font-size: 20px; font-weight: 700; }
+  .panel-artist { margin-top: 2px !important; color: #d1d3d7; font-size: 14px; }
+  .panel-progress { display: flex; align-items: center; gap: 12px; margin-top: 16px; color: #d1d3d7; font-size: 12px; white-space: nowrap; }
+  .progress-rail { height: 4px; flex: 1 1 auto; overflow: hidden; border-radius: 4px; background: #555961; }
+  .progress-rail span { display: block; width: 40%; height: 100%; border-radius: inherit; background: #f2f3f5; }
+  .panel-requester { margin-top: 12px !important; color: #d1d3d7; font-size: 12px; }
+  .panel-queue { margin-top: 18px; padding-top: 14px; border-top: 1px solid #45474e; color: #f2f3f5; font-size: 13px; line-height: 1.7; }
+  .panel-queue p + p { margin-top: 3px; }
+  .queue-heading { margin-bottom: 5px !important; color: #b5bac1; font-size: 12px; font-weight: 700; }
+  .panel-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+  .panel-buttons span { padding: 7px 10px; border-radius: 5px; background: #3a3d44; color: #f2f3f5; font-size: 12px; font-weight: 600; }
+  .panel-figure figcaption { margin-top: 10px; color: #3d5563; font-size: 14px; text-align: center; }
+  .main-content { padding: 88px 0 28px; }
+  .content-section { width: min(100%, 640px); }
+  .content-section + .content-section { margin-top: 88px; }
+  h2 { margin: 0 0 24px; color: #0b2533; font-size: 30px; font-weight: 700; line-height: 1.3; letter-spacing: 0; font-feature-settings: "palt"; word-break: auto-phrase; }
+  h3 { margin: 0; color: #0b2533; font-size: 19px; font-weight: 700; line-height: 1.45; letter-spacing: 0; font-feature-settings: "palt"; word-break: auto-phrase; }
+  .section-intro, .steps, .section-copy, .feature p, .source-note, .unsupported-list, .closing p, .faq details p { color: #3d5563; font-size: 17px; line-height: 1.8; word-break: auto-phrase; }
+  .section-intro { margin: -8px 0 20px; }
+  .steps { display: grid; gap: 20px; margin: 0; padding-left: 1.6em; }
+  .steps li { padding-left: 5px; }
+  .steps h3 { font-size: 18px; }
+  .steps p { max-width: 640px; margin: 6px 0 0; color: #3d5563; font-size: 17px; line-height: 1.8; }
+  code { color: inherit; font: inherit; font-weight: 700; white-space: nowrap; }
+  .mobile-title { margin-top: 28px; }
+  .section-copy { margin: 6px 0 0; }
+  .features-grid { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 24px; }
+  .feature { min-width: 0; padding-top: 18px; border-top: 1px solid #d3e2ea; }
+  .feature p { margin: 8px 0 0; }
+  .sources table { width: 100%; border-collapse: collapse; table-layout: fixed; color: #3d5563; font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; }
+  .sources th, .sources td { padding: 11px 12px; border-bottom: 1px solid #d3e2ea; text-align: left; vertical-align: top; }
+  .sources th:first-child { width: 32%; }
+  .sources thead th { border-bottom-color: #9bb7c5; color: #0b2533; font-weight: 700; }
+  .sources tbody th { color: #0b2533; font-weight: 600; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); }
+  .source-note { margin: 18px 0 0; }
+  .unsupported-list { margin: 6px 0 0; padding-left: 1.5em; }
+  .faq details { padding: 18px 0; border-bottom: 1px solid #d3e2ea; }
+  .faq details:first-of-type { border-top: 1px solid #d3e2ea; }
+  .faq summary { max-width: 100%; color: #0b2533; font-size: 17px; font-weight: 700; line-height: 1.6; cursor: pointer; word-break: auto-phrase; }
+  .faq details p { margin: 8px 0 0; }
+  .closing h2 { margin-bottom: 12px; }
+  .closing .invite-button { margin-top: 22px; }
+  .page-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 28px; margin-top: 88px; padding-top: 22px; border-top: 1px solid #d3e2ea; }
+  .page-footer p { flex: 0 0 100%; max-width: 100%; margin: 0; color: #3d5563; font-size: 16px; line-height: 1.8; word-break: auto-phrase; }
+
+  @media (max-width: 760px) {
+    .hero { grid-template-columns: minmax(0, 1fr); gap: 34px; margin-top: 48px; padding-bottom: 28px; }
+    .hero h1 { font-size: clamp(32px, 8vw, 40px); }
+    .panel-figure { max-width: 520px; justify-self: start; }
+    .main-content { padding-top: 64px; }
+    .content-section + .content-section { margin-top: 64px; }
+    h2 { font-size: 25px; }
+    .section-intro, .steps, .section-copy, .feature p, .source-note, .unsupported-list, .closing p, .faq details p { font-size: 16px; }
+    .steps p { font-size: 16px; }
+    .sources th:first-child { width: 42%; }
+    .faq summary { font-size: 16px; }
+    .page-footer { margin-top: 64px; }
   }
 
-  .intro-page::before {
-    position: fixed;
-    z-index: -1;
-    inset: -14%;
-    background: radial-gradient(ellipse at 18% 22%, var(--marble-a) 0%, transparent 46%), radial-gradient(ellipse at 82% 18%, var(--marble-b) 0%, transparent 48%), radial-gradient(ellipse at 64% 86%, var(--marble-c) 0%, transparent 48%), conic-gradient(from 145deg at 52% 48%, var(--marble-a) 0deg, var(--marble-b) 130deg, var(--marble-c) 250deg, var(--marble-a) 360deg);
-    background-size: 125% 135%, 130% 120%, 120% 130%, 112% 112%;
-    background-position: 0% 0%, 100% 10%, 90% 100%, 50% 50%;
-    background-repeat: no-repeat;
-    content: "";
-    filter: blur(48px);
-    opacity: 1;
-    pointer-events: none;
-    animation: intro-marble-drift 26s ease-in-out infinite alternate;
-  }
-
-  .intro-page::after {
-    position: fixed;
-    z-index: -1;
-    inset: -18%;
-    background: radial-gradient(ellipse at 28% 72%, var(--marble-b) 0%, transparent 42%), radial-gradient(ellipse at 76% 32%, var(--marble-c) 0%, transparent 44%), radial-gradient(ellipse at 52% 16%, var(--marble-a) 0%, transparent 40%);
-    background-size: 145% 125%, 130% 150%, 140% 120%;
-    background-position: 100% 0%, 0% 100%, 65% 35%;
-    background-repeat: no-repeat;
-    content: "";
-    filter: blur(72px);
-    opacity: .32;
-    pointer-events: none;
-    animation: intro-marble-flow 34s ease-in-out infinite alternate;
-  }
-
-  .intro-content { position: relative; width: min(100%, 1080px); min-width: 0; margin: 0 auto; }
-  .page-header { display: flex; min-height: 42px; align-items: center; }
-  .brand { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; gap: 10px; color: #fff; font-size: 16px; font-weight: 760; letter-spacing: .02em; text-decoration: none; }
-  .brand:hover, .brand:focus-visible { text-decoration: none; }
-  .brand:focus-visible { outline: 2px solid #fff; outline-offset: 4px; border-radius: 3px; }
-  .brand-icon { display: block; width: 40px; height: 40px; flex: 0 0 auto; border-radius: 10px; object-fit: cover; }
-  .page-intro { margin: clamp(40px, 7vh, 76px) 0 25px; }
-  h1 { margin: 0; color: #fff; font-size: clamp(30px, 5vw, 44px); font-weight: 740; line-height: 1.25; letter-spacing: -.035em; }
-  .heading-prefix, .heading-suffix { white-space: nowrap; }
-  .lead { max-width: 640px; margin: 12px 0 0; color: #fff; font-size: 16px; font-weight: 500; line-height: 1.65; }
-  .keep-together { white-space: nowrap; }
-  .how-to { max-width: 640px; margin-top: 28px; }
-  h2 { margin: 0; color: #fff; font-size: 17px; font-weight: 700; }
-  ol { margin: 10px 0 0; padding-left: 1.4em; color: #fff; font-size: 16px; font-weight: 500; line-height: 1.8; }
-  code { color: #fff; }
-  nav { display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: center; margin-top: 24px; }
-  nav a { color: #fff; font-weight: 500; text-decoration: underline; text-underline-offset: 3px; }
-  nav a:focus-visible { outline: 2px solid #fff; outline-offset: 4px; border-radius: 3px; }
-  nav .invite { padding: 12px 18px; border-radius: 10px; background: #fff; color: #0b2533; text-decoration: none; font-weight: 700; }
-  nav .invite:hover { background: #eaf9fe; }
-  nav .invite:focus-visible { outline-color: #0b2533; }
-
-  @keyframes intro-marble-drift {
-    0% { background-position: 0% 0%, 100% 10%, 90% 100%, 50% 50%; transform: translate3d(-10%, -8%, 0) rotate(-9deg) scale(1.16); }
-    50% { background-position: 100% 85%, 0% 100%, 10% 0%, 54% 46%; transform: translate3d(9%, 6%, 0) rotate(8deg) scale(1.27); }
-    100% { background-position: 18% 100%, 100% 82%, 0% 18%, 46% 56%; transform: translate3d(-7%, 10%, 0) rotate(-6deg) scale(1.19); }
-  }
-
-  @keyframes intro-marble-flow {
-    0% { background-position: 100% 0%, 0% 100%, 65% 35%; transform: translate3d(9%, -7%, 0) rotate(8deg) scale(1.08); }
-    48% { background-position: 0% 100%, 100% 0%, 20% 80%; transform: translate3d(-8%, 7%, 0) rotate(-11deg) scale(1.2); }
-    100% { background-position: 78% 18%, 18% 82%, 100% 22%; transform: translate3d(6%, 10%, 0) rotate(6deg) scale(1.13); }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .intro-page::before, .intro-page::after { animation: none; }
+  @media (max-width: 380px) {
+    .player-panel { padding: 16px; }
+    .panel-buttons { gap: 6px; }
+    .panel-buttons span { padding: 6px 8px; }
+    .sources th, .sources td { padding-right: 7px; padding-left: 7px; }
   }
 </style>
