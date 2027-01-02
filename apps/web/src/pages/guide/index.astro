@@ -1,5 +1,6 @@
 ---
 import introFontUrl from "../../assets/fonts/noto-sans-jp-intro.woff2?url";
+import SiteHeader from "../../components/SiteHeader.astro";
 import landingCss from "../../styles/landing.css?raw";
 const inviteUrl = "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
 const privacyUrl = "https://github.com/ncamoq/wotoha-rs/blob/main/PRIVACY.md";
@@ -30,9 +31,7 @@ const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
     <style is:inline set:html={landingStyle}></style>
     <style is:inline>
       .page { width: min(100% - 48px, 720px); margin-inline: auto; padding-bottom: 64px; }
-      header { padding-top: 22px; }
-      .brand { display: inline-block; } .brand img { width: 104px; }
-      h1 { margin-top: 44px; font-size: clamp(30px, 5vw, 42px); font-weight: 800; line-height: 1.35; letter-spacing: -.01em; font-feature-settings: "palt"; }
+      h1 { margin-top: 48px; font-size: clamp(30px, 5vw, 42px); font-weight: 800; line-height: 1.35; letter-spacing: -.01em; font-feature-settings: "palt"; }
       h2 { margin: 52px 0 10px; font-size: 23px; font-weight: 700; line-height: 1.5; font-feature-settings: "palt"; }
       main p { text-wrap: pretty; } main p + p { margin-top: 12px; }
       ol { padding-left: 1.5em; } li { padding-left: .2em; } li + li { margin-top: 8px; } b { font-weight: 700; }
@@ -43,10 +42,8 @@ const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
     </style>
   </head>
   <body>
+    <SiteHeader current="/guide/" />
     <div class="page">
-      <header>
-        <a class="brand" href="/"><img src="/wotoha-logo.webp" alt="音葉のトップページ" width="960" height="665" /></a>
-      </header>
       <main>
         <h1>音葉の使い方</h1>
 

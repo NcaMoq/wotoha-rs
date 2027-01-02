@@ -1,11 +1,10 @@
 ---
 import introFontUrl from "../../assets/fonts/noto-sans-jp-intro.woff2?url";
+import SiteHeader from "../../components/SiteHeader.astro";
 import landingCss from "../../styles/landing.css?raw";
 // New characters use the system fallback until added to the chars file and the subset is regenerated.
 // Run: pyftsubset NotoSansJP-wght400-900.ttf --text-file=noto-sans-jp-intro.chars.txt --flavor=woff2 --layout-features='kern,palt,liga,calt,ccmp,locl,mark,mkmk'
 const inviteUrl = "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
-const privacyUrl = "https://github.com/ncamoq/wotoha-rs/blob/main/PRIVACY.md";
-const githubUrl = "https://github.com/ncamoq/wotoha-rs";
 const description = "音葉は、日本語で使える無料の Discord 音楽Botです。YouTube やニコニコ動画の URL、手持ちの mp3・mp4 をボイスチャンネルで再生できます。曲と曲を自然につなぐ AutoMix も使えます。";
 const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
 const structuredData = JSON.stringify({
@@ -64,12 +63,9 @@ const structuredData = JSON.stringify({
     <script type="application/ld+json" set:html={structuredData}></script>
     <style is:inline set:html={landingStyle}></style>
     <style is:inline>
-      .page { display: flex; flex-direction: column; min-height: 100svh; padding: 0 clamp(20px, 3vw, 48px); }
-      nav { position: absolute; top: 26px; right: clamp(20px, 3vw, 48px); display: flex; gap: 30px; }
-      nav a { font-size: 16px; font-weight: 700; text-decoration: none; }
-      nav a:hover { text-decoration: underline; }
+      .page { display: flex; flex-direction: column; min-height: 100svh; }
       /* --h: logo height. --trim: measured space above the heading's ink. The ink starts at the logo's top edge and the button ends at its bottom edge, to the pixel. */
-      main { --h: 160px; --f: 36px; --trim: 8px; display: flex; flex: 1; gap: calc(var(--h) * .27); align-items: flex-start; justify-content: center; padding: max(90px, calc(50svh - var(--h) / 2)) 0 48px; padding-top: round(max(90px, calc(50svh - var(--h) / 2)), 1px); }
+      main { --h: 160px; --f: 36px; --trim: 8px; display: flex; flex: 1; gap: calc(var(--h) * .27); align-items: flex-start; justify-content: center; padding: max(24px, calc(50svh - var(--header) - var(--h) / 2)) 20px 48px; padding-top: round(max(24px, calc(50svh - var(--header) - var(--h) / 2)), 1px); }
       .logo { width: auto; height: var(--h); }
       .intro { display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; height: var(--h); }
       h1 { margin-top: calc(-1 * var(--trim)); font-size: var(--f); font-weight: 800; line-height: 1.3; letter-spacing: -.01em; font-feature-settings: "palt"; }
@@ -80,19 +76,14 @@ const structuredData = JSON.stringify({
       @media (min-width: 1400px) { main { --h: 212px; --f: 54px; --trim: 12px; } }
       @media (min-width: 1700px) { main { --h: 242px; --f: 62px; --trim: 14px; } }
       @media (max-width: 800px) {
-        nav { position: static; justify-content: center; gap: 26px; padding-top: 22px; } nav a { font-size: 15px; }
-        main { flex-direction: column; align-items: center; gap: 34px; padding: 32px 0 76px; text-align: center; }
+        main { flex-direction: column; align-items: center; gap: 34px; padding: 24px 20px var(--header); text-align: center; }
         .logo { width: min(64vw, 270px); height: auto; } .intro { display: block; height: auto; } h1 { margin-top: 0; font-size: clamp(30px, 8.4vw, 44px); } .add { margin-top: 24px; font-size: 17px; }
       }
     </style>
   </head>
   <body>
     <div class="page">
-      <nav aria-label="メニュー">
-        <a href="/guide/">使い方</a>
-        <a href={githubUrl} rel="noopener noreferrer">GitHub</a>
-        <a href={privacyUrl} rel="noopener noreferrer">プライバシー</a>
-      </nav>
+      <SiteHeader current="/" />
       <main>
         <img class="logo" src="/wotoha-logo.webp" alt="音葉" width="960" height="665" fetchpriority="high" />
         <div class="intro">
