@@ -3,7 +3,7 @@
 import introFontUrl from "../assets/fonts/noto-sans-jp-intro.woff2?url";
 import SiteHeader from "../components/SiteHeader.astro";
 import landingCss from "../styles/landing.css?raw";
-const { path, title, description } = Astro.props;
+const { path, title, description, image } = Astro.props;
 const url = `https://wotoha.ncamoq.com${path}`;
 const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
 ---
@@ -25,16 +25,20 @@ const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={url} />
-    <meta property="og:image" content="https://wotoha.ncamoq.com/wotoha-icon-512.png" />
-    <meta name="twitter:card" content="summary" />
+    <meta property="og:image" content={`https://wotoha.ncamoq.com${image ?? "/wotoha-icon-512.png"}`} />
+    <meta name="twitter:card" content={image ? "summary_large_image" : "summary"} />
     <title>{title}</title>
+    <slot name="head" />
     <style is:inline set:html={landingStyle}></style>
     <style is:inline>
       .page { width: min(100% - 48px, 720px); margin-inline: auto; padding-bottom: 64px; }
       h1 { margin-top: 48px; font-size: clamp(30px, 5vw, 42px); font-weight: 800; line-height: 1.35; letter-spacing: -.01em; font-feature-settings: "palt"; }
       h2 { margin: 52px 0 10px; font-size: 23px; font-weight: 700; line-height: 1.5; font-feature-settings: "palt"; }
+      h3 { margin: 36px 0 8px; font-size: 19px; font-weight: 700; line-height: 1.5; } h2 + h3 { margin-top: 20px; }
+      figure { margin: 14px 0 16px; } figcaption { margin-top: 6px; font-size: 14px; } .shot { width: 100%; border: 1px solid var(--line); border-radius: 8px; } .shot + p { margin-top: 24px; }
+      .date { margin: 10px 0 20px; font-size: 14px; } .after { margin-top: 18px; }
       main p { text-wrap: pretty; } main p + p { margin-top: 12px; }
-      ol { padding-left: 1.5em; } li { padding-left: .2em; } li + li { margin-top: 8px; } b { font-weight: 700; }
+      ol, ul { margin: 0; padding-left: 1.5em; } li { padding-left: .2em; } li + li { margin-top: 8px; } b { font-weight: 700; }
       table { width: 100%; margin: 4px 0 18px; border-collapse: collapse; line-height: 1.6; }
       th, td { padding: 12px 12px 12px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; } th { width: 38%; font-weight: 700; }
       details { border-bottom: 1px solid var(--line); } h1 + details { margin-top: 28px; } summary { padding: 16px 0 16px 1.1em; text-indent: -1.1em; font-weight: 700; cursor: pointer; } details p { padding: 0 0 20px 1.1em; }
