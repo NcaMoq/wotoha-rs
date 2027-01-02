@@ -5,7 +5,6 @@ import SiteHeader from "../components/SiteHeader.astro";
 import landingCss from "../styles/landing.css?raw";
 const { path, title, description } = Astro.props;
 const url = `https://wotoha.ncamoq.com${path}`;
-const inviteUrl = "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
 const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
 ---
 
@@ -47,7 +46,6 @@ const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
     <div class="page">
       <main>
         <slot />
-        <p class="end"><a class="add" href={inviteUrl} rel="noopener noreferrer">音葉をサーバーに追加する</a></p>
       </main>
     </div>
   </body>
