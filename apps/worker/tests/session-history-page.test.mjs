@@ -6,6 +6,7 @@ import {
   paletteArtworkSource,
   paletteFromPixels,
   renderSessionHistoryPage,
+  sessionHistoryNotFound,
 } from "../src/session-history-page.ts";
 
 const WIDTH = 48;
@@ -83,6 +84,22 @@ async function render(entries, { createdAtMs = 1_735_689_600_000, playedMs = 10_
     entries,
   });
 }
+
+test("session history page links the shared favicon and apple touch icon", async () => {
+  const historyHtml = await (await render([entry("Track", null)])).text();
+
+  assert.match(historyHtml, /<link rel="icon" type="image\/png" sizes="96x96" href="\/favicon-96\.png" \/>/u);
+  assert.match(historyHtml, /<link rel="apple-touch-icon" href="\/apple-touch-icon\.png" \/>/u);
+});
+
+test("session history not-found page links the shared favicon and apple touch icon", async () => {
+  const html = await (await sessionHistoryNotFound(
+    new Request("https://wotoha.example/s/missing"),
+  )).text();
+
+  assert.match(html, /<link rel="icon" type="image\/png" sizes="96x96" href="\/favicon-96\.png" \/>/u);
+  assert.match(html, /<link rel="apple-touch-icon" href="\/apple-touch-icon\.png" \/>/u);
+});
 
 test("palette groups a mostly gray cover and its purple area by weighted hue", () => {
   const pixels = solidPixels(140, 140, 140);
