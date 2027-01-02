@@ -105,7 +105,6 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.match(publicHtml, /wotoha-icon\.webp/u);
   assert.match(publicHtml, /Artist &amp; band/u);
   assert.match(publicHtml, /title="Artist &amp; band"/u);
-  assert.match(publicHtml, /<time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00"/u);
   assert.match(publicHtml, /古い曲 2 件/u);
   assert.match(publicHtml, /https:\/\/www\.youtube\.com\/watch\?v=abcdefghijk/u);
   assert.match(publicHtml, /3:33/u);
@@ -114,12 +113,13 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.match(publicHtml, /<meta property="og:title" content="音葉のセッション履歴">/u);
   assert.match(publicHtml, /prefers-reduced-motion: reduce\).*animation: none/su);
   assert.match(publicHtml, /<header class="page-header"><a class="brand" href="\/">/u);
-  assert.match(publicHtml, /<p class="session-date"><time datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00">2026年1月1日<\/time><\/p>/u);
-  assert.match(publicHtml, /<section class="page-intro"><h1>セッション履歴<\/h1><p class="summary">2曲を2分再生しました<\/p>/u);
+  assert.match(publicHtml, /<section class="page-intro"><h1>セッション履歴<\/h1><p class="page-summary-line"><time class="session-date" datetime="\d{4}-\d{2}-\d{2}T[^"]+\+09:00">2026年1月1日<\/time> <span class="summary">2曲を2分再生しました<\/span><\/p><\/section>/u);
   assert.match(publicHtml, /<ol class="track-list">/u);
   assert.match(publicHtml, /<span class="track-number">1<\/span>/u);
   assert.match(publicHtml, /<span class="track-art-placeholder" aria-hidden="true"><svg viewBox="0 0 24 24"/u);
   assert.match(publicHtml, /class="track-image youtube-art"/u);
+  assert.match(publicHtml, /data-marble-source="https:\/\/i\.ytimg\.com\/vi\/abcdefghijk\/mqdefault\.jpg"/u);
+  assert.match(publicHtml, /src="https:\/\/i\.ytimg\.com\/vi\/abcdefghijk\/hqdefault\.jpg"/u);
   assert.match(publicHtml, /loading="lazy"/u);
   assert.match(publicHtml, /querySelectorAll\("img\.track-image"\).*naturalWidth === 0.*image\.hidden = true/su);
   assert.doesNotMatch(publicHtml, /時刻は日本時間です。|このページは、リンクを知っている人なら誰でも見られます。/u);
@@ -164,6 +164,7 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   const publicCsp = publicHistory.headers.get("content-security-policy") ?? "";
   assert.match(publicCsp, /frame-ancestors 'none'/u);
   assert.match(publicCsp, /style-src 'nonce-[^']+'; script-src 'nonce-[^']+'/u);
+  assert.match(publicCsp, /img-src 'self' https:/u);
   assert.doesNotMatch(publicCsp, /unsafe-inline/u);
   assert.equal(publicHistory.headers.get("x-robots-tag"), "noindex");
   assert.equal(publicHistory.headers.get("x-content-type-options"), "nosniff");
@@ -178,6 +179,7 @@ test("local API, D1 idempotency, access control, recap, and hibernatable room", 
   assert.match(badHistoryHtml, /このセッション履歴は見つかりません/u);
   assert.match(badHistoryHtml, /<header class="page-header"><a class="brand" href="\/">/u);
   assert.match(badHistoryHtml, /<h1>セッション履歴<\/h1>/u);
+  assert.doesNotMatch(badHistoryHtml, /<time\b/u);
   const publicStyles = publicHtml.match(/<style nonce="[^"]+">([\s\S]*?)<\/style>/u)?.[1];
   const notFoundStyles = badHistoryHtml.match(/<style nonce="[^"]+">([\s\S]*?)<\/style>/u)?.[1];
   assert.equal(notFoundStyles, publicStyles);
