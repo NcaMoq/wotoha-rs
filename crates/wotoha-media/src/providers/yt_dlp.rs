@@ -5,7 +5,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -719,6 +719,7 @@ struct PythonHttpRequestDetail {
 struct PythonWorkerPool {
     workers: Vec<Arc<Mutex<Option<PythonWorker>>>>,
     next_worker: AtomicUsize,
+    generation: AtomicU64,
 }
 
 struct PythonWorker {
@@ -728,6 +729,7 @@ struct PythonWorker {
     request_id: u64,
     selection_path: PathBuf,
     selection_version: String,
+    generation: u64,
 }
 
 struct PythonWorkerLease {
@@ -764,6 +766,42 @@ pub async fn refresh(request: &TrackRequest) -> Result<TrackRequest, YtDlpError>
             YtDlpSite::YouTube => {
                 extract_with_format_fallback(request.canonical_url.as_ref(), &toolchain, None, true)
                     .await?
+            }
+            _ => {
+                extract_site_with_transient_retry(
+                    request.canonical_url.as_ref(),
+                    site,
+                    &toolchain,
+                    true,
+                )
+                .await?
+            }
+        },
+        site,
+    )?;
+    if site == YtDlpSite::YouTube {
+        refreshed.metadata = request.metadata.clone();
+    }
+    Ok(refreshed)
+}
+
+pub async fn refresh_after_rejection(request: &TrackRequest) -> Result<TrackRequest, YtDlpError> {
+    let site = YtDlpSite::from_provider_id(request.provider_id.as_ref())?;
+    if site == YtDlpSite::YouTube {
+        discard_python_worker_sessions().await;
+    }
+    let toolchain = managed::resolve_toolchain().await?;
+    let mut refreshed = track_request_from_info(
+        request.requested_url.as_ref(),
+        match site {
+            YtDlpSite::YouTube => {
+                extract_with_default_youtube_clients(
+                    request.canonical_url.as_ref(),
+                    &toolchain,
+                    None,
+                    true,
+                )
+                .await?
             }
             _ => {
                 extract_site_with_transient_retry(
@@ -867,6 +905,27 @@ async fn extract_with_format_fallback(
 ) -> Result<YtDlpInfo, YtDlpError> {
     let client = configured_youtube_client()?;
     run_youtube_passes(client, |pass| async move {
+        let extractor_args = pass.extractor_args();
+        extract_with_toolchain(
+            raw_url,
+            extractor_args.as_deref(),
+            pass.full_format(),
+            toolchain,
+            backend,
+            allow_fallback,
+        )
+        .await
+    })
+    .await
+}
+
+async fn extract_with_default_youtube_clients(
+    raw_url: &str,
+    toolchain: &ToolchainSelection,
+    backend: Option<YtDlpBackend>,
+    allow_fallback: bool,
+) -> Result<YtDlpInfo, YtDlpError> {
+    run_youtube_passes(None, |pass| async move {
         let extractor_args = pass.extractor_args();
         extract_with_toolchain(
             raw_url,
@@ -1143,6 +1202,13 @@ async fn extract_with_python_worker(
         .await
 }
 
+async fn discard_python_worker_sessions() {
+    let pool = PYTHON_WORKERS
+        .get_or_init(|| async { Arc::new(PythonWorkerPool::start(concurrency())) })
+        .await;
+    pool.generation.fetch_add(1, Ordering::AcqRel);
+}
+
 impl PythonWorkerPool {
     fn start(worker_count: usize) -> Self {
         let workers = (0..worker_count)
@@ -1151,6 +1217,7 @@ impl PythonWorkerPool {
         Self {
             workers,
             next_worker: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -1165,15 +1232,20 @@ impl PythonWorkerPool {
             guard: self.lock_available_worker().await,
             reusable: false,
         };
-        let selection_changed = worker.guard.as_ref().is_none_or(|current| {
-            managed::worker_selection_changed(
-                &current.selection_path,
-                &current.selection_version,
-                selection,
-            )
-        });
-        if selection_changed {
-            let replacement = match PythonWorker::start(selection).await {
+        loop {
+            let generation = self.generation.load(Ordering::Acquire);
+            let needs_replacement = worker.guard.as_ref().is_none_or(|current| {
+                !python_worker_session_is_current(current.generation, generation)
+                    || managed::worker_selection_changed(
+                        &current.selection_path,
+                        &current.selection_version,
+                        selection,
+                    )
+            });
+            if !needs_replacement {
+                break;
+            }
+            let replacement = match PythonWorker::start(selection, generation).await {
                 Ok(replacement) => replacement,
                 Err(error) => {
                     if selection.origin == YtDlpOrigin::Managed {
@@ -1182,6 +1254,11 @@ impl PythonWorkerPool {
                     return Err(error);
                 }
             };
+            if self.generation.load(Ordering::Acquire) != generation {
+                let mut replacement = replacement;
+                replacement.stop().await;
+                continue;
+            }
             if let Some(mut old) = worker.guard.replace(replacement) {
                 old.stop().await;
             }
@@ -1215,8 +1292,12 @@ impl PythonWorkerPool {
     }
 }
 
+fn python_worker_session_is_current(worker_generation: u64, pool_generation: u64) -> bool {
+    worker_generation == pool_generation
+}
+
 impl PythonWorker {
-    async fn start(selection: &BackendSelection) -> Result<Self, YtDlpError> {
+    async fn start(selection: &BackendSelection, generation: u64) -> Result<Self, YtDlpError> {
         let python = python_path()?;
         let expected_version = &selection.version;
         let cookies = cookies_file()?;
@@ -1260,6 +1341,7 @@ impl PythonWorker {
             request_id: 0,
             selection_path: selection.path.clone(),
             selection_version: selection.version.clone(),
+            generation,
         };
         let init = serde_json::json!({
             "op": "init",
@@ -2240,6 +2322,25 @@ pub async fn probe_ytdlp_version_dir(
     track_request_from_info(raw_url, info, YtDlpSite::YouTube)
 }
 
+pub async fn probe_ytdlp_version_dir_after_rejection(
+    raw_url: &str,
+    backend: YtDlpBackend,
+    directory: &Path,
+) -> Result<TrackRequest, YtDlpError> {
+    if backend == YtDlpBackend::PythonWorker {
+        discard_python_worker_sessions().await;
+    }
+    let selection = managed::verified_directory(directory).await?;
+    let toolchain = ToolchainSelection {
+        cli: selection.clone(),
+        python: selection.clone(),
+        image_python: selection,
+    };
+    let info =
+        extract_with_default_youtube_clients(raw_url, &toolchain, Some(backend), false).await?;
+    track_request_from_info(raw_url, info, YtDlpSite::YouTube)
+}
+
 fn cookies_file() -> Result<Option<PathBuf>, YtDlpError> {
     let Some(path) = env::var_os("WOTOHA_YTDLP_COOKIES_FILE").map(PathBuf::from) else {
         return Ok(None);
@@ -2494,6 +2595,25 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rejection_refresh_passes_skip_the_configured_client() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let result = run_youtube_passes(None, {
+            let calls = Arc::clone(&calls);
+            move |pass| {
+                calls.lock().unwrap().push(pass.clone());
+                async move { Ok(info(Some("https://media.example.invalid/video"))) }
+            }
+        })
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![YoutubeExtractionPass::DefaultClients]
+        );
+    }
+
     #[test]
     fn every_youtube_pass_has_valid_cli_and_python_worker_arguments() {
         let passes = [
@@ -2723,6 +2843,7 @@ mod tests {
         let pool = Arc::new(PythonWorkerPool {
             workers: vec![Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None))],
             next_worker: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
         });
         let first = pool.lock_available_worker().await;
         let second = pool.lock_available_worker().await;
@@ -2738,6 +2859,35 @@ mod tests {
         assert!(timeout(Duration::from_millis(10), receiver).await.is_err());
         drop(first);
         waiting.await.unwrap();
+    }
+
+    #[test]
+    fn python_worker_generation_reuses_current_and_replaces_old_sessions() {
+        assert!(python_worker_session_is_current(12, 12));
+        assert!(!python_worker_session_is_current(11, 12));
+    }
+
+    #[tokio::test]
+    async fn busy_python_worker_finishes_before_old_generation_is_replaced() {
+        let generation = AtomicU64::new(4);
+        let slot = Arc::new(Mutex::new(Some(4_u64)));
+        let busy = Arc::clone(&slot).lock_owned().await;
+
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(*busy, Some(4));
+        assert!(!python_worker_session_is_current(
+            busy.expect("fake worker generation"),
+            generation.load(Ordering::Acquire)
+        ));
+
+        drop(busy);
+        let mut next_lease = slot.lock().await;
+        if next_lease.is_some_and(|worker_generation| {
+            !python_worker_session_is_current(worker_generation, generation.load(Ordering::Acquire))
+        }) {
+            *next_lease = Some(generation.load(Ordering::Acquire));
+        }
+        assert_eq!(*next_lease, Some(5));
     }
 
     #[test]

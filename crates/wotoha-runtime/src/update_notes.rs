@@ -18,7 +18,11 @@ const MAX_SEND_FAILURES_PER_START: u8 = 2;
 
 const V0_7_1_SUMMARY: &str = "**音葉 v0.7.1 にアップデートしました**\n・手持ちの音声・動画ファイルを再生できるようになりました（`/play` に添付、またはメッセージを右クリック →「アプリ」→「音葉で再生」）\n・操作パネルは 1 枚だけになりました。曲を追加してもパネルは増えません\n・バグや細かい使い勝手を修正しました";
 const V0_7_2_SUMMARY: &str = "**音葉 v0.7.2 にアップデートしました**\n・再生が終わると、流した曲の一覧ページを開けるようになりました\n・ニコニコ動画と Twitch を再生できるようになりました\n・曲が途中で止まったとき、続きから自動で再開するようになりました\n・バグや細かい使い勝手を修正しました";
-const RELEASE_SUMMARIES: &[(&str, &str)] = &[("0.7.1", V0_7_1_SUMMARY), ("0.7.2", V0_7_2_SUMMARY)];
+const RELEASE_SUMMARIES: &[(&str, &str)] = &[
+    ("0.7.1", V0_7_1_SUMMARY),
+    ("0.7.2", V0_7_2_SUMMARY),
+    ("0.7.3", V0_7_2_SUMMARY),
+];
 
 #[derive(Clone)]
 pub(crate) struct UpdateNotes {
@@ -90,9 +94,16 @@ pub(crate) fn update_notice_decision(
     };
     match previous_version {
         None => UpdateNoticeDecision::NoPreviousVersion,
-        Some(previous) if previous == current_version => UpdateNoticeDecision::AlreadyAnnounced,
+        Some(previous) if already_announced_for(previous, current_version) => {
+            UpdateNoticeDecision::AlreadyAnnounced
+        }
         Some(_) => UpdateNoticeDecision::Announce,
     }
+}
+
+fn already_announced_for(previous_version: &str, current_version: &str) -> bool {
+    previous_version == current_version
+        || (current_version == "0.7.3" && previous_version == "0.7.2")
 }
 
 pub(crate) fn should_mention_here(is_administrator: bool, can_mention_everyone: bool) -> bool {
@@ -319,7 +330,13 @@ mod tests {
         for (version, summary) in RELEASE_SUMMARIES {
             assert_eq!(release_version(Some(version)), Some((*version).to_owned()));
             assert!(summary.chars().count() <= MAX_SUMMARY_CHARS);
-            assert!(summary.starts_with(&format!("**音葉 v{version} にアップデートしました**")));
+            if *version == "0.7.3" {
+                assert_eq!(*summary, V0_7_2_SUMMARY);
+            } else {
+                assert!(
+                    summary.starts_with(&format!("**音葉 v{version} にアップデートしました**"))
+                );
+            }
         }
         assert_eq!(
             V0_7_1_SUMMARY,
@@ -331,6 +348,7 @@ mod tests {
             "**音葉 v0.7.2 にアップデートしました**\n・再生が終わると、流した曲の一覧ページを開けるようになりました\n・ニコニコ動画と Twitch を再生できるようになりました\n・曲が途中で止まったとき、続きから自動で再開するようになりました\n・バグや細かい使い勝手を修正しました"
         );
         assert_eq!(summary_for("0.7.2"), Some(V0_7_2_SUMMARY));
+        assert_eq!(summary_for("0.7.3"), Some(V0_7_2_SUMMARY));
         assert_eq!(
             release_version(Some("v0.7.1-review")),
             Some("0.7.1".to_owned())
@@ -354,6 +372,22 @@ mod tests {
         assert_eq!(
             update_notice_decision(Some("0.7.0"), Some("0.8.0")),
             UpdateNoticeDecision::NoSummary
+        );
+        assert_eq!(
+            update_notice_decision(Some(UNKNOWN_PREVIOUS_VERSION), Some("0.7.3")),
+            UpdateNoticeDecision::Announce
+        );
+        assert_eq!(
+            update_notice_decision(Some("0.7.1"), Some("0.7.3")),
+            UpdateNoticeDecision::Announce
+        );
+        assert_eq!(
+            update_notice_decision(Some("0.7.2"), Some("0.7.3")),
+            UpdateNoticeDecision::AlreadyAnnounced
+        );
+        assert_eq!(
+            update_notice_decision(Some("0.7.3"), Some("0.7.3")),
+            UpdateNoticeDecision::AlreadyAnnounced
         );
         assert_eq!(
             update_notice_decision(Some("0.7.0"), None),
@@ -445,6 +479,34 @@ mod tests {
         }
 
         assert!(notes.claim(83).await.is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn v0_7_3_reuses_v0_7_2_notice_only_for_unannounced_guilds() {
+        let path = test_path("v0-7-3");
+        fs::write(
+            &path,
+            br#"{"schema_version":1,"guild_versions":{"91":"unknown","92":"0.7.1","93":"0.7.2","94":"0.7.3"}}"#,
+        )
+        .unwrap();
+        let notes = UpdateNotes::new(path.clone(), Some("0.7.3"));
+        notes.initialize_ready([91, 92, 93, 94]).await;
+
+        for guild_id in [91, 92] {
+            let claim = notes
+                .claim(guild_id)
+                .await
+                .expect("guild needs v0.7.2 notice");
+            assert_eq!(claim.content, V0_7_2_SUMMARY);
+            notes.sent(claim).await;
+            assert!(notes.claim(guild_id).await.is_none());
+        }
+        assert!(notes.claim(93).await.is_none());
+        assert!(notes.claim(94).await.is_none());
+
+        notes.record_new_guild(95).await;
+        assert!(notes.claim(95).await.is_none());
         let _ = fs::remove_file(path);
     }
 

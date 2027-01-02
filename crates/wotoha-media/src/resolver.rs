@@ -303,7 +303,7 @@ impl MediaResolver {
         self.invalidate_cached_playback(request);
         let _permit = self.acquire_probe_slot().await?;
 
-        match self.refresh_with_deadline(request).await {
+        match self.refresh_after_rejection_with_deadline(request).await {
             Ok(refreshed) => {
                 let refreshed = refreshed.with_request_id(request.request_id);
                 match validate_prepared_request(&refreshed) {
@@ -321,12 +321,13 @@ impl MediaResolver {
 
     /// Extract one YouTube canary through the selected yt-dlp backend and verify
     /// that its direct media URL returns bytes using the resolver's normal HTTP client.
+    /// The returned boolean is true when a rejected source required the default-client retry.
     pub async fn check_ytdlp_candidate(
         &self,
         directory: &std::path::Path,
         backend: crate::providers::yt_dlp::YtDlpBackend,
         source_url: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let request =
             crate::providers::yt_dlp::probe_ytdlp_version_dir(source_url, backend, directory)
                 .await
@@ -341,62 +342,47 @@ impl MediaResolver {
                         "extraction".to_owned()
                     }
                 })?;
-        let available_at = request.prepared.available_at_unix();
-        let wait = available_at_wait(available_at);
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-        let (stream_url, headers) = match &request.prepared {
-            PreparedSource::Http {
-                stream_url,
-                headers,
-                ..
-            } => (stream_url.as_ref(), headers.as_ref()),
-            PreparedSource::Hls { .. } => {
-                return Err("extraction".to_owned());
-            }
-        };
-        let mut outbound = self
-            .inner
-            .probe_client
-            .get(stream_url)
-            .header(RANGE, "bytes=0-1023");
-        for header in headers {
-            let name = HeaderName::from_bytes(header.name.as_bytes())
-                .map_err(|_| "extraction".to_owned())?;
-            let value = HeaderValue::from_str(header.value.as_ref())
-                .map_err(|_| "extraction".to_owned())?;
-            outbound = outbound.header(name, value);
-        }
-        let mut response = outbound.send().await.map_err(|error| {
-            if error.is_timeout() {
-                "timeout".to_owned()
-            } else {
-                "extraction".to_owned()
-            }
-        })?;
-        if !response.status().is_success() {
-            return Err(format!("media-status-{}", response.status().as_u16()));
-        }
-        let mut received = 0_usize;
-        while received < 1024 {
-            let chunk = response.chunk().await.map_err(|error| {
-                if error.is_timeout() {
+        self.check_candidate_with_recovery(request, || async {
+            crate::providers::yt_dlp::probe_ytdlp_version_dir_after_rejection(
+                source_url, backend, directory,
+            )
+            .await
+            .map_err(|source| {
+                if matches!(
+                    source,
+                    crate::providers::yt_dlp::YtDlpError::Timeout(_)
+                        | crate::providers::yt_dlp::YtDlpError::Busy(_)
+                ) {
                     "timeout".to_owned()
                 } else {
                     "extraction".to_owned()
                 }
-            })?;
-            let Some(chunk) = chunk else { break };
-            received = received.saturating_add(chunk.len().min(1024 - received));
-            if chunk.is_empty() {
-                break;
+            })
+        })
+        .await
+    }
+
+    async fn check_candidate_with_recovery<F, Fut>(
+        &self,
+        request: TrackRequest,
+        mut refresh: F,
+    ) -> Result<bool, String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<TrackRequest, String>>,
+    {
+        wait_for_canary_available_at(&request).await;
+        match check_candidate_media_request(&self.inner.probe_client, &request).await {
+            Ok(_) => Ok(false),
+            Err(reason) if retryable_media_rejection(&reason) => {
+                let refreshed = refresh().await?;
+                wait_for_canary_available_at(&refreshed).await;
+                check_candidate_media_request(&self.inner.probe_client, &refreshed)
+                    .await
+                    .map(|_| true)
             }
+            Err(reason) => Err(reason),
         }
-        if received != 1024 {
-            return Err("extraction".to_owned());
-        }
-        Ok(())
     }
 
     fn invalidate_cached_playback(&self, request: &TrackRequest) {
@@ -563,6 +549,18 @@ impl MediaResolver {
             .map_err(|_| ResolveError::ProbeTotalTimeout(PROBE_TOTAL_TIMEOUT))?
     }
 
+    async fn refresh_after_rejection_with_deadline(
+        &self,
+        request: &TrackRequest,
+    ) -> Result<TrackRequest, ResolveError> {
+        tokio::time::timeout(
+            PROBE_TOTAL_TIMEOUT,
+            self.refresh_request_after_rejection(request),
+        )
+        .await
+        .map_err(|_| ResolveError::ProbeTotalTimeout(PROBE_TOTAL_TIMEOUT))?
+    }
+
     async fn probe_with_fallback(&self, raw_url: &str) -> Result<TrackRequest, ResolveError> {
         let mut last_error = None;
 
@@ -595,6 +593,23 @@ impl MediaResolver {
             .await
     }
 
+    async fn refresh_request_after_rejection(
+        &self,
+        request: &TrackRequest,
+    ) -> Result<TrackRequest, ResolveError> {
+        let provider = self.provider_for(request.provider_id.as_ref())?;
+        if let Some(refreshed) = provider
+            .refresh_playback_after_rejection(request, &self.inner.probe_client)
+            .await?
+        {
+            return Ok(refreshed);
+        }
+
+        provider
+            .probe(request.requested_url.as_ref(), &self.inner.probe_client)
+            .await
+    }
+
     fn provider_for(&self, provider_id: &str) -> Result<Arc<dyn MediaProvider>, ResolveError> {
         self.inner
             .providers_by_id
@@ -612,6 +627,91 @@ fn available_at_wait(available_at: Option<u64>) -> Duration {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
     Duration::from_secs(available_at.saturating_sub(now).min(15))
+}
+
+async fn wait_for_canary_available_at(request: &TrackRequest) {
+    let wait = available_at_wait(request.prepared.available_at_unix());
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+}
+
+fn canary_range_header(content_length: Option<u64>, range_chunk_size: Option<u64>) -> String {
+    content_length.map_or_else(
+        || "bytes=0-".to_owned(),
+        |length| {
+            let end = length
+                .min(range_chunk_size.unwrap_or(length))
+                .saturating_sub(1);
+            format!("bytes=0-{end}")
+        },
+    )
+}
+
+async fn check_candidate_media_request(
+    client: &Client,
+    request: &TrackRequest,
+) -> Result<usize, String> {
+    let (stream_url, headers, content_length, range_chunk_size) = match &request.prepared {
+        PreparedSource::Http {
+            stream_url,
+            headers,
+            content_length,
+            range_chunk_size,
+            ..
+        } => (
+            stream_url.as_ref(),
+            headers.as_ref(),
+            *content_length,
+            *range_chunk_size,
+        ),
+        PreparedSource::Hls { .. } => return Err("extraction".to_owned()),
+    };
+    let range = canary_range_header(content_length, range_chunk_size);
+    let mut outbound = client.get(stream_url).header(RANGE, range);
+    for header in headers {
+        let name =
+            HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| "extraction".to_owned())?;
+        let value =
+            HeaderValue::from_str(header.value.as_ref()).map_err(|_| "extraction".to_owned())?;
+        outbound = outbound.header(name, value);
+    }
+    let mut response = outbound.send().await.map_err(|error| {
+        if error.is_timeout() {
+            "timeout".to_owned()
+        } else {
+            "extraction".to_owned()
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err(format!("media-status-{}", response.status().as_u16()));
+    }
+    let mut received = 0_usize;
+    while received < 1024 {
+        let chunk = response.chunk().await.map_err(|error| {
+            if error.is_timeout() {
+                "timeout".to_owned()
+            } else {
+                "extraction".to_owned()
+            }
+        })?;
+        let Some(chunk) = chunk else { break };
+        received = received.saturating_add(chunk.len().min(1024 - received));
+        if chunk.is_empty() {
+            break;
+        }
+    }
+    if received < 1024 {
+        return Err("extraction".to_owned());
+    }
+    Ok(received)
+}
+
+fn retryable_media_rejection(reason: &str) -> bool {
+    matches!(
+        reason,
+        "media-status-401" | "media-status-403" | "media-status-410"
+    )
 }
 
 fn is_allowed_probe_redirect(initial_url: &str, target_url: &str) -> bool {
@@ -815,7 +915,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use wotoha_core::TrackMetadata;
+
+    struct FakeProvider {
+        normal_refreshes: Arc<AtomicUsize>,
+        rejection_refreshes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MediaProvider for FakeProvider {
+        fn id(&self) -> &'static str {
+            "youtube"
+        }
+
+        fn supports(&self, raw_url: &str) -> bool {
+            raw_url.contains("youtube.com")
+        }
+
+        async fn probe(
+            &self,
+            _raw_url: &str,
+            _probe_client: &Client,
+        ) -> Result<TrackRequest, ResolveError> {
+            unreachable!("fake resolver tests exercise refreshes only")
+        }
+
+        async fn refresh_playback(
+            &self,
+            request: &TrackRequest,
+            _probe_client: &Client,
+        ) -> Result<Option<TrackRequest>, ResolveError> {
+            self.normal_refreshes.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(request.clone()))
+        }
+
+        async fn refresh_playback_after_rejection(
+            &self,
+            request: &TrackRequest,
+            _probe_client: &Client,
+        ) -> Result<Option<TrackRequest>, ResolveError> {
+            self.rejection_refreshes.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(request.clone()))
+        }
+    }
+
+    fn resolver_with_provider(provider: Arc<dyn MediaProvider>) -> MediaResolver {
+        let providers = vec![provider];
+        let providers_by_id = providers
+            .iter()
+            .map(|provider| (provider.id(), Arc::clone(provider)))
+            .collect();
+        MediaResolver {
+            inner: Arc::new(MediaResolverInner {
+                providers,
+                providers_by_id,
+                probe_client: Client::new(),
+                metadata_cache_ttl: METADATA_CACHE_TTL,
+                metadata_cache: DashMap::new(),
+                prepared_cache: DashMap::new(),
+                url_aliases: DashMap::new(),
+                inflight: DashMap::new(),
+                prepare_inflight: DashMap::new(),
+                maintenance_tick: AtomicU64::new(0),
+                probe_slots: Semaphore::new(MAX_CONCURRENT_PROBES),
+            }),
+        }
+    }
 
     #[test]
     fn probe_redirects_keep_attachment_sources_on_the_discord_attachment_host() {
@@ -859,6 +1025,100 @@ mod tests {
                 Some(Duration::from_secs(213)),
             ),
         )
+    }
+
+    fn canary_request(stream_url: String) -> TrackRequest {
+        TrackRequest::new(
+            "youtube",
+            "youtube:video:canary",
+            "https://www.youtube.com/watch?v=canary",
+            "https://www.youtube.com/watch?v=canary",
+            stream_url.clone(),
+            PreparedSource::http(stream_url, Vec::new(), Some(1_000_000), None),
+            TrackMetadata::new(
+                "canary",
+                "channel",
+                "https://www.youtube.com/watch?v=canary",
+                None,
+                None,
+            ),
+        )
+    }
+
+    async fn spawn_canary_server(
+        request_count: usize,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind local canary server");
+        let address = listener.local_addr().expect("local server address");
+        let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_ranges = Arc::clone(&ranges);
+        let server = tokio::spawn(async move {
+            for _ in 0..request_count {
+                let (mut stream, _) = listener.accept().await.expect("accept canary request");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 2048];
+                loop {
+                    let read = stream
+                        .read(&mut buffer)
+                        .await
+                        .expect("read request headers");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let mut lines = request.lines();
+                let path = lines
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let range = lines
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("range")
+                            .then(|| value.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                recorded_ranges.lock().unwrap().push(range.clone());
+                let restricted = path.starts_with("/restricted");
+                let allowed_small_range = range == "bytes=0-1023";
+                let status = if restricted && !allowed_small_range {
+                    "403 Forbidden"
+                } else {
+                    "206 Partial Content"
+                };
+                let body = if status.starts_with("206") {
+                    vec![b'x'; 4096]
+                } else {
+                    Vec::new()
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response headers");
+                stream
+                    .write_all(&body)
+                    .await
+                    .expect("write response prefix");
+            }
+        });
+        (format!("http://{address}"), ranges, server)
     }
 
     #[test]
@@ -924,6 +1184,108 @@ mod tests {
 
         request.provider_id = "youtube".into();
         assert!(!should_refresh_on_prepare(&request));
+    }
+
+    #[tokio::test]
+    async fn fresh_playback_uses_rejection_refresh_while_expired_prepare_uses_normal_refresh() {
+        let normal_refreshes = Arc::new(AtomicUsize::new(0));
+        let rejection_refreshes = Arc::new(AtomicUsize::new(0));
+        let resolver = resolver_with_provider(Arc::new(FakeProvider {
+            normal_refreshes: Arc::clone(&normal_refreshes),
+            rejection_refreshes: Arc::clone(&rejection_refreshes),
+        }));
+
+        let fresh = sample_request(Some(unix_now_secs().saturating_add(600)));
+        resolver.prepare_playback_fresh(&fresh).await.unwrap();
+        assert_eq!(rejection_refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(normal_refreshes.load(Ordering::Relaxed), 0);
+
+        let mut expired = sample_request(Some(unix_now_secs().saturating_sub(1)));
+        expired.canonical_key = "youtube:video:expired".into();
+        resolver.prepare_playback(&expired).await.unwrap();
+        assert_eq!(normal_refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(rejection_refreshes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn canary_range_matches_the_prepared_source_chunk() {
+        let chunk_size = 11_862_014;
+        assert_eq!(
+            canary_range_header(Some(1_000_000), Some(chunk_size)),
+            "bytes=0-999999"
+        );
+        assert_eq!(
+            canary_range_header(Some(chunk_size + 1), Some(chunk_size)),
+            "bytes=0-11862013"
+        );
+        assert_eq!(canary_range_header(Some(1_000_000), None), "bytes=0-999999");
+        assert_eq!(canary_range_header(None, Some(chunk_size)), "bytes=0-");
+    }
+
+    #[tokio::test]
+    async fn canary_retries_a_rejected_full_range_with_default_clients() {
+        let (base_url, ranges, server) = spawn_canary_server(4).await;
+        let resolver = MediaResolver::new().expect("resolver");
+
+        let small_response = resolver
+            .inner
+            .probe_client
+            .get(format!("{base_url}/restricted"))
+            .header(RANGE, "bytes=0-1023")
+            .send()
+            .await
+            .expect("small range response");
+        assert_eq!(small_response.status().as_u16(), 206);
+        drop(small_response);
+
+        let directly_read = check_candidate_media_request(
+            &resolver.inner.probe_client,
+            &canary_request(format!("{base_url}/open")),
+        )
+        .await
+        .expect("open full-range canary");
+        assert_eq!(directly_read, 1024);
+
+        let recovered = resolver
+            .check_candidate_with_recovery(canary_request(format!("{base_url}/restricted")), || {
+                let refreshed = canary_request(format!("{base_url}/open"));
+                async move { Ok(refreshed) }
+            })
+            .await
+            .expect("recovery check");
+        assert!(recovered);
+        server.await.expect("server task");
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            vec![
+                "bytes=0-1023",
+                "bytes=0-999999",
+                "bytes=0-999999",
+                "bytes=0-999999",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn canary_reports_media_rejection_when_both_sessions_fail() {
+        let (base_url, ranges, server) = spawn_canary_server(2).await;
+        let resolver = MediaResolver::new().expect("resolver");
+        let result = resolver
+            .check_candidate_with_recovery(
+                canary_request(format!("{base_url}/restricted-first")),
+                || {
+                    let refreshed = canary_request(format!("{base_url}/restricted-second"));
+                    async move { Ok(refreshed) }
+                },
+            )
+            .await;
+
+        assert_eq!(result, Err("media-status-403".to_owned()));
+        server.await.expect("server task");
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            vec!["bytes=0-999999", "bytes=0-999999"]
+        );
     }
 
     #[tokio::test]

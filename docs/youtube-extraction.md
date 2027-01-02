@@ -28,7 +28,15 @@ concurrent updater switch cannot change an extraction already in flight.
 The `ytdlp-updater` Compose service checks the selected official channel every
 six hours by default. It verifies the signed SHA2-256SUMS file using the
 bundled yt-dlp public key, checks both the CLI and Python zipapp hashes, and
-runs the Bot's two-backend canary before changing `current`. It retains
+runs the Bot's two-backend canary before changing `current`. Each canary uses
+the prepared source's initial range: `bytes=0-<end>`, where `<end>` is the
+smaller of the known length and range chunk size, minus one; if there is no
+chunk size it uses the full known length, and if length is unknown it uses
+`bytes=0-`. It reads only the first 1024 bytes. A 401,
+403, or 410 response gets one retry using default YouTube clients and a new
+Python worker session; the check waits for a future `available_at` on the new
+source. Successful retries include `recovery=default-clients-new-session` in
+the stable canary output. It retains
 `current` and `previous`; older version directories are cleaned after a
 successful update. The Bot mounts this directory read-only, while only the
 updater can write it.
@@ -121,6 +129,17 @@ opening the source for up to 15 seconds. Skip, disconnect, session replacement,
 and Bot shutdown cancel the wait. Queueing and audio processing never wait on
 this timestamp.
 
+The playback retry refresh runs after any retryable start failure, including
+media HTTP 401, 403, 408, 410, 425, 429, and 5xx responses, as well as failed
+restored starts. It skips the configured client and uses yt-dlp's default
+clients, with the existing full-format retry only under its usual missing-format
+conditions. It also advances the Python worker pool's session generation. Each
+worker is replaced lazily at its next lease, so busy extractions can finish
+before that worker is replaced. Ordinary extraction and expired-source
+refreshes continue to start with the configured client. The playback retry
+waits for the refreshed source's `available_at` before opening it. The updater
+canary's second way remains limited to media 401, 403, and 410 responses.
+
 Cookies are opt-in through `WOTOHA_YTDLP_COOKIES_FILE`. Use only a file the
 operator is authorized to use, with an absolute path and owner-only
 permissions. Cookie contents are not logged. Wotoha does not bypass provider
@@ -172,7 +191,7 @@ classification. NicoNico and Twitch login guidance omits yt-dlp cookie and
 username command-line hints. NicoNico maintenance is classified as temporary;
 Twitch offline channels use a dedicated not-live failure message. Offline
 channels, access restrictions, and other listed permanent errors are not
-retried. Sources are refreshed immediately before playback using their
+retried. Expired sources are refreshed immediately before playback using their
 existing provider identity and canonical keys.
 
 After a retryable playback-source failure, the Bot can request up to three
