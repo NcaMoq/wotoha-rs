@@ -8,7 +8,7 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#53596a" />
+    <meta name="theme-color" content="#1f6d8b" />
     <meta name="description" content="音葉はDiscordで音楽を再生するBotです。" />
     <link rel="icon" type="image/webp" href="/favicon.webp" />
     <title>音葉 | Discord 音楽 Bot</title>
@@ -45,14 +45,15 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
 </html>
 
 <style>
-  @property --marble-a { syntax: "<color>"; inherits: true; initial-value: #36506b; }
-  @property --marble-b { syntax: "<color>"; inherits: true; initial-value: #53596a; }
-  @property --marble-c { syntax: "<color>"; inherits: true; initial-value: #755d64; }
+  /* Marble colors come from the 音葉 icon. */
+  @property --marble-a { syntax: "<color>"; inherits: true; initial-value: #0b6a96; }
+  @property --marble-b { syntax: "<color>"; inherits: true; initial-value: #22707f; }
+  @property --marble-c { syntax: "<color>"; inherits: true; initial-value: #585c8c; }
 
   :global(:root) {
     color-scheme: dark;
     font-family: Inter, "Noto Sans JP", system-ui, -apple-system, sans-serif;
-    background: #53596a;
+    background: #1f6d8b;
     color: #fff;
   }
 
@@ -64,7 +65,7 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
     margin: 0;
     overflow-x: clip;
     overflow-y: auto;
-    background: #53596a;
+    background: #1f6d8b;
   }
 
   :global(body) {
@@ -74,7 +75,7 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
     min-height: 100svh;
     margin: 0;
     overflow: visible;
-    background: #53596a;
+    background: #1f6d8b;
     color: #fff;
   }
 
@@ -130,11 +131,11 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
   .page-intro { margin: clamp(40px, 7vh, 76px) 0 25px; }
   h1 { margin: 0; color: #fff; font-size: clamp(30px, 5vw, 44px); font-weight: 740; line-height: 1.25; letter-spacing: -.035em; }
   .heading-prefix, .heading-suffix { white-space: nowrap; }
-  .lead { max-width: 640px; margin: 12px 0 0; color: rgba(255, 255, 255, .88); font-size: 16px; line-height: 1.65; }
+  .lead { max-width: 640px; margin: 12px 0 0; color: rgba(255, 255, 255, .92); font-size: 16px; line-height: 1.65; }
   .keep-together { white-space: nowrap; }
   .how-to { max-width: 640px; margin-top: 28px; }
   h2 { margin: 0; color: #fff; font-size: 17px; font-weight: 700; }
-  ol { margin: 10px 0 0; padding-left: 1.4em; color: rgba(255, 255, 255, .88); font-size: 16px; line-height: 1.8; }
+  ol { margin: 10px 0 0; padding-left: 1.4em; color: rgba(255, 255, 255, .92); font-size: 16px; line-height: 1.8; }
   code { color: #fff; }
   nav { display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: center; margin-top: 24px; }
   nav a { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
