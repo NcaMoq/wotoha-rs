@@ -28,18 +28,18 @@ export const publicPages = {
   },
   guide: {
     path: "/guide/",
-    title: "【Discord】日本語対応の音楽Bot「音葉」の導入方法と使い方",
-    description: "Discord の音楽Bot「音葉」の入れ方と使い方を、実際の画面つきで紹介します。無料で日本語対応。/play のコマンド、スマホでの使い方、mp3 の流し方、曲の止め方、流れないときの確認まで分かります。",
+    title: "【Discord】音楽Bot「音葉」の入れ方と使い方【スマホ対応】",
+    description: "Discord の音楽Bot の入れ方と使い方を、画面つきで紹介します。無料で日本語対応の「音葉」を例に、スマホでの入れ方、YouTube の曲の流し方、コマンド一覧、止め方、ループ、流れないときの直し方まで分かります。",
     published: "2027-01-02",
     modified: "2027-01-02",
-    crumb: "導入方法と使い方",
+    crumb: "入れ方と使い方",
     article: true,
     images: [
       { src: "/guide/cover-16x9.jpg", width: 1280, height: 720 },
       { src: "/guide/cover-4x3.jpg", width: 1200, height: 900 },
       { src: "/guide/cover-1x1.jpg", width: 1200, height: 1200 },
     ],
-    imageAlt: "Discord 音楽Bot「音葉」の導入方法と使い方",
+    imageAlt: "Discord 音楽Bot「音葉」の入れ方と使い方",
   },
   faq: {
     path: "/faq/",

@@ -6,6 +6,12 @@ import invite1 from "../../assets/guide/invite-1.webp";
 import invite2 from "../../assets/guide/invite-2.webp";
 import invite3 from "../../assets/guide/invite-3.webp";
 import invite4 from "../../assets/guide/invite-4.webp";
+import mobileInvite1 from "../../assets/guide/mobile-invite-1.webp";
+import mobileInvite2 from "../../assets/guide/mobile-invite-2.webp";
+import mobileInvite3 from "../../assets/guide/mobile-invite-3.webp";
+import mobileInvite4 from "../../assets/guide/mobile-invite-4.webp";
+import mobilePanel from "../../assets/guide/mobile-panel.webp";
+import mobilePlay from "../../assets/guide/mobile-play.webp";
 import panel from "../../assets/guide/panel.webp";
 import play from "../../assets/guide/play.webp";
 import Screenshot from "../../components/Screenshot.astro";
@@ -18,22 +24,31 @@ const page = publicPages.guide;
   <style is:inline slot="head">
     h1 { text-wrap: balance; } .nb { white-space: nowrap; }
     .toc { margin-top: 28px; padding: 18px 22px; border: 1px solid var(--line); border-radius: 8px; } .toc b { display: block; margin-bottom: 4px; } .toc li + li { margin-top: 2px; }
+    li figure { margin-left: -1.7em; } li:has(figure) + li { margin-top: 24px; }
     main .invite { margin-top: 32px; }
   </style>
 
-  <h1>【Discord】日本語対応の<span class="nb">音楽Bot「音葉」</span>の導入方法と使い方</h1>
+  <h1>【Discord】<span class="nb">音楽Bot「音葉」の</span><span class="nb">入れ方と使い方</span><span class="nb">【スマホ対応】</span></h1>
   <p class="date"><time datetime={page.modified}>{japaneseDate(page.modified)}</time> 更新</p>
-  <Screenshot src={cover} alt="Discord 音楽Bot「音葉」の導入方法と使い方" first />
-  <p>「音葉」は、日本語で使える Discord（ディスコード）の音楽Bot です。曲の URL を貼るだけで、ボイスチャンネルのみんなと同じ曲を聴けます。この記事では、サーバーへの入れ方から、曲の流し方、便利な機能までを順番に紹介します。</p>
+  <Screenshot src={cover} alt="Discord 音楽Bot「音葉」の入れ方と使い方" first />
+  <p>Discord（ディスコード）の通話で音楽を流すには、音楽Bot をサーバーに入れて、曲の URL を送ります。この記事では、日本語で使える無料の音楽Bot「音葉」を例に、入れ方から曲の流し方、止め方、ループまでを画面つきで紹介します。</p>
+  <p>流れは次の3ステップです。</p>
+  <ol>
+    <li><a href="#install">音葉をサーバーに入れる</a></li>
+    <li>聴きたいボイスチャンネルに入る</li>
+    <li><a href="#play"><b>/play</b> に曲の URL を貼って送る</a></li>
+  </ol>
 
   <nav class="toc" aria-label="目次"><b>目次</b>
     <ol>
       <li><a href="#about">音葉でできること</a></li>
-      <li><a href="#install">音葉の導入方法</a></li>
-      <li><a href="#play">音葉の使い方</a></li>
-      <li><a href="#stop">曲の止め方</a></li>
-      <li><a href="#commands">コマンド一覧</a></li>
+      <li><a href="#install">Discord に音楽Bot「音葉」を入れる方法</a></li>
+      <li><a href="#play">音楽を流す方法</a></li>
       <li><a href="#mobile">スマホでの入れ方と使い方</a></li>
+      <li><a href="#stop">曲の止め方</a></li>
+      <li><a href="#loop">曲をループする方法</a></li>
+      <li><a href="#volume">音量の変え方</a></li>
+      <li><a href="#commands">コマンド一覧</a></li>
       <li><a href="#sites">再生できるサイト</a></li>
       <li><a href="#sound">曲が流れない・聞こえないとき</a></li>
     </ol>
@@ -50,7 +65,7 @@ const page = publicPages.guide;
 
   <p class="invite"><a class="add" href={INVITE_URL} rel="noopener noreferrer">音葉をサーバーに追加する</a></p>
 
-  <h2 id="install">音葉の導入方法</h2>
+  <h2 id="install">Discord に音楽Bot「音葉」を入れる方法</h2>
   <h3>1. 招待リンクを開く</h3>
   <p><a href={INVITE_URL} rel="noopener noreferrer">音葉の招待リンク</a>を開き、「サーバーに追加」を選びます。</p>
   <Screenshot src={invite1} alt="音葉の招待画面。「サーバーに追加」を選ぶ" />
@@ -63,10 +78,10 @@ const page = publicPages.guide;
   <p>「成功！」と出たら、導入は完了です。</p>
   <Screenshot src={invite4} alt="音葉がサーバーに追加されたことを知らせる画面" />
 
-  <h2 id="play">音葉の使い方</h2>
-  <h3>曲を流す</h3>
+  <h2 id="play">音楽を流す方法</h2>
+  <h3>YouTube などの曲を流す</h3>
   <Screenshot src={play} alt="/play に曲の URL を貼ったところ" />
-  <p>聴きたいボイスチャンネルに入り、テキストチャンネルで <b>/play</b> と入力して、曲のページの URL を貼ります。送信すると音葉が通話に入り、曲が流れます。</p>
+  <p>聴きたいボイスチャンネルに入り、テキストチャンネルで <b>/play</b> と入力して、YouTube やニコニコ動画の URL を貼ります。送信すると音葉が通話に入り、曲が流れます。</p>
   <p>再生中にもう一度 <b>/play</b> を使うと、次の曲として並びます。</p>
 
   <h3>操作パネルで操作する</h3>
@@ -90,9 +105,43 @@ const page = publicPages.guide;
   <Screenshot src={history} alt="音葉のセッション履歴のページ" />
   <p>再生が終わると、流した曲の一覧ページを開けます。気に入った曲をあとから探すときに便利です。</p>
 
+  <h2 id="mobile">スマホでの入れ方と使い方</h2>
+  <h3>スマホで音葉を入れる</h3>
+  <ol>
+    <li><a href={INVITE_URL} rel="noopener noreferrer">音葉の招待リンク</a>をタップする</li>
+    <li>「サーバーに追加」を選ぶ
+      <Screenshot src={mobileInvite1} alt="スマホで開いた音葉の招待画面。「サーバーに追加」を選ぶ" />
+    </li>
+    <li>音葉を入れるサーバーを選び、「続行」をタップする
+      <Screenshot src={mobileInvite2} alt="スマホで音葉を追加するサーバーを選ぶ画面" />
+    </li>
+    <li>権限を確かめて、「認証」をタップする
+      <Screenshot src={mobileInvite3} alt="スマホで音葉の権限を確かめる画面" />
+    </li>
+  </ol>
+  <p class="after">「成功！」と出たら、音葉を使えます。</p>
+  <Screenshot src={mobileInvite4} alt="スマホで音葉の追加が終わった画面" />
+  <h3>スマホで YouTube の曲を流す</h3>
+  <ol>
+    <li>YouTube アプリで曲を開き、「共有」からリンクをコピーする</li>
+    <li>Discord アプリで、聴きたいボイスチャンネルに入る</li>
+    <li>テキストチャンネルで <b>/play</b> と入力し、リンクを貼って送る
+      <Screenshot src={mobilePlay} alt="スマホの Discord アプリで /play に YouTube のリンクを貼ったところ" />
+    </li>
+  </ol>
+  <p class="after">曲が流れると、スマホにも操作パネルが出ます。</p>
+  <Screenshot src={mobilePanel} alt="スマホの Discord アプリに出た音葉の操作パネル" />
+  <p>投稿された mp3 や動画を流すときは、メッセージを長押しして「アプリ」→「音葉で再生」を選びます。</p>
+
   <h2 id="stop">曲の止め方</h2>
   <p>次の曲へ進むときは、操作パネルのスキップを押します。最後の曲でスキップすると、再生が終わります。</p>
   <p>音葉を通話から抜けさせるときは、ボイスチャンネルにいる音葉を右クリックして「切断」を選びます。全員が通話を抜けたときは、音葉も自動で抜けます。</p>
+
+  <h2 id="loop">曲をループする方法</h2>
+  <p>操作パネルのループを押すと、流れている曲を繰り返します。もう一度押すと元に戻り、次の曲へ進みます。作業用の BGM を流し続けたいときに便利です。</p>
+
+  <h2 id="volume">音量の変え方</h2>
+  <p>ボイスチャンネルにいる音葉を右クリックし、「ユーザー音量」を動かします。スマホでは、音葉をタップすると音量を変えられます。変わるのは自分に聞こえる音量だけなので、一人ひとりが好きな大きさで聴けます。</p>
 
   <h2 id="commands">コマンド一覧</h2>
   <p>覚えるコマンドは <b>/play</b> だけです。ほかの操作は、ボタンとメニューでできます。</p>
@@ -104,10 +153,6 @@ const page = publicPages.guide;
       <tr><th scope="row">音葉で再生</th><td>投稿されたファイルを流す（メッセージのメニューから選ぶ）</td></tr>
     </tbody>
   </table>
-
-  <h2 id="mobile">スマホでの入れ方と使い方</h2>
-  <p>スマホでも、同じ招待リンクから音葉を入れられます。リンクを開いたら、「サーバーに追加」、サーバーの選択、「認証」の順に進みます。</p>
-  <p>曲の流し方も同じで、<b>/play</b> に URL を貼ります。投稿されたファイルを流すときは、メッセージを長押しして「アプリ」→「音葉で再生」を選びます。</p>
 
   <h2 id="sites">再生できるサイト</h2>
   <table>
@@ -131,7 +176,7 @@ const page = publicPages.guide;
       <tr><th scope="row">「ボイスチャンネルに参加してください」と出る</th><td>先にボイスチャンネルに入り、もう一度 /play を使う</td></tr>
       <tr><th scope="row">「別のボイスチャンネルで再生中です」と出る</th><td>音葉がいるボイスチャンネルに移る</td></tr>
       <tr><th scope="row">「対応している音源URL…」と出る</th><td>URL が<a href="#sites">再生できるサイト</a>のものか確かめる</td></tr>
-      <tr><th scope="row">曲は進むのに聞こえない</th><td>音葉を右クリックして、ユーザー音量を上げる。Discord の音声設定で、出力デバイスも確かめる</td></tr>
+      <tr><th scope="row">曲は進むのに聞こえない</th><td><a href="#volume">音葉の音量</a>を上げる。Discord の音声設定で、出力デバイスも確かめる</td></tr>
     </tbody>
   </table>
   <p class="after">ほかの質問は、<a href="/faq/">音葉の Q&amp;A</a> にまとめています。</p>
