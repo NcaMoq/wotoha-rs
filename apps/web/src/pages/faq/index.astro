@@ -1,0 +1,29 @@
+---
+import ArticlePage from "../../layouts/ArticlePage.astro";
+const privacyUrl = "https://github.com/ncamoq/wotoha-rs/blob/main/PRIVACY.md";
+---
+
+<ArticlePage path="/faq/" title="音葉の Q&A（よくある質問） | Discord 音楽Bot" description="Discord 音楽Bot「音葉」のよくある質問と答えです。料金、音が出ないときの確認、同じ曲の繰り返し、保存する情報についてまとめました。">
+  <h1>音葉の Q&amp;A</h1>
+
+  <details open>
+    <summary>音葉は無料ですか？</summary>
+    <p>無料です。すべての機能を使えます。</p>
+  </details>
+  <details>
+    <summary>音が出ないときは、どうすればいいですか？</summary>
+    <p>まず、音葉と同じボイスチャンネルにいるか確かめてください。次に、Discord で音葉の音量が 0 になっていないかを見ます。再生できない動画のときは、音葉がメッセージで知らせます。</p>
+  </details>
+  <details>
+    <summary>同じ曲を流し続けられますか？</summary>
+    <p>はい。操作パネルの Loop を押すと、同じ曲を繰り返します。</p>
+  </details>
+  <details>
+    <summary>どんな情報を保存しますか？</summary>
+    <p>再生を続けるために、曲やチャンネルの情報を保存します。くわしくは「<a href={privacyUrl} rel="noopener noreferrer">音葉のプライバシー</a>」をご覧ください。</p>
+  </details>
+  <details>
+    <summary>曲の一覧ページは誰でも見られますか？</summary>
+    <p>リンクを知っている人なら見られます。載るのは曲と時間だけです。</p>
+  </details>
+</ArticlePage>

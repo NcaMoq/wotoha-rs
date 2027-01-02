@@ -1,0 +1,18 @@
+---
+// Shared by every public page. Its styles are in styles/landing.css.
+const links = [
+  { href: "/guide/", label: "使い方" },
+  { href: "/faq/", label: "Q&A" },
+  { href: "https://github.com/ncamoq/wotoha-rs", label: "GitHub" },
+];
+const { current } = Astro.props;
+---
+
+<header class="site-header">
+  <a class="site-name" href="/" aria-current={current === "/" ? "page" : undefined}>音葉</a>
+  <nav aria-label="メニュー">
+    {links.map(({ href, label }) => (
+      <a href={href} rel={href.startsWith("https:") ? "noopener noreferrer" : undefined} aria-current={current === href ? "page" : undefined}>{label}</a>
+    ))}
+  </nav>
+</header>

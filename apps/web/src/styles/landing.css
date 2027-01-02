@@ -1,0 +1,24 @@
+@font-face {
+  font-family: "Noto Sans JP Intro";
+  src: url("__INTRO_FONT_URL__") format("woff2");
+  font-weight: 400 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root { scrollbar-gutter: stable; --header: 76px; --ink: #fff; --line: #343b41; --blue: #16b5eb; color-scheme: dark; background: #17191c; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--ink); font: 400 17px/1.85 "Noto Sans JP Intro", "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif; line-break: strict; overflow-wrap: anywhere; word-break: auto-phrase; -webkit-text-size-adjust: 100%; }
+p, h1, h2, ol { margin: 0; padding: 0; }
+img { display: block; height: auto; }
+a { color: inherit; text-underline-offset: .25em; text-decoration-thickness: 1px; }
+a:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; border-radius: 4px; }
+.add { display: inline-block; padding: 14px 26px; border-radius: 999px; background: var(--blue); color: #08222e; font-weight: 700; line-height: 1.6; text-decoration: none; }
+.add:hover { background: #62d3f7; }
+.add:focus-visible { border-radius: 999px; }
+.site-header { display: flex; align-items: center; justify-content: space-between; height: var(--header); padding: 0 clamp(20px, 3vw, 48px); line-height: 1.5; }
+.site-header a { font-weight: 700; text-decoration: none; }
+.site-header a:hover { text-decoration: underline; }
+.site-name { font-size: 22px; }
+.site-header nav { display: flex; gap: clamp(14px, 2.4vw, 30px); font-size: clamp(14px, 1vw + 10px, 16px); }
+@media (max-width: 374px) { .site-name { font-size: 19px; } .site-header nav { gap: 11px; font-size: 13px; } }
