@@ -6,7 +6,7 @@
   font-display: swap;
 }
 
-:root { --header: 76px; --ink: #fff; --line: #343b41; --blue: #16b5eb; color-scheme: dark; background: #17191c; }
+:root { scrollbar-gutter: stable; --header: 76px; --ink: #fff; --line: #343b41; --blue: #16b5eb; color-scheme: dark; background: #17191c; }
 * { box-sizing: border-box; }
 body { margin: 0; color: var(--ink); font: 400 17px/1.85 "Noto Sans JP Intro", "Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif; line-break: strict; overflow-wrap: anywhere; word-break: auto-phrase; -webkit-text-size-adjust: 100%; }
 p, h1, h2, ol { margin: 0; padding: 0; }
