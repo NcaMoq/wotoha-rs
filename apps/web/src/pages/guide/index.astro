@@ -1,43 +1,20 @@
 ---
+import cover from "../../assets/guide/cover.webp";
+import contextMenu from "../../assets/guide/context-menu.webp";
+import history from "../../assets/guide/history.webp";
+import invite1 from "../../assets/guide/invite-1.webp";
+import invite2 from "../../assets/guide/invite-2.webp";
+import invite3 from "../../assets/guide/invite-3.webp";
+import invite4 from "../../assets/guide/invite-4.webp";
+import panel from "../../assets/guide/panel.webp";
+import play from "../../assets/guide/play.webp";
+import Screenshot from "../../components/Screenshot.astro";
 import ArticlePage from "../../layouts/ArticlePage.astro";
-const inviteUrl = "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
-const site = "https://wotoha.ncamoq.com";
-const url = site + "/guide/";
-const published = "2027-01-02T00:00:00+09:00";
-// Change this together with the visible date and the lastmod in public/sitemap.xml.
-const modified = "2027-01-02T00:00:00+09:00";
-const title = "【Discord】日本語対応の音楽Bot「音葉」の導入方法と使い方";
-const description = "Discord の音楽Bot「音葉」の入れ方と使い方を、実際の画面つきで紹介します。無料で日本語対応。/play のコマンド、スマホでの使い方、mp3 の流し方、曲の止め方、流れないときの確認まで分かります。";
-const organization = { "@type": "Organization", name: "音葉", url: site + "/", logo: site + "/wotoha-icon-512.png" };
-const structuredData = JSON.stringify({
-  "@context": "https://schema.org",
-  "@graph": [
-    {
-      "@type": "Article",
-      headline: title,
-      description,
-      inLanguage: "ja",
-      mainEntityOfPage: url,
-      image: ["16x9", "4x3", "1x1"].map((ratio) => site + "/guide/cover-" + ratio + ".jpg"),
-      datePublished: published,
-      dateModified: modified,
-      author: organization,
-      publisher: organization,
-      about: { "@type": "SoftwareApplication", name: "音葉", applicationCategory: "MultimediaApplication", operatingSystem: "Discord", url: site + "/" },
-    },
-    {
-      "@type": "BreadcrumbList",
-      itemListElement: [
-        { "@type": "ListItem", position: 1, name: "音葉", item: site + "/" },
-        { "@type": "ListItem", position: 2, name: "導入方法と使い方", item: url },
-      ],
-    },
-  ],
-}).replace(/</gu, "\u003c");
+import { INVITE_URL, japaneseDate, publicPages } from "../../lib/public-pages";
+const page = publicPages.guide;
 ---
 
-<ArticlePage path="/guide/" title={title} description={description} image="/guide/cover-16x9.jpg">
-  <script is:inline slot="head" type="application/ld+json" set:html={structuredData}></script>
+<ArticlePage page={page}>
   <style is:inline slot="head">
     h1 { text-wrap: balance; } .nb { white-space: nowrap; }
     .toc { margin-top: 28px; padding: 18px 22px; border: 1px solid var(--line); border-radius: 8px; } .toc b { display: block; margin-bottom: 4px; } .toc li + li { margin-top: 2px; }
@@ -45,8 +22,8 @@ const structuredData = JSON.stringify({
   </style>
 
   <h1>【Discord】日本語対応の<span class="nb">音楽Bot「音葉」</span>の導入方法と使い方</h1>
-  <p class="date"><time datetime="2027-01-02">2027年1月2日</time> 更新</p>
-  <figure><img class="shot" src="/guide/cover.webp" alt="Discord 音楽Bot「音葉」の導入方法と使い方" width="1280" height="720" fetchpriority="high" /></figure>
+  <p class="date"><time datetime={page.modified}>{japaneseDate(page.modified)}</time> 更新</p>
+  <Screenshot src={cover} alt="Discord 音楽Bot「音葉」の導入方法と使い方" first />
   <p>「音葉」は、日本語で使える Discord（ディスコード）の音楽Bot です。曲の URL を貼るだけで、ボイスチャンネルのみんなと同じ曲を聴けます。この記事では、サーバーへの入れ方から、曲の流し方、便利な機能までを順番に紹介します。</p>
 
   <nav class="toc" aria-label="目次"><b>目次</b>
@@ -71,29 +48,29 @@ const structuredData = JSON.stringify({
   </ul>
   <p class="after">操作の案内はすべて日本語で、すべての機能を無料で使えます。</p>
 
-  <p class="invite"><a class="add" href={inviteUrl} rel="noopener noreferrer">音葉をサーバーに追加する</a></p>
+  <p class="invite"><a class="add" href={INVITE_URL} rel="noopener noreferrer">音葉をサーバーに追加する</a></p>
 
   <h2 id="install">音葉の導入方法</h2>
   <h3>1. 招待リンクを開く</h3>
-  <p><a href={inviteUrl} rel="noopener noreferrer">音葉の招待リンク</a>を開き、「サーバーに追加」を選びます。</p>
-  <figure><img class="shot" src="/guide/invite-1.webp" alt="音葉の招待画面。「サーバーに追加」を選ぶ" width="1280" height="720" loading="lazy" /></figure>
+  <p><a href={INVITE_URL} rel="noopener noreferrer">音葉の招待リンク</a>を開き、「サーバーに追加」を選びます。</p>
+  <Screenshot src={invite1} alt="音葉の招待画面。「サーバーに追加」を選ぶ" />
   <h3>2. サーバーを選ぶ</h3>
   <p>音葉を入れたいサーバーを選び、「続行」を押します。</p>
-  <figure><img class="shot" src="/guide/invite-2.webp" alt="音葉を追加するサーバーを選ぶ画面" width="1280" height="720" loading="lazy" /></figure>
+  <Screenshot src={invite2} alt="音葉を追加するサーバーを選ぶ画面" />
   <h3>3. 権限を確かめて認証する</h3>
   <p>音葉が使う権限を確かめて、「認証」を押します。</p>
-  <figure><img class="shot" src="/guide/invite-3.webp" alt="音葉の権限を確かめる画面" width="1280" height="720" loading="lazy" /></figure>
+  <Screenshot src={invite3} alt="音葉の権限を確かめる画面" />
   <p>「成功！」と出たら、導入は完了です。</p>
-  <figure><img class="shot" src="/guide/invite-4.webp" alt="音葉がサーバーに追加されたことを知らせる画面" width="1280" height="720" loading="lazy" /></figure>
+  <Screenshot src={invite4} alt="音葉がサーバーに追加されたことを知らせる画面" />
 
   <h2 id="play">音葉の使い方</h2>
   <h3>曲を流す</h3>
-  <figure><img class="shot" src="/guide/play.webp" alt="/play に曲の URL を貼ったところ" width="1280" height="720" loading="lazy" /></figure>
+  <Screenshot src={play} alt="/play に曲の URL を貼ったところ" />
   <p>聴きたいボイスチャンネルに入り、テキストチャンネルで <b>/play</b> と入力して、曲のページの URL を貼ります。送信すると音葉が通話に入り、曲が流れます。</p>
   <p>再生中にもう一度 <b>/play</b> を使うと、次の曲として並びます。</p>
 
   <h3>操作パネルで操作する</h3>
-  <figure><img class="shot" src="/guide/panel.webp" alt="音葉の操作パネル" width="1280" height="720" loading="lazy" /></figure>
+  <Screenshot src={panel} alt="音葉の操作パネル" />
   <p>曲が流れると、チャンネルに操作パネルが出ます。曲名、次の曲、リクエストした人が分かり、ボタンで操作できます。</p>
   <table>
     <thead><tr><th scope="col">ボタン</th><th scope="col">できること</th></tr></thead>
@@ -106,11 +83,11 @@ const structuredData = JSON.stringify({
   </table>
 
   <h3>手持ちの mp3 や動画を流す</h3>
-  <figure><img class="shot" src="/guide/context-menu.webp" alt="メッセージのメニューで「アプリ」から「音葉で再生」を選ぶところ" width="1280" height="720" loading="lazy" /></figure>
+  <Screenshot src={contextMenu} alt="メッセージのメニューで「アプリ」から「音葉で再生」を選ぶところ" />
   <p>ファイルを <b>/play</b> に添付すると流せます。または、右クリックして「アプリ」→「音葉で再生」を選びます。</p>
 
   <h3>流した曲をあとから見る</h3>
-  <figure><img class="shot" src="/guide/history.webp" alt="音葉のセッション履歴のページ" width="1280" height="720" loading="lazy" /></figure>
+  <Screenshot src={history} alt="音葉のセッション履歴のページ" />
   <p>再生が終わると、流した曲の一覧ページを開けます。気に入った曲をあとから探すときに便利です。</p>
 
   <h2 id="stop">曲の止め方</h2>

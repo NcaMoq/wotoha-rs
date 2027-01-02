@@ -1,0 +1,11 @@
+---
+// A 16:9 picture in an article, served at the size it is shown.
+import type { ImageMetadata } from "astro";
+import { Image } from "astro:assets";
+interface Props { src: ImageMetadata; alt: string; first?: boolean }
+const { src, alt, first = false } = Astro.props;
+---
+
+<figure>
+  <Image class="shot" src={src} alt={alt} widths={[360, 540, 720, 1080, 1280]} sizes="(max-width: 768px) calc(100vw - 48px), 720px" quality={82} loading={first ? "eager" : "lazy"} fetchpriority={first ? "high" : undefined} />
+</figure>

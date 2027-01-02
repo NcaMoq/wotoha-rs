@@ -17,6 +17,7 @@ const apiProxy = {
 
 export default defineConfig({
   integrations: [solid()],
+  site: "https://wotoha.ncamoq.com",
   output: "static",
   vite: {
     server: { proxy: apiProxy },
