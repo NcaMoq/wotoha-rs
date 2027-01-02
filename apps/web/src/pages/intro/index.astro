@@ -8,7 +8,7 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#1f6d8b" />
+    <meta name="theme-color" content="#16b5eb" />
     <meta name="description" content="音葉はDiscordで音楽を再生するBotです。" />
     <link rel="icon" type="image/webp" href="/favicon.webp" />
     <title>音葉 | Discord 音楽 Bot</title>
@@ -46,15 +46,15 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
 
 <style>
   /* Marble colors come from the 音葉 icon. */
-  @property --marble-a { syntax: "<color>"; inherits: true; initial-value: #0b6a96; }
-  @property --marble-b { syntax: "<color>"; inherits: true; initial-value: #22707f; }
-  @property --marble-c { syntax: "<color>"; inherits: true; initial-value: #585c8c; }
+  @property --marble-a { syntax: "<color>"; inherits: true; initial-value: #16b5eb; }
+  @property --marble-b { syntax: "<color>"; inherits: true; initial-value: #b4f9ff; }
+  @property --marble-c { syntax: "<color>"; inherits: true; initial-value: #b4f9ff; }
 
   :global(:root) {
-    color-scheme: dark;
+    color-scheme: light;
     font-family: Inter, "Noto Sans JP", system-ui, -apple-system, sans-serif;
-    background: #1f6d8b;
-    color: #fff;
+    background: #7fdcf7;
+    color: #0b2533;
   }
 
   :global(html) {
@@ -65,7 +65,7 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
     margin: 0;
     overflow-x: clip;
     overflow-y: auto;
-    background: #1f6d8b;
+    background: #7fdcf7;
   }
 
   :global(body) {
@@ -75,8 +75,8 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
     min-height: 100svh;
     margin: 0;
     overflow: visible;
-    background: #1f6d8b;
-    color: #fff;
+    background: #7fdcf7;
+    color: #0b2533;
   }
 
   * { box-sizing: border-box; }
@@ -88,7 +88,7 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
     min-height: 100svh;
     overflow-x: clip;
     padding: 20px clamp(16px, 4vw, 54px) 22px;
-    color: #fff;
+    color: #0b2533;
     background: transparent;
   }
 
@@ -124,24 +124,24 @@ const inviteUrl = "https://discord.com/oauth2/authorize?client_id=12384884232080
 
   .intro-content { position: relative; width: min(100%, 1080px); min-width: 0; margin: 0 auto; }
   .page-header { display: flex; min-height: 42px; align-items: center; }
-  .brand { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; gap: 10px; color: #fff; font-size: 16px; font-weight: 760; letter-spacing: .02em; text-decoration: none; }
+  .brand { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; gap: 10px; color: #0b2533; font-size: 16px; font-weight: 760; letter-spacing: .02em; text-decoration: none; }
   .brand:hover, .brand:focus-visible { text-decoration: none; }
-  .brand:focus-visible { outline: 2px solid rgba(255, 255, 255, .9); outline-offset: 4px; border-radius: 3px; }
+  .brand:focus-visible { outline: 2px solid #0b2533; outline-offset: 4px; border-radius: 3px; }
   .brand-icon { display: block; width: 40px; height: 40px; flex: 0 0 auto; border-radius: 10px; object-fit: cover; }
   .page-intro { margin: clamp(40px, 7vh, 76px) 0 25px; }
-  h1 { margin: 0; color: #fff; font-size: clamp(30px, 5vw, 44px); font-weight: 740; line-height: 1.25; letter-spacing: -.035em; }
+  h1 { margin: 0; color: #0b2533; font-size: clamp(30px, 5vw, 44px); font-weight: 740; line-height: 1.25; letter-spacing: -.035em; }
   .heading-prefix, .heading-suffix { white-space: nowrap; }
-  .lead { max-width: 640px; margin: 12px 0 0; color: rgba(255, 255, 255, .92); font-size: 16px; line-height: 1.65; }
+  .lead { max-width: 640px; margin: 12px 0 0; color: #0b2533; font-size: 16px; line-height: 1.65; }
   .keep-together { white-space: nowrap; }
   .how-to { max-width: 640px; margin-top: 28px; }
-  h2 { margin: 0; color: #fff; font-size: 17px; font-weight: 700; }
-  ol { margin: 10px 0 0; padding-left: 1.4em; color: rgba(255, 255, 255, .92); font-size: 16px; line-height: 1.8; }
-  code { color: #fff; }
+  h2 { margin: 0; color: #0b2533; font-size: 17px; font-weight: 700; }
+  ol { margin: 10px 0 0; padding-left: 1.4em; color: #0b2533; font-size: 16px; line-height: 1.8; }
+  code { color: #0b2533; }
   nav { display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: center; margin-top: 24px; }
-  nav a { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
-  nav a:focus-visible { outline: 2px solid rgba(255, 255, 255, .95); outline-offset: 4px; border-radius: 3px; }
-  nav .invite { padding: 12px 18px; border-radius: 10px; background: #fff; color: #19232d; text-decoration: none; font-weight: 700; }
-  nav .invite:hover { background: #f0f2f5; }
+  nav a { color: #0b2533; text-decoration: underline; text-underline-offset: 3px; }
+  nav a:focus-visible { outline: 2px solid #0b2533; outline-offset: 4px; border-radius: 3px; }
+  nav .invite { padding: 12px 18px; border-radius: 10px; background: #0b2533; color: #ffffff; text-decoration: none; font-weight: 700; }
+  nav .invite:hover { background: #143a50; }
 
   @keyframes intro-marble-drift {
     0% { background-position: 0% 0%, 100% 10%, 90% 100%, 50% 50%; transform: translate3d(-10%, -8%, 0) rotate(-9deg) scale(1.16); }
