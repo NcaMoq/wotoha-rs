@@ -1,9 +1,10 @@
 ---
 import ArticlePage from "../../layouts/ArticlePage.astro";
+import { publicPages } from "../../lib/public-pages";
 const privacyUrl = "https://github.com/ncamoq/wotoha-rs/blob/main/PRIVACY.md";
 ---
 
-<ArticlePage path="/faq/" title="音葉の Q&A（よくある質問） | Discord 音楽Bot" description="Discord 音楽Bot「音葉」のよくある質問と答えです。料金、音が出ないときの確認、同じ曲の繰り返し、保存する情報についてまとめました。">
+<ArticlePage page={publicPages.faq}>
   <h1>音葉の Q&amp;A</h1>
 
   <details open>

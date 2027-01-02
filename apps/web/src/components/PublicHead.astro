@@ -1,0 +1,40 @@
+---
+// Head of every public page. Pass `page` from lib/public-pages.ts, or only `title` for a page search engines must skip.
+import introFontUrl from "../assets/fonts/noto-sans-jp-intro.woff2?url";
+import { SITE, structuredData, type PublicPage } from "../lib/public-pages";
+import landingCss from "../styles/landing.css?raw";
+// New characters use the system fallback until added to the chars file and the subset is regenerated.
+// Run: pyftsubset NotoSansJP-wght400-900.ttf --text-file=noto-sans-jp-intro.chars.txt --flavor=woff2 --layout-features='kern,palt,liga,calt,ccmp,locl,mark,mkmk'
+interface Props { page?: PublicPage; title?: string }
+const { page, title = page?.title } = Astro.props;
+const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
+const image = page?.images?.[0] ?? { src: "/wotoha-icon-512.png", width: 512, height: 512 };
+---
+
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{title}</title>
+{page ? (
+  <Fragment>
+    <meta name="description" content={page.description} />
+    <meta name="robots" content="max-image-preview:large, max-snippet:-1" />
+    <link rel="canonical" href={SITE + page.path} />
+    <meta property="og:type" content={page.article ? "article" : "website"} />
+    <meta property="og:locale" content="ja_JP" />
+    <meta property="og:site_name" content="音葉" />
+    <meta property="og:title" content={page.title} />
+    <meta property="og:description" content={page.description} />
+    <meta property="og:url" content={SITE + page.path} />
+    <meta property="og:image" content={SITE + image.src} />
+    <meta property="og:image:width" content={String(image.width)} />
+    <meta property="og:image:height" content={String(image.height)} />
+    <meta property="og:image:alt" content={page.imageAlt ?? "音葉のアイコン"} />
+    <meta name="twitter:card" content={page.images ? "summary_large_image" : "summary"} />
+    <script is:inline type="application/ld+json" set:html={structuredData(page)}></script>
+  </Fragment>
+) : <meta name="robots" content="noindex" />}
+<meta name="theme-color" content="#17191c" />
+<link rel="preload" href={introFontUrl} as="font" type="font/woff2" crossorigin />
+<link rel="icon" type="image/png" sizes="96x96" href="/favicon-96.png" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<style is:inline set:html={landingStyle}></style>

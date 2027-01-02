@@ -405,3 +405,32 @@ test("parked Worker leaves the intro and public history available", {
   });
   assert.equal(upload.status, 401);
 });
+
+test("public pages have one address, cacheable files and a real 404 page", {
+  skip: !process.env.WOTOHA_TEST_PARKED_BASE_URL,
+}, async () => {
+  const parked = process.env.WOTOHA_TEST_PARKED_BASE_URL;
+  const sitemap = await fetch(`${parked}/sitemap.xml`);
+  assert.equal(sitemap.status, 200);
+  const locations = [...(await sitemap.text()).matchAll(/<loc>https:\/\/wotoha\.ncamoq\.com([^<]+)<\/loc>/gu)].map((match) => match[1]);
+  assert.ok(locations.includes("/"));
+  for (const path of locations) {
+    const page = await fetch(`${parked}${path}`, { redirect: "manual" });
+    assert.equal(page.status, 200, `${path} should answer without a redirect`);
+    assert.match(await page.text(), new RegExp(`<link rel="canonical" href="https://wotoha\\.ncamoq\\.com${path}"`, "u"));
+  }
+  for (const path of ["/guide", "/faq"]) {
+    const redirect = await fetch(`${parked}${path}`, { redirect: "manual" });
+    assert.equal(redirect.status, 301, `${path} should redirect permanently`);
+    assert.equal(redirect.headers.get("location"), `${path}/`);
+  }
+  for (const path of ["/no-such-page", "/guide/no-such-page"]) {
+    const missing = await fetch(`${parked}${path}`, { redirect: "manual" });
+    assert.equal(missing.status, 404);
+    assert.match(await missing.text(), /<meta name="robots" content="noindex"/u);
+  }
+  const home = await (await fetch(`${parked}/`)).text();
+  const font = home.match(/\/_astro\/[^"' )]+\.woff2/u)?.[0];
+  assert.ok(font);
+  assert.equal((await fetch(`${parked}${font}`)).headers.get("cache-control"), "public, max-age=31536000, immutable");
+});

@@ -26,6 +26,15 @@ The static output is written to dist and included by the Worker deployment. Prod
 
 The Worker contract is [apps/worker/openapi.json](../worker/openapi.json). Web API client code is in src/lib/music-service.ts and the main dashboard is in src/components/MusicDashboard.tsx.
 
+## Public pages
+
+The home page, the guide and the Q&A page are the pages that search engines list. Their titles, descriptions, dates and share images are in src/lib/public-pages.ts; the head tags, structured data and sitemap.xml are built from that file.
+
+- To add a page, add an entry there and pass it to the ArticlePage layout. Change modified when the visible content changes.
+- Put screenshots in src/assets and show them with the Screenshot component, which creates the smaller sizes. Share images keep a fixed address under public.
+- npm run build also runs scripts/check-public-pages.mjs. It stops the build when a listed page has a missing title, a broken link or image, or a character that is not in the font subset.
+- public/_headers and public/_redirects set the cache times and the permanent redirects to the address with a trailing slash. Unknown addresses get src/pages/404.astro with status 404.
+
 ## Persistence and authentication
 
 Likes are saved through the authenticated Worker API in D1, keyed to the signed-in Discord user. Older browser-local Likes may be migrated when their corresponding playback history can be resolved. Theme preference stays in the browser.
