@@ -93,6 +93,10 @@ require_docker_arg YTDLP_VERSION "$YTDLP_VERSION"
 require_docker_arg DENO_VERSION "$DENO_VERSION"
 require_docker_arg DENO_SHA256 "$DENO_X86_64_LINUX_GNU_SHA256"
 require_docker_env WOTOHA_YTDLP_PYTHON_EXPECTED_VERSION "$PYTHON_YTDLP_MODULE_VERSION"
+grep -Fq 'WOTOHA_YTDLP_IMAGE_VERSION=$YTDLP_VERSION' "$DOCKERFILE" \
+  || fail 'Docker image yt-dlp version is not tied to the CLI build pin'
+grep -Fq 'COPY deploy/yt-dlp-updater.sh deploy/yt-dlp-public.key /app/updater/' "$DOCKERFILE" \
+  || fail 'Docker image does not include the updater and public verification key'
 printf 'ok - Dockerfile ARG and ENV values match the version pins\n'
 
 # The checked-in requirements use one pinned project followed by one or more

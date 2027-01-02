@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::AbortHandle;
 use wotoha_contracts::{GuildKey, NowPlayingSnapshot, UserKey};
 use wotoha_core::{QueuePreview, TrackMetadata, TrackRequestId, ui::*};
+use wotoha_telemetry::HistoryPanelSummary;
 
 use crate::avatar_emoji::{AvatarEmoji, parse_avatar_emoji_name};
 
@@ -34,12 +35,24 @@ pub(crate) struct PlayerPanelEntry {
     pub request_id: Option<TrackRequestId>,
     pub last_payload: String,
     pub generation: u64,
+    pub history_session_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IdlePlayerPanel {
     pub channel_id: ChannelId,
     pub message_id: MessageId,
+    pub session_ended: bool,
+    pub history_session_id: Option<String>,
+    pub render_key: String,
+    pub history_link_rejected: bool,
+}
+
+pub(crate) fn idle_panel_should_delete_on_play(
+    panel: &IdlePlayerPanel,
+    session_ended: bool,
+) -> bool {
+    !panel.session_ended && !session_ended
 }
 
 struct EndFollowupState {
@@ -76,9 +89,14 @@ impl PlayerPanelRegistry {
         self.entries.contains_key(&guild_id)
     }
 
-    #[cfg(test)]
     pub fn idle(&self, guild_id: GuildKey) -> Option<IdlePlayerPanel> {
-        self.idle_entries.get(&guild_id).map(|entry| *entry)
+        self.idle_entries
+            .get(&guild_id)
+            .map(|entry| entry.value().clone())
+    }
+
+    pub fn idle_guild_ids(&self) -> Vec<GuildKey> {
+        self.idle_entries.iter().map(|entry| *entry.key()).collect()
     }
 
     pub fn set_idle(&self, guild_id: GuildKey, panel: IdlePlayerPanel) {
@@ -456,6 +474,69 @@ pub(crate) fn player_panel_edit(components: Vec<CreateComponentV2>) -> EditMessa
 
 pub(crate) fn player_panel_idle_edit() -> EditMessage {
     player_panel_edit(idle_panel_components())
+}
+
+pub(crate) fn player_panel_history_idle_render_key(
+    summary: Option<&HistoryPanelSummary>,
+) -> String {
+    let mut lines = vec!["再生中の曲はありません".to_owned()];
+    if let Some(summary) = summary.filter(|summary| summary.play_count > 0) {
+        lines.push(history_played_text(summary));
+        if let Some(url) = summary
+            .public_url
+            .as_deref()
+            .filter(|url| valid_history_button_url(url))
+        {
+            lines.push(url.to_owned());
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn player_panel_history_idle_edit(summary: Option<&HistoryPanelSummary>) -> EditMessage {
+    let mut components = vec![CreateComponentV2::text_display("再生中の曲はありません")];
+    if let Some(summary) = summary.filter(|summary| summary.play_count > 0) {
+        components.push(CreateComponentV2::text_display(history_played_text(
+            summary,
+        )));
+        if let Some(url) = summary
+            .public_url
+            .as_deref()
+            .filter(|url| valid_history_button_url(url))
+        {
+            components.push(CreateComponentV2::action_row(CreateActionRow::Buttons(
+                vec![CreateButton::new_link(url).label("セッション履歴")],
+            )));
+        }
+    }
+    player_panel_edit(vec![CreateComponentV2::container_with_accent(
+        components, COLOR_INFO,
+    )])
+}
+
+fn history_played_text(summary: &HistoryPanelSummary) -> String {
+    let total = summary.total_played_ms;
+    let count = summary.play_count;
+    if total < 60_000 {
+        return format!("{count}曲を再生しました");
+    }
+    let minutes = total / 60_000;
+    let duration = if minutes < 60 {
+        format!("{minutes}分")
+    } else {
+        let hours = minutes / 60;
+        let remainder = minutes % 60;
+        if remainder == 0 {
+            format!("{hours}時間")
+        } else {
+            format!("{hours}時間{remainder}分")
+        }
+    };
+    format!("{count}曲を{duration}再生しました")
+}
+
+fn valid_history_button_url(value: &str) -> bool {
+    wotoha_telemetry::is_valid_public_history_url(value)
 }
 
 fn artist_duration_text(artist: &str, duration: Option<Duration>) -> String {
@@ -1189,6 +1270,55 @@ mod tests {
         assert!(!serialized.contains("buttons"));
         assert!(!serialized.contains("thumbnail"));
         assert!(!serialized.contains("次に再生"));
+    }
+
+    #[test]
+    fn history_idle_panel_shows_duration_and_only_links_published_history() {
+        let waiting = HistoryPanelSummary {
+            session_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            play_count: 1,
+            total_played_ms: 30_000,
+            public_url: None,
+            session_ended: false,
+        };
+        let waiting_payload =
+            serde_json::to_string(&player_panel_history_idle_edit(Some(&waiting))).unwrap();
+        assert!(waiting_payload.contains("1曲を再生しました"));
+        assert!(!waiting_payload.contains("セッション履歴"));
+
+        let published = HistoryPanelSummary {
+            session_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            play_count: 12,
+            total_played_ms: 7_500_000,
+            public_url: Some("https://wotoha.example/s/AAAAAAAAAAAAAAAAAAAAAA".to_owned()),
+            session_ended: true,
+        };
+        let published_payload =
+            serde_json::to_string(&player_panel_history_idle_edit(Some(&published))).unwrap();
+        assert!(published_payload.contains("12曲を2時間5分再生しました"));
+        assert!(published_payload.contains("セッション履歴"));
+        assert!(published_payload.contains("https://wotoha.example/s/AAAAAAAAAAAAAAAAAAAAAA"));
+        let key_without_upload = player_panel_history_idle_render_key(Some(&waiting));
+        let same_content_after_end = HistoryPanelSummary {
+            session_ended: true,
+            ..waiting.clone()
+        };
+        assert_eq!(
+            key_without_upload,
+            player_panel_history_idle_render_key(Some(&same_content_after_end))
+        );
+        assert_ne!(
+            key_without_upload,
+            player_panel_history_idle_render_key(Some(&published))
+        );
+
+        let invalid = HistoryPanelSummary {
+            public_url: Some("http://public.example/s/AAAAAAAAAAAAAAAAAAAAAA".to_owned()),
+            ..published
+        };
+        let invalid_payload =
+            serde_json::to_string(&player_panel_history_idle_edit(Some(&invalid))).unwrap();
+        assert!(!invalid_payload.contains("セッション履歴"));
     }
 
     #[test]
@@ -1976,6 +2106,7 @@ mod tests {
                         request_id: None,
                         last_payload: String::new(),
                         generation: 0,
+                        history_session_id: None,
                     },
                 );
                 registered.is_some()
@@ -2014,11 +2145,15 @@ mod tests {
         let idle = IdlePlayerPanel {
             channel_id: ChannelId::new(10),
             message_id: MessageId::new(30),
+            session_ended: false,
+            history_session_id: None,
+            render_key: String::new(),
+            history_link_rejected: false,
         };
-        registry.set_idle(guild_id, idle);
+        registry.set_idle(guild_id, idle.clone());
 
         assert!(!registry.contains(guild_id));
-        assert_eq!(registry.idle(guild_id), Some(idle));
+        assert_eq!(registry.idle(guild_id), Some(idle.clone()));
         let _guard = registry.lock(guild_id).await;
         assert!(
             registry
@@ -2030,6 +2165,7 @@ mod tests {
                         request_id: None,
                         last_payload: String::new(),
                         generation: 0,
+                        history_session_id: None,
                     },
                 )
                 .is_some()
@@ -2037,5 +2173,44 @@ mod tests {
         assert_eq!(registry.remove_idle(guild_id), Some(idle));
         assert!(registry.contains(guild_id));
         assert_eq!(registry.idle(guild_id), None);
+    }
+
+    #[test]
+    fn idle_panel_is_kept_only_when_its_history_session_ended() {
+        let active = IdlePlayerPanel {
+            channel_id: ChannelId::new(10),
+            message_id: MessageId::new(30),
+            session_ended: false,
+            history_session_id: None,
+            render_key: String::new(),
+            history_link_rejected: false,
+        };
+        let ended = IdlePlayerPanel {
+            session_ended: true,
+            ..active.clone()
+        };
+        assert!(idle_panel_should_delete_on_play(&active, false));
+        assert!(!idle_panel_should_delete_on_play(&active, true));
+        assert!(!idle_panel_should_delete_on_play(&ended, false));
+    }
+
+    #[tokio::test]
+    async fn lagged_history_refresh_can_enumerate_every_idle_card() {
+        let registry = PlayerPanelRegistry::default();
+        let first = GuildKey::new(74);
+        let second = GuildKey::new(75);
+        let panel = |message_id| IdlePlayerPanel {
+            channel_id: ChannelId::new(10),
+            message_id: MessageId::new(message_id),
+            session_ended: false,
+            history_session_id: None,
+            render_key: String::new(),
+            history_link_rejected: false,
+        };
+        registry.set_idle(first, panel(40));
+        registry.set_idle(second, panel(41));
+        let mut guilds = registry.idle_guild_ids();
+        guilds.sort_by_key(|guild_id| guild_id.get());
+        assert_eq!(guilds, vec![first, second]);
     }
 }

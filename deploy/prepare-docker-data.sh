@@ -36,13 +36,14 @@ install -d -o 10001 -g 10001 -m 0700 \
   "$DATA_DIR/cache" \
   "$DATA_DIR/cache/analysis" \
   "$DATA_DIR/logs" \
-  "$DATA_DIR/tools"
+  "$DATA_DIR/tools" \
+  "$DATA_DIR/tools/ytdlp" \
+  "$DATA_DIR/tools/ytdlp/versions"
 chown -R 10001:10001 "$DATA_DIR"
 find "$DATA_DIR" -type d -exec chmod 0700 {} +
 find "$DATA_DIR" -type f -exec chmod 0600 {} +
-if [[ -f "$DATA_DIR/tools/yt-dlp" ]]; then
-  chmod 0700 "$DATA_DIR/tools/yt-dlp"
-fi
+find "$DATA_DIR/tools/ytdlp/versions" -mindepth 2 -maxdepth 2 -type f -name yt-dlp_linux \
+  -exec chmod 0755 {} +
 
 if command -v setpriv >/dev/null 2>&1; then
   (

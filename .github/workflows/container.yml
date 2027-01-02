@@ -122,6 +122,11 @@ jobs:
             image="${{ env.IMAGE_NAME }}@${PUBLISHED_DIGEST}"
             docker pull "$image"
           fi
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,exec,mode=1777 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/deploy,target=/app/deploy,readonly" \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --entrypoint bash "$image" /app/deploy/tests/yt-dlp-updater.sh
           test "$(docker run --rm --entrypoint id "$image" -u)" = 10001
           docker run --rm \
             --read-only \
@@ -167,7 +172,7 @@ jobs:
             test ! -e /wotoha/reconnect.json
           '
 
-      - name: Test verified managed yt-dlp override and invalid fallback
+      - name: Test managed yt-dlp CLI and Python selection plus read-only Bot tools
         env:
           IMAGE_TAGS: ${{ steps.metadata.outputs.tags }}
           PUBLISHED_DIGEST: ${{ steps.build.outputs.digest }}
@@ -185,13 +190,31 @@ jobs:
             --security-opt=no-new-privileges:true \
             --entrypoint /bin/sh "$image" -c '
               set -eu
-              mkdir -p /wotoha/tools
-              cp /app/tools/yt-dlp-fallback /wotoha/tools/yt-dlp
-              sha256sum /wotoha/tools/yt-dlp > /wotoha/tools/yt-dlp.sha256
+              version=2026.12.22.232701
+              directory="/wotoha/tools/ytdlp/versions/$version"
+              mkdir -p "$directory" /wotoha/tools/ytdlp
+              printf "%s\\n" "#!/bin/sh" "echo $version" > "$directory/yt-dlp_linux"
+              chmod 0755 "$directory/yt-dlp_linux"
+              printf "mock-python-zipapp-$version\\n" > "$directory/yt-dlp"
+              cli_size=$(stat -c %s "$directory/yt-dlp_linux")
+              python_size=$(stat -c %s "$directory/yt-dlp")
+              cli_hash=$(sha256sum "$directory/yt-dlp_linux" | cut -d" " -f1)
+              python_hash=$(sha256sum "$directory/yt-dlp" | cut -d" " -f1)
+              python3 - "$directory/manifest.json" "$version" "$cli_size" "$cli_hash" "$python_size" "$python_hash" <<PY
+          import json, sys
+          path, version, cli_size, cli_hash, python_size, python_hash = sys.argv[1:]
+          manifest = {"schema_version": 1, "repository": "yt-dlp/yt-dlp-nightly-builds", "version": version,
+              "verified_at": "2026-12-27T00:00:00Z", "files": {
+              "yt-dlp_linux": {"size": int(cli_size), "sha256": cli_hash},
+              "yt-dlp": {"size": int(python_size), "sha256": python_hash}}}
+          json.dump(manifest, open(path, "w", encoding="utf-8"), separators=(",", ":"))
+          PY
+              ln -s "versions/$version" /wotoha/tools/ytdlp/current
               exec /app/wotoha-app --self-check
             ' 2>&1)"
           printf '%s\n' "$managed_output"
-          grep -F 'wotoha self-check: yt-dlp path=/wotoha/tools/yt-dlp' <<< "$managed_output"
+          grep -F 'backend=cli path=/wotoha/tools/ytdlp/versions/2026.12.22.232701/yt-dlp_linux version=2026.12.22.232701 origin=managed' <<< "$managed_output"
+          grep -F 'backend=python-worker path=/wotoha/tools/ytdlp/versions/2026.12.22.232701/yt-dlp version=2026.12.22.232701 origin=managed' <<< "$managed_output"
 
           invalid_output="$(docker run --rm \
             --read-only \
@@ -201,14 +224,42 @@ jobs:
             --security-opt=no-new-privileges:true \
             --entrypoint /bin/sh "$image" -c '
               set -eu
-              mkdir -p /wotoha/tools
-              cp /app/tools/yt-dlp-fallback /wotoha/tools/yt-dlp
-              printf "%064d  %s\\n" 0 /wotoha/tools/yt-dlp > /wotoha/tools/yt-dlp.sha256
+              version=2026.12.22.232701
+              directory="/wotoha/tools/ytdlp/versions/$version"
+              mkdir -p "$directory" /wotoha/tools/ytdlp
+              cp /app/tools/yt-dlp-fallback "$directory/yt-dlp_linux"
+              chmod 0755 "$directory/yt-dlp_linux"
+              printf "mock-python-zipapp-$version\\n" > "$directory/yt-dlp"
+              cli_size=$(stat -c %s "$directory/yt-dlp_linux")
+              python_size=$(stat -c %s "$directory/yt-dlp")
+              cli_hash=$(sha256sum "$directory/yt-dlp_linux" | cut -d" " -f1)
+              python3 - "$directory/manifest.json" "$version" "$cli_size" "$cli_hash" "$python_size" <<PY
+          import json, sys
+          path, version, cli_size, cli_hash, python_size = sys.argv[1:]
+          manifest = {"schema_version": 1, "repository": "yt-dlp/yt-dlp-nightly-builds", "version": version,
+              "verified_at": "2026-12-27T00:00:00Z", "files": {
+              "yt-dlp_linux": {"size": int(cli_size), "sha256": cli_hash},
+              "yt-dlp": {"size": int(python_size), "sha256": "0" * 64}}}
+          json.dump(manifest, open(path, "w", encoding="utf-8"), separators=(",", ":"))
+          PY
+              ln -s "versions/$version" /wotoha/tools/ytdlp/current
               exec /app/wotoha-app --self-check
             ' 2>&1)"
           printf '%s\n' "$invalid_output"
-          grep -F 'ignoring invalid managed yt-dlp override' <<< "$invalid_output"
-          grep -F 'wotoha self-check: yt-dlp path=/app/tools/yt-dlp-fallback' <<< "$invalid_output"
+          grep -F 'backend=cli path=/app/tools/yt-dlp-fallback' <<< "$invalid_output"
+          grep -F 'backend=python-worker path=/app/python/bin/python' <<< "$invalid_output"
+
+          readonly_tools="$RUNNER_TEMP/wotoha-readonly-tools"
+          mkdir -p "$readonly_tools"
+          chmod 0777 "$readonly_tools"
+          if docker run --rm \
+            --tmpfs /tmp:rw,exec,mode=1777 \
+            --mount "type=bind,source=$readonly_tools,destination=/wotoha/tools,readonly" \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --entrypoint /bin/sh "$image" -c 'touch /wotoha/tools/write-test 2>/dev/null'; then
+            echo 'Bot tools mount unexpectedly allowed writes' >&2
+            exit 1
+          fi
 
       - name: Reconnect state survives container recreation
         if: github.event_name == 'push'

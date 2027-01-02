@@ -19,10 +19,18 @@ for command in bash grep; do
   command -v "$command" >/dev/null 2>&1 || fail "test prerequisite is missing: $command"
 done
 
-bash -n "$ROOT/deploy/prepare-docker-data.sh" "$CLASSIFY" \
-  "$ROOT/deploy/tests/container-compliance.sh" "$0"
+bash -n "$ROOT/deploy/prepare-docker-data.sh" "$ROOT/deploy/yt-dlp-updater.sh" \
+  "$ROOT/deploy/tests/mock-command.sh" "$ROOT/deploy/tests/yt-dlp-updater.sh" \
+  "$CLASSIFY" "$ROOT/deploy/tests/container-compliance.sh" "$0"
 bash "$ROOT/deploy/tests/neural-model-compliance.sh"
 bash "$ROOT/deploy/tests/container-compliance.sh"
+bash "$ROOT/deploy/tests/yt-dlp-updater.sh"
+
+awk_interval_pattern="awk.*[{][0-9]+(,[0-9]*)?[}]"
+if grep -REn --include='*.sh' "$awk_interval_pattern" "$ROOT/deploy"; then
+  fail 'deploy scripts must not use interval expressions in awk'
+fi
+pass 'deploy scripts avoid awk interval expressions'
 
 for private_path in runtime.env data/ .cleanroom-private/ analysis-lab-runs/ \
   analysis-lab-report.json analysis-lab-fixtures.json; do
@@ -49,35 +57,30 @@ printf 'MEDIA_BYTES: failed to read range response\n' >"$classifier_tmp/media.lo
   || fail 'YouTube media byte fixture was not classified correctly'
 pass 'YouTube compatibility classifications cover challenge, URL, and media failures'
 
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  assert_compose_image() {
-    local scenario="$1" expected="$2" actual
-    shift 2
-    actual="$(env -u WOTOHA_IMAGE_REF -u WOTOHA_IMAGE_TAG "$@" \
-      docker compose --env-file /dev/null -f "$COMPOSE" config --images)" \
-      || fail "Compose configuration is invalid for $scenario"
-    [[ "$actual" == "$expected" ]] \
-      || fail "Compose image for $scenario was '$actual', expected '$expected'"
-  }
-
-  assert_compose_image 'reference only' 'ghcr.io/ncamoq/wotoha-rs@sha256:reference-test' \
-    'WOTOHA_IMAGE_REF=ghcr.io/ncamoq/wotoha-rs@sha256:reference-test'
-  assert_compose_image 'tag only' 'ghcr.io/ncamoq/wotoha-rs:sha-test' \
-    'WOTOHA_IMAGE_TAG=sha-test'
-  assert_compose_image 'both reference and tag' 'ghcr.io/ncamoq/wotoha-rs@sha256:reference-test' \
-    'WOTOHA_IMAGE_REF=ghcr.io/ncamoq/wotoha-rs@sha256:reference-test' \
-    'WOTOHA_IMAGE_TAG=sha-test'
-  assert_compose_image 'neither setting' \
-    'ghcr.io/ncamoq/wotoha-rs:set-WOTOHA_IMAGE_REF-or-WOTOHA_IMAGE_TAG'
-  grep -Fq 'read_only: true' "$COMPOSE" \
-    || fail 'Compose root filesystem is not read-only'
-  grep -Fq 'cap_drop:' "$COMPOSE" \
-    || fail 'Compose does not drop capabilities'
-  grep -Fq 'stop_grace_period: 30s' "$COMPOSE" \
-    || fail 'Compose stop grace period is not explicit'
-  pass 'Compose resolves reference, tag, precedence, and missing-setting images'
-else
-  pass 'Compose runtime validation skipped because Docker is unavailable'
-fi
+[[ "$(grep -Fc 'image: ${WOTOHA_IMAGE_REF:-ghcr.io/ncamoq/wotoha-rs:${WOTOHA_IMAGE_TAG:-set-WOTOHA_IMAGE_REF-or-WOTOHA_IMAGE_TAG}}' "$COMPOSE")" == 2 ]] \
+  || fail 'Bot and updater do not use the same image expression'
+grep -Fq '${WOTOHA_DATA_DIR:-./data}/tools:/wotoha/tools:ro' "$COMPOSE" \
+  || fail 'Bot tools directory is not read-only'
+grep -Fq '${WOTOHA_DATA_DIR:-./data}/tools:/wotoha/tools:rw' "$COMPOSE" \
+  || fail 'Updater tools directory is not writable'
+grep -Fq 'entrypoint: ["/app/updater/yt-dlp-updater.sh"]' "$COMPOSE" \
+  || fail 'Updater entrypoint is missing'
+grep -Fq 'command: ["run"]' "$COMPOSE" || fail 'Updater loop command is missing'
+awk '/^  ytdlp-updater:/ { in_updater = 1; next }
+     in_updater && /^  [[:alnum:]_-]+:/ { exit }
+     in_updater && /^[[:space:]]+env_file:/ { found = 1 }
+     END { exit found }' "$COMPOSE" \
+  || fail 'Updater must not load runtime.env'
+! grep -Eq '^[[:space:]]+depends_on:' "$COMPOSE" \
+  || fail 'Updater must not depend on the Bot service'
+[[ "$(grep -Fc 'size=1g' "$COMPOSE")" == 1 && "$(grep -Fc 'size=512m' "$COMPOSE")" == 1 ]] \
+  || fail 'Bot and updater tmpfs size limits are missing'
+[[ "$(grep -Fc 'no-new-privileges:true' "$COMPOSE")" == 2 \
+  && "$(grep -Fc -- '- ALL' "$COMPOSE")" == 2 ]] || fail 'Both Compose services must be hardened'
+grep -Fq 'WOTOHA_YTDLP_UPDATE_ENABLED:' "$COMPOSE" \
+  && grep -Fq 'WOTOHA_YTDLP_UPDATE_CHANNEL:' "$COMPOSE" \
+  && grep -Fq 'WOTOHA_YTDLP_UPDATE_INTERVAL_SECONDS:' "$COMPOSE" \
+  || fail 'Updater settings are incomplete'
+pass 'Compose isolates and hardens the updater and keeps the Bot tools read-only'
 
 printf 'ok - Docker deployment contract suite\n'

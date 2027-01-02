@@ -12,10 +12,11 @@ The supported production artifact is the lower-case GHCR image
 `ghcr.io/ncamoq/wotoha-rs`, built for `linux/amd64`. The final image contains
 the Wotoha executable, embedded Beat This!/RTen model assets, and pinned
 yt-dlp and Deno runtime executables. It also contains a version- and
-wheel-hash-pinned Python environment for the opt-in yt-dlp API worker. The
-worker is not selected by default; CLI extraction remains the default. The
-image keeps this notice and the project license under `/app/licenses/`;
-`/wotoha` is the only persistent writable application area.
+wheel-hash-pinned Python environment for the opt-in yt-dlp API worker, plus
+the updater script and public signing key. The worker is not selected by
+default; CLI extraction remains the default. The image keeps this notice and
+the project license under `/app/licenses/`; `/wotoha` is the persistent
+application area.
 
 The bundled yt-dlp executable is distributed under the GNU General Public
 License version 3 or later by the upstream
@@ -35,6 +36,20 @@ Python wheel declares Unlicense; Requests declares Apache-2.0, certifi
 MPL-2.0, charset-normalizer MIT, idna BSD-3-Clause, and urllib3 MIT. These
 packages are separate runtime dependencies and are loaded only when an
 administrator explicitly selects the Python worker backend.
+
+Bandcamp extraction always uses the bundled yt-dlp CLI, including when the
+Python worker backend is selected for other sites. Bandcamp requires browser
+impersonation; the image's CLI bundle includes curl_cffi while the Python
+worker environment does not add a curl_cffi dependency.
+
+The Compose updater downloads both official release artifacts, `yt-dlp_linux`
+and the `yt-dlp` Python zipapp, from the configured stable or nightly yt-dlp
+repository. It verifies the upstream detached signature on SHA2-256SUMS with
+the primary key fingerprint recorded in `deploy/yt-dlp-public.key`, then
+checks both artifact hashes before installation. The files remain separate
+upstream programs under yt-dlp's applicable licenses; the updater does not
+modify their contents. The image includes curl, GnuPG, and jq for this
+verified update path.
 
 ## Rust application dependencies
 

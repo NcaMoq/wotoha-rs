@@ -21,9 +21,10 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use wotoha_contracts::{
     ChannelKey, EnqueueOutcome, FrameScheduledTransitionSupport, GuildKey, NowPlayingSnapshot,
-    PlaybackFailureKind, PlaybackId, PlaybackRestartSnapshot, PlaybackService, RuntimeEventSink,
-    RuntimeTrackHandle, TrackStartOptions, TransitionArmResult, UserKey, VoiceActionAccess,
-    VoiceGatewayEvent, VoiceGatewayRuntime, VoicePeerSnapshot, VoiceRuntime, VoiceUpdateDecision,
+    PlaybackFailureKind, PlaybackId, PlaybackNotice, PlaybackRestartSnapshot, PlaybackService,
+    RuntimeEventSink, RuntimeTrackHandle, TrackStartOptions, TransitionArmResult, UserKey,
+    VoiceActionAccess, VoiceGatewayEvent, VoiceGatewayRuntime, VoicePeerSnapshot, VoiceRuntime,
+    VoiceUpdateDecision,
 };
 use wotoha_control::ControlService;
 use wotoha_core::{
@@ -33,12 +34,12 @@ use wotoha_core::{
     debug::{append_debug_log, sanitize_log_message},
     operational_metrics,
 };
-use wotoha_media::{MediaResolver, resolve_ytdlp_path};
+use wotoha_media::{MediaResolver, YtDlpBackend, resolve_ytdlp_toolchain};
 use wotoha_runtime::{
     DiscordGateway, SongbirdRuntime, recommended_cache_settings, reconnect_self_check_read,
-    reconnect_self_check_write, self_check_embedded_models,
+    reconnect_self_check_write, reconnect_sidecar_path, self_check_embedded_models,
 };
-use wotoha_telemetry::TelemetryRecorder;
+use wotoha_telemetry::{SessionHistory, SessionHistoryConfig, TelemetryRecorder};
 use wotoha_voice::PlaybackCoordinator;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -49,7 +50,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if std::env::args().any(|argument| argument == "--version") {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|argument| argument == "--version") {
         println!(
             "wotoha {} (commit {})",
             option_env!("WOTOHA_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
@@ -57,8 +59,28 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         return Ok(());
     }
-    if std::env::args().any(|argument| argument == "--self-check") {
+    if args.iter().any(|argument| argument == "--self-check") {
         return self_check().await;
+    }
+    if args
+        .first()
+        .is_some_and(|argument| argument == "--ytdlp-check")
+    {
+        let Some(directory) = args.get(1) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--ytdlp-check requires a version directory",
+            )
+            .into());
+        };
+        if args.len() != 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--ytdlp-check accepts exactly one version directory",
+            )
+            .into());
+        }
+        return ytdlp_check(PathBuf::from(directory)).await;
     }
     let config = BotConfig::load()?;
     let (writer, _log_guard): (BoxMakeWriter, Option<WorkerGuard>) = if config.logging.file_enabled
@@ -136,6 +158,12 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .unwrap_or_else(|| PathBuf::from("/wotoha"))
         .join("telemetry.sqlite3");
     let telemetry = open_telemetry(config.telemetry_enabled, &telemetry_path);
+    let session_history = SessionHistoryConfig::from_env().map(|settings| {
+        Arc::new(SessionHistory::open(
+            settings,
+            reconnect_sidecar_path("session-history.json"),
+        ))
+    });
     let resolver_warmup = resolver.clone();
     let warmup_task = tokio::spawn(async move {
         append_debug_log("main: media provider warmup starting");
@@ -159,6 +187,10 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.playback.automix_planner_mode,
         config.playback.automix_beatmatch,
     );
+    let playback = match session_history.as_ref() {
+        Some(history) => playback.with_session_history(history.clone()),
+        None => playback,
+    };
     let playback = match telemetry.as_ref() {
         Some(telemetry) => playback.with_telemetry(telemetry.clone()),
         None => playback,
@@ -169,11 +201,12 @@ async fn app_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let player_panel_updates = state_updates.resubscribe();
     let playback = ConfiguredPlayback::new(playback, config.playback.clone());
     let control = ControlService::new(playback);
-    let handler = DiscordGateway::new_with_state_updates(
+    let handler = DiscordGateway::new_with_state_updates_and_history(
         control.clone(),
         playback_runtime,
         mode_nickname_updates,
         player_panel_updates,
+        session_history,
     );
     let shutdown_handler = handler.clone();
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
@@ -330,17 +363,43 @@ async fn self_check() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     std::fs::remove_file(&probe)?;
 
     self_check_embedded_models().map_err(io::Error::other)?;
-    check_tool(
-        "yt-dlp",
-        resolve_ytdlp_path()
-            .map_err(|error| io::Error::other(format!("WOTOHA_YTDLP_PATH resolver: {error}")))?,
-    )
-    .await?;
-    check_tool(
+    let ytdlp = resolve_ytdlp_toolchain()
+        .await
+        .map_err(|error| io::Error::other(format!("yt-dlp resolver: {error}")))?;
+    let cli_version = check_tool("yt-dlp", ytdlp.cli.path.clone()).await?;
+    if ytdlp.cli.version != "unknown" && cli_version != ytdlp.cli.version {
+        return Err(
+            io::Error::other("selected yt-dlp CLI version did not match its manifest").into(),
+        );
+    }
+    println!(
+        "wotoha self-check: backend=cli path={} version={} origin={}",
+        ytdlp.cli.path.display(),
+        cli_version,
+        ytdlp.cli.origin.as_str()
+    );
+    if !ytdlp.python.path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "selected yt-dlp Python package is unavailable",
+        )
+        .into());
+    }
+    println!(
+        "wotoha self-check: backend=python-worker path={} version={} origin={}",
+        ytdlp.python.path.display(),
+        ytdlp.python.version,
+        ytdlp.python.origin.as_str()
+    );
+    let deno_version = check_tool(
         "Deno",
         resolve_tool_path("WOTOHA_DENO_PATH", [PathBuf::from("/app/tools/deno")])?,
     )
     .await?;
+    println!(
+        "wotoha self-check: Deno version={}",
+        deno_version.lines().next().unwrap_or("unknown")
+    );
     println!("wotoha self-check: OK (data={})", data_dir.display());
     Ok(())
 }
@@ -373,7 +432,7 @@ fn resolve_tool_path<const N: usize>(
 async fn check_tool(
     name: &str,
     path: PathBuf,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let output = tokio::process::Command::new(&path)
         .arg("--version")
         .stdin(Stdio::null())
@@ -393,8 +452,67 @@ async fn check_tool(
     if version.trim().is_empty() {
         return Err(io::Error::other(format!("{name} returned no version")).into());
     }
-    println!("wotoha self-check: {name} path={}", path.display());
-    println!("wotoha self-check: {name} {}", version.trim());
+    Ok(version.trim().to_owned())
+}
+
+async fn ytdlp_check(directory: PathBuf) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    const DEFAULT_CANARIES: &str = "https://www.youtube.com/watch?v=H7HmzwI67ec https://www.youtube.com/watch?v=kJQP7kiw5Fk https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+    let configured =
+        std::env::var("WOTOHA_YTDLP_CANARY_URLS").unwrap_or_else(|_| DEFAULT_CANARIES.to_owned());
+    let canaries = configured.split_whitespace().collect::<Vec<_>>();
+    if canaries.is_empty() || canaries.len() > 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WOTOHA_YTDLP_CANARY_URLS must contain between 1 and 32 URLs",
+        )
+        .into());
+    }
+    let resolver = MediaResolver::new()?;
+    let deadline = tokio::time::Instant::now() + CHECK_TIMEOUT;
+    let mut all_backends_pass = true;
+    for (name, backend) in [
+        ("cli", YtDlpBackend::Cli),
+        ("python-worker", YtDlpBackend::PythonWorker),
+    ] {
+        let mut passed = 0_usize;
+        for (index, url) in canaries.iter().enumerate() {
+            let reason = match tokio::time::timeout_at(
+                deadline,
+                resolver.check_ytdlp_candidate(&directory, backend, url),
+            )
+            .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(reason)) => Some(reason),
+                Err(_) => Some("timeout".to_owned()),
+            };
+            let ok = reason.is_none();
+            if let Some(reason) = reason {
+                println!(
+                    "wotoha ytdlp-check: backend={name} canary={} result=fail reason={reason}",
+                    index + 1
+                );
+            } else {
+                println!(
+                    "wotoha ytdlp-check: backend={name} canary={} result=pass",
+                    index + 1
+                );
+            }
+            passed += usize::from(ok);
+        }
+        let backend_passes = passed.saturating_mul(3) >= canaries.len().saturating_mul(2);
+        println!(
+            "wotoha ytdlp-check: backend={name} passed={passed}/{} result={}",
+            canaries.len(),
+            if backend_passes { "pass" } else { "fail" }
+        );
+        all_backends_pass &= backend_passes;
+    }
+    if !all_backends_pass {
+        println!("wotoha ytdlp-check: result=fail");
+        return Err(io::Error::other("yt-dlp candidate failed its canary check").into());
+    }
     Ok(())
 }
 
@@ -772,6 +890,12 @@ where
         self.inner.notify_state_update(guild_id);
     }
 
+    fn subscribe_playback_notices(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PlaybackNotice>> {
+        self.inner.subscribe_playback_notices()
+    }
+
     async fn preflight_source(&self, source_url: &str) -> Result<(), Self::Error> {
         self.inner
             .preflight_source(source_url)
@@ -855,6 +979,10 @@ where
 
     fn has_current_track(&self, guild_id: GuildKey) -> bool {
         self.inner.has_current_track(guild_id)
+    }
+
+    fn current_voice_session_id(&self, guild_id: GuildKey) -> Option<u64> {
+        self.inner.current_voice_session_id(guild_id)
     }
 
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool> {

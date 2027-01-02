@@ -17,6 +17,8 @@ export interface Env {
   WEB_ORIGIN?: string;
   LOCAL_WEB_ORIGINS?: string;
   SESSION_TTL_SECONDS?: string;
+  SESSION_HISTORY_TOKEN?: string;
+  WEB_APP_ENABLED?: string;
 }
 
 export interface ActivitySession {

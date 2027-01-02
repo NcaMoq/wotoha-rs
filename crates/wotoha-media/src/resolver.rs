@@ -10,7 +10,11 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::{DashMap, mapref::entry::Entry};
-use reqwest::{Client, redirect::Policy};
+use reqwest::{
+    Client,
+    header::{HeaderName, HeaderValue, RANGE},
+    redirect::Policy,
+};
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore};
 use wotoha_contracts::{MediaBackend, PlaybackFailureKind};
@@ -315,6 +319,86 @@ impl MediaResolver {
         }
     }
 
+    /// Extract one YouTube canary through the selected yt-dlp backend and verify
+    /// that its direct media URL returns bytes using the resolver's normal HTTP client.
+    pub async fn check_ytdlp_candidate(
+        &self,
+        directory: &std::path::Path,
+        backend: crate::providers::yt_dlp::YtDlpBackend,
+        source_url: &str,
+    ) -> Result<(), String> {
+        let request =
+            crate::providers::yt_dlp::probe_ytdlp_version_dir(source_url, backend, directory)
+                .await
+                .map_err(|source| {
+                    if matches!(
+                        source,
+                        crate::providers::yt_dlp::YtDlpError::Timeout(_)
+                            | crate::providers::yt_dlp::YtDlpError::Busy(_)
+                    ) {
+                        "timeout".to_owned()
+                    } else {
+                        "extraction".to_owned()
+                    }
+                })?;
+        let available_at = request.prepared.available_at_unix();
+        let wait = available_at_wait(available_at);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        let (stream_url, headers) = match &request.prepared {
+            PreparedSource::Http {
+                stream_url,
+                headers,
+                ..
+            } => (stream_url.as_ref(), headers.as_ref()),
+            PreparedSource::Hls { .. } => {
+                return Err("extraction".to_owned());
+            }
+        };
+        let mut outbound = self
+            .inner
+            .probe_client
+            .get(stream_url)
+            .header(RANGE, "bytes=0-1023");
+        for header in headers {
+            let name = HeaderName::from_bytes(header.name.as_bytes())
+                .map_err(|_| "extraction".to_owned())?;
+            let value = HeaderValue::from_str(header.value.as_ref())
+                .map_err(|_| "extraction".to_owned())?;
+            outbound = outbound.header(name, value);
+        }
+        let mut response = outbound.send().await.map_err(|error| {
+            if error.is_timeout() {
+                "timeout".to_owned()
+            } else {
+                "extraction".to_owned()
+            }
+        })?;
+        if !response.status().is_success() {
+            return Err(format!("media-status-{}", response.status().as_u16()));
+        }
+        let mut received = 0_usize;
+        while received < 1024 {
+            let chunk = response.chunk().await.map_err(|error| {
+                if error.is_timeout() {
+                    "timeout".to_owned()
+                } else {
+                    "extraction".to_owned()
+                }
+            })?;
+            let Some(chunk) = chunk else { break };
+            received = received.saturating_add(chunk.len().min(1024 - received));
+            if chunk.is_empty() {
+                break;
+            }
+        }
+        if received != 1024 {
+            return Err("extraction".to_owned());
+        }
+        Ok(())
+    }
+
     fn invalidate_cached_playback(&self, request: &TrackRequest) {
         let canonical_key = request.canonical_key.as_ref();
         self.inner.metadata_cache.remove(canonical_key);
@@ -520,6 +604,16 @@ impl MediaResolver {
     }
 }
 
+fn available_at_wait(available_at: Option<u64>) -> Duration {
+    let Some(available_at) = available_at else {
+        return Duration::ZERO;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    Duration::from_secs(available_at.saturating_sub(now).min(15))
+}
+
 fn is_allowed_probe_redirect(initial_url: &str, target_url: &str) -> bool {
     if is_discord_attachment_url(initial_url) {
         is_discord_attachment_url(target_url)
@@ -542,7 +636,10 @@ fn should_refresh_on_prepare(request: &TrackRequest) -> bool {
 }
 
 fn refresh_after_prepared_cache_expiry(provider_id: &str) -> bool {
-    matches!(provider_id, "soundcloud" | "niconico" | "x")
+    matches!(
+        provider_id,
+        "soundcloud" | "niconico" | "x" | "bandcamp" | "twitch"
+    )
 }
 
 fn prepared_request_is_fresh(cached: &CachedPrepared) -> bool {
@@ -552,7 +649,7 @@ fn prepared_request_is_fresh(cached: &CachedPrepared) -> bool {
 
 fn prepared_cache_ttl(request: &TrackRequest) -> Duration {
     match request.provider_id.as_ref() {
-        "soundcloud" | "niconico" | "x" => TRANSIENT_PREPARED_CACHE_TTL,
+        "soundcloud" | "niconico" | "x" | "bandcamp" | "twitch" => TRANSIENT_PREPARED_CACHE_TTL,
         _ => PREPARED_CACHE_TTL,
     }
 }
@@ -625,7 +722,15 @@ impl MediaBackend for MediaResolver {
 
     fn playback_failure_kind(&self, error: &Self::Error) -> Option<PlaybackFailureKind> {
         match error {
-            ResolveError::YtDlp { source, .. } => source.playback_failure_kind(),
+            ResolveError::YtDlp { provider, source } => {
+                let provider_id = match *provider {
+                    "NicoNico" => "niconico",
+                    "Bandcamp" => "bandcamp",
+                    "Twitch" => "twitch",
+                    _ => "",
+                };
+                source.playback_failure_kind_for_provider(provider_id)
+            }
             ResolveError::AttachmentUnavailable => Some(PlaybackFailureKind::AttachmentUnavailable),
             ResolveError::UnsupportedAttachment => Some(PlaybackFailureKind::UnsupportedAttachment),
             _ => None,
@@ -808,9 +913,14 @@ mod tests {
     #[test]
     fn transient_sources_refresh_when_prepared_cache_expired() {
         let mut request = sample_request(None);
-        request.provider_id = "soundcloud".into();
-
-        assert!(should_refresh_on_prepare(&request));
+        for provider_id in ["soundcloud", "x", "niconico", "bandcamp", "twitch"] {
+            request.provider_id = provider_id.into();
+            assert!(
+                should_refresh_on_prepare(&request),
+                "{provider_id} should refresh immediately before playback"
+            );
+            assert_eq!(prepared_cache_ttl(&request), TRANSIENT_PREPARED_CACHE_TTL);
+        }
 
         request.provider_id = "youtube".into();
         assert!(!should_refresh_on_prepare(&request));

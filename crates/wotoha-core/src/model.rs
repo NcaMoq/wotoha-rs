@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -51,10 +52,31 @@ impl TrackMetadata {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PreparedHeader {
     pub name: Arc<str>,
     pub value: Arc<str>,
+}
+
+impl fmt::Debug for PreparedHeader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sensitive = matches!(
+            self.name.to_ascii_lowercase().as_str(),
+            "cookie" | "set-cookie" | "authorization" | "proxy-authorization"
+        );
+        formatter
+            .debug_struct("PreparedHeader")
+            .field("name", &self.name)
+            .field(
+                "value",
+                if sensitive {
+                    &"[redacted]" as &dyn fmt::Debug
+                } else {
+                    &self.value as &dyn fmt::Debug
+                },
+            )
+            .finish()
+    }
 }
 
 impl PreparedHeader {
@@ -84,11 +106,13 @@ pub enum PreparedSource {
         range_chunk_size: Option<u64>,
         range_mode: PreparedRangeMode,
         expires_at_unix: Option<u64>,
+        available_at_unix: Option<u64>,
     },
     Hls {
         playlist_url: Arc<str>,
         headers: Arc<[PreparedHeader]>,
         expires_at_unix: Option<u64>,
+        available_at_unix: Option<u64>,
     },
 }
 
@@ -134,6 +158,7 @@ impl PreparedSource {
             range_chunk_size,
             range_mode,
             expires_at_unix,
+            available_at_unix: None,
         }
     }
 
@@ -146,6 +171,7 @@ impl PreparedSource {
             playlist_url: playlist_url.into(),
             headers: headers.into(),
             expires_at_unix,
+            available_at_unix: None,
         }
     }
 
@@ -158,6 +184,31 @@ impl PreparedSource {
                 expires_at_unix, ..
             } => *expires_at_unix,
         }
+    }
+
+    pub fn available_at_unix(&self) -> Option<u64> {
+        match self {
+            Self::Http {
+                available_at_unix, ..
+            }
+            | Self::Hls {
+                available_at_unix, ..
+            } => *available_at_unix,
+        }
+    }
+
+    pub fn with_available_at_unix(mut self, available_at_unix: Option<u64>) -> Self {
+        match &mut self {
+            Self::Http {
+                available_at_unix: value,
+                ..
+            }
+            | Self::Hls {
+                available_at_unix: value,
+                ..
+            } => *value = available_at_unix,
+        }
+        self
     }
 }
 
@@ -223,8 +274,16 @@ impl TrackRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::{PreparedSource, TrackMetadata, TrackRequest};
+    use super::{PreparedHeader, PreparedSource, TrackMetadata, TrackRequest};
     use std::time::Duration;
+
+    #[test]
+    fn prepared_header_debug_redacts_cookie_values() {
+        let header = PreparedHeader::new("Cookie", "sid=fixture-secret");
+        let debug = format!("{header:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains("fixture-secret"));
+    }
 
     #[test]
     fn rejects_unbounded_external_duration_metadata() {

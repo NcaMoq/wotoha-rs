@@ -45,17 +45,29 @@ and media connections are outbound.
 ## Data and security
 
 The host data directory is mounted at `/wotoha` and stores Bot data, optional
-telemetry, reconnect state, cache, and optional tool overrides. Keep it across
-image upgrades. The container runs as UID 10001 with a read-only root filesystem,
-dropped capabilities, and no-new-privileges. The Compose service sends logs to
-Docker's `json-file` driver and configures rotation with `max-size: 10m` and
-`max-file: "5"`. The Bot writes logs to stdout/stderr by default.
+telemetry, reconnect state, cache, and the managed yt-dlp versions under
+`tools/ytdlp`. Keep it across image upgrades. The Bot runs as UID 10001 with a
+read-only root filesystem, dropped capabilities, and no-new-privileges. It
+mounts `tools` read-only. The updater uses the same image and digest, mounts
+only `tools` writable, and does not receive `runtime.env` or see the rest of
+the data directory. Both services have bounded `/tmp` storage and rotated
+stdout/stderr logs.
 
 Playback telemetry is off by default. To collect it, set
 `WOTOHA_TELEMETRY_ENABLED=true` in `runtime.env`; the Bot then creates or opens
 `telemetry.sqlite3` and records playback and per-listener data. Valid Cloudflare
 bridge settings also enable syncing those records to the configured Worker D1.
 See [Privacy](../PRIVACY.md) for the data description and limitations.
+
+Public session history is independently off by default. Configure
+`WOTOHA_SESSION_HISTORY_URL` and `WOTOHA_SESSION_HISTORY_TOKEN` in `runtime.env`
+to enable it; use the dedicated Worker `SESSION_HISTORY_TOKEN` (at least 32
+characters). `WOTOHA_SESSION_HISTORY_PUBLIC_URL` is optional and defaults to the
+Worker origin. The Bot writes `session-history.json` next to
+`reconnect.json` and uploads a session when its queue becomes idle. History
+links are public to anyone who has the URL and do not expire. Operators remove
+a public page by deleting its D1 `session_histories` row using the ID in the
+`/s/{id}` URL. See [Privacy](../PRIVACY.md).
 
 ## Update and rollback
 
@@ -73,17 +85,40 @@ docker compose logs --since=5m wotoha
 To roll back, restore the previous digest in `.env` and run the same commands.
 Keep the data directory unchanged.
 
-The image contains pinned yt-dlp and Deno executables. There is no yt-dlp
-updater sidecar in the current Compose configuration. Updating yt-dlp means
-updating its pins, publishing a new image through GitHub Actions, then applying
-that image digest as above. The Bot image is immutable after it starts.
-
-There is no updater sidecar to stop. Stop the Bot service only when stopping
-the Bot itself:
+The updater installs both the CLI and Python zipapp after checking the official
+release signature, both hashes, and a two-backend playback canary. It does not
+restart the Bot. Run an update immediately or inspect the current, previous,
+and held versions with:
 
 ~~~sh
-docker compose stop wotoha
+docker compose run --rm --no-deps ytdlp-updater once
+docker compose run --rm --no-deps ytdlp-updater status
 ~~~
 
-See [YouTube extraction](youtube-extraction.md) for executable selection and
-the yt-dlp update path.
+Roll back to the previous verified version with:
+
+~~~sh
+docker compose run --rm --no-deps ytdlp-updater rollback
+docker compose run --rm --no-deps ytdlp-updater status
+~~~
+
+Rollback holds the rejected version against reinstall. When no previous
+distinct version exists, rollback removes `current`; the Bot then uses the
+image version. Network failures log the asset name, curl exit code, and HTTP
+status without printing the release URL. The updater retries after 15 minutes
+up to three times in a row, then returns to its configured interval. To turn
+off network checks, set `WOTOHA_YTDLP_UPDATE_ENABLED=false`
+in `.env` and recreate or restart the updater service. The other updater
+settings are `WOTOHA_YTDLP_UPDATE_CHANNEL` (`nightly` or `stable`) and
+`WOTOHA_YTDLP_UPDATE_INTERVAL_SECONDS` (default `21600`, minimum `3600`).
+Keep the Bot and updater on the same image digest. A missing updater or invalid
+managed install only means the Bot uses the image version. The Bot can still
+be started independently with `docker compose up -d --no-deps wotoha`.
+
+For each check, release metadata requests use five curl retries and release
+asset downloads use eight. Both retry all errors after one second and retain
+their existing 30-second and 180-second total time limits respectively. The
+updater stops its curl child on SIGTERM and removes the incomplete update.
+
+See [YouTube extraction](youtube-extraction.md) for backend selection, update
+behavior, and canary details.

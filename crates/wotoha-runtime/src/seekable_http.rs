@@ -11,14 +11,19 @@
 use std::{
     collections::VecDeque,
     io::{Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use reqwest::{
     Client, Response, StatusCode,
-    header::{CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE},
+    header::{
+        CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
+    },
 };
 use songbird::input::{AudioStream, AudioStreamError, Compose, Input, core::io::MediaSource};
 use tokio::sync::Notify;
@@ -28,7 +33,8 @@ use crate::stream_error::HttpStreamError;
 
 /// Hides the short gap between two range requests, even for uncompressed audio.
 /// One network read may exceed it, so it is a threshold and not a hard limit.
-const BUFFER_BYTES: usize = 512 * 1024;
+pub(crate) const BUFFER_BYTES: usize = 512 * 1024;
+pub(crate) const STARTUP_BUFFER_BYTES: usize = 16 * 1024;
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 /// Requests allowed beyond two sequential passes over the file. A damaged file
@@ -42,6 +48,8 @@ pub(crate) struct SeekableHttpRequest {
     headers: HeaderMap,
     range_chunk_size: u64,
     cancellation: Option<CancellationToken>,
+    query_param_total_length: Option<u64>,
+    startup_buffer_limit: Option<Arc<AtomicUsize>>,
 }
 
 struct OpenRange {
@@ -108,7 +116,33 @@ impl SeekableHttpRequest {
             headers,
             range_chunk_size: range_chunk_size.max(1),
             cancellation,
+            query_param_total_length: None,
+            startup_buffer_limit: None,
         }
+    }
+
+    pub(crate) fn new_query_param(
+        client: Client,
+        url: String,
+        headers: HeaderMap,
+        total_length: u64,
+        range_chunk_size: u64,
+        cancellation: Option<CancellationToken>,
+    ) -> Self {
+        Self {
+            client,
+            url,
+            headers,
+            range_chunk_size: range_chunk_size.max(1),
+            cancellation,
+            query_param_total_length: Some(total_length),
+            startup_buffer_limit: None,
+        }
+    }
+
+    pub(crate) fn with_startup_buffer_limit(mut self, limit: Arc<AtomicUsize>) -> Self {
+        self.startup_buffer_limit = Some(limit);
+        self
     }
 
     async fn open_range(
@@ -116,20 +150,71 @@ impl SeekableHttpRequest {
         offset: u64,
         expected: Option<(u64, Option<&HeaderValue>)>,
     ) -> Result<OpenRange, RangeError> {
-        let last = offset.saturating_add(self.range_chunk_size - 1);
+        if self.query_param_total_length == Some(0) {
+            return Err(RangeError::Mismatch("query range has an empty file"));
+        }
+        let query_param_total_length = self.query_param_total_length;
+        let last = offset
+            .saturating_add(self.range_chunk_size - 1)
+            .min(query_param_total_length.map_or(u64::MAX, |length| length.saturating_sub(1)));
+        if offset > last {
+            return Err(RangeError::Mismatch(
+                "range starts outside the known file length",
+            ));
+        }
+        let query_url = query_param_total_length
+            .map(|_| query_range_url(&self.url, offset, last))
+            .transpose()?;
         let mut request = self
             .client
-            .get(&self.url)
-            .headers(self.headers.clone())
-            .header(RANGE, format!("bytes={offset}-{last}"));
-        if let Some((_, Some(validator))) = expected {
-            request = request.header(IF_RANGE, validator);
+            .get(query_url.as_deref().unwrap_or(&self.url))
+            .headers(self.headers.clone());
+        if query_param_total_length.is_none() {
+            request = request.header(RANGE, format!("bytes={offset}-{last}"));
+            if let Some((_, Some(validator))) = expected {
+                request = request.header(IF_RANGE, validator);
+            }
         }
         // `reqwest::Error` prints the URL, which can contain a signature.
         let response = request
             .send()
             .await
             .map_err(|error| RangeError::Transport(error.without_url()))?;
+        if let Some(total_length) = query_param_total_length {
+            if response.status() != StatusCode::OK {
+                return Err(if response.status().is_success() {
+                    RangeError::Mismatch("query range returned an unexpected status")
+                } else {
+                    RangeError::Status(response.status())
+                });
+            }
+            if expected.is_some_and(|(expected_length, _)| expected_length != total_length) {
+                return Err(RangeError::Mismatch("file length changed during playback"));
+            }
+            if response.headers().contains_key(CONTENT_RANGE) {
+                return Err(RangeError::Mismatch(
+                    "query range unexpectedly included Content-Range",
+                ));
+            }
+            let requested_length = last - offset + 1;
+            if response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                != Some(requested_length)
+            {
+                return Err(RangeError::Mismatch(
+                    "query range returned a different body length",
+                ));
+            }
+            return Ok(OpenRange {
+                response,
+                end: last + 1,
+                total_length,
+                validator: None,
+            });
+        }
         if response.status() == StatusCode::OK {
             return Err(RangeError::Mismatch(
                 "server ignored the range request or the file changed",
@@ -182,6 +267,13 @@ impl SeekableHttpRequest {
             request: self.clone(),
         })
     }
+}
+
+fn query_range_url(url: &str, offset: u64, last: u64) -> Result<String, RangeError> {
+    let mut url = url::Url::parse(url).map_err(|_| RangeError::Mismatch("invalid request URL"))?;
+    url.query_pairs_mut()
+        .append_pair("range", &format!("{offset}-{last}"));
+    Ok(url.to_string())
 }
 
 /// Returns the start, exclusive end, and total length of a satisfied range.
@@ -307,6 +399,7 @@ struct Buffer {
 #[derive(Default)]
 struct Shared {
     buffer: Mutex<Buffer>,
+    buffer_limit: Arc<AtomicUsize>,
     /// Wakes the decoder thread.
     readable: Condvar,
     /// Wakes the network task when the buffer has room.
@@ -351,7 +444,9 @@ async fn fill_buffer(shared: Arc<Shared>, mut reader: RangeReader) {
                 generation = buffer.generation;
                 reader.seek_to(buffer.seek_position);
             }
-            !buffer.end_reached && buffer.error.is_none() && buffer.data.len() < BUFFER_BYTES
+            !buffer.end_reached
+                && buffer.error.is_none()
+                && buffer.data.len() < shared.buffer_limit.load(Ordering::Acquire)
         };
         if !has_room {
             tokio::select! {
@@ -387,8 +482,11 @@ struct SeekableHttpSource {
 }
 
 impl SeekableHttpSource {
-    fn spawn(reader: RangeReader) -> Self {
-        let shared = Arc::new(Shared::default());
+    fn spawn(reader: RangeReader, buffer_limit: Option<Arc<AtomicUsize>>) -> Self {
+        let shared = Arc::new(Shared {
+            buffer_limit: buffer_limit.unwrap_or_else(|| Arc::new(AtomicUsize::new(BUFFER_BYTES))),
+            ..Shared::default()
+        });
         let total_length = reader.total_length;
         tokio::spawn(fill_buffer(shared.clone(), reader));
         Self {
@@ -415,6 +513,16 @@ impl Read for SeekableHttpSource {
             }
             if let Some(error) = &buffer.error {
                 // Kept in place: every later read must fail as well.
+                // Keep a typed status: retry classification depends on it.
+                if let Some(status) = error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<HttpStreamError>())
+                {
+                    return Err(IoError::new(
+                        error.kind(),
+                        HttpStreamError::new(status.status()),
+                    ));
+                }
                 return Err(IoError::new(error.kind(), error.to_string()));
             }
             if buffer.end_reached {
@@ -493,7 +601,10 @@ impl Compose for SeekableHttpRequest {
     ) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
         let reader = self.open().await?;
         Ok(AudioStream {
-            input: Box::new(SeekableHttpSource::spawn(reader)) as Box<dyn MediaSource>,
+            input: Box::new(SeekableHttpSource::spawn(
+                reader,
+                self.startup_buffer_limit.clone(),
+            )) as Box<dyn MediaSource>,
         })
     }
 
@@ -514,16 +625,19 @@ mod tests {
         io::{ErrorKind, Read, Seek, SeekFrom, Write},
         net::TcpListener,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
 
     use reqwest::{Client, header::HeaderMap};
-    use songbird::input::{
-        AudioStreamError, Input, LiveInput,
-        codecs::{get_codec_registry, get_probe},
+    use songbird::{
+        Songbird,
+        input::{
+            AudioStreamError, Input, LiveInput,
+            codecs::{get_codec_registry, get_probe},
+        },
     };
     use symphonia::core::{
         audio::SampleBuffer,
@@ -532,11 +646,18 @@ mod tests {
         units::Time,
     };
     use tokio_util::sync::CancellationToken;
+    use wotoha_contracts::{TrackStartOptions, VoiceRuntime};
 
     use super::{
-        MAX_CONSECUTIVE_FAILURES, SeekableHttpRequest, SeekableHttpSource, parse_content_range,
+        MAX_CONSECUTIVE_FAILURES, STARTUP_BUFFER_BYTES, SeekableHttpRequest, SeekableHttpSource,
+        parse_content_range,
     };
     use crate::stream_error::HttpStreamError;
+    use crate::tempo_stretch::build_seeked_input_with_equalizer;
+    use crate::{
+        songbird::{SongbirdRuntime, prepare_track_input},
+        transition_dsp::EqualizerControl,
+    };
 
     #[derive(Default)]
     struct ServerOptions {
@@ -546,6 +667,13 @@ mod tests {
         status: Option<u16>,
         /// Reports a different entity tag, as if the file had been replaced.
         replaced: AtomicBool,
+        query_ranges: bool,
+        query_length_mismatch: bool,
+        query_received_header_range: AtomicBool,
+        query_saw_saved_offset: AtomicBool,
+        fail_nonzero_ranges: AtomicBool,
+        delay_nonzero_range: Duration,
+        range_starts: Mutex<Vec<usize>>,
     }
 
     struct Server {
@@ -593,6 +721,53 @@ mod tests {
                         "HTTP/1.1 {status} Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     )
                     .into_bytes()
+                } else if settings.query_ranges {
+                    let target = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap();
+                    let query_range = target
+                        .split_once('?')
+                        .map(|(_, query)| query)
+                        .and_then(|query| {
+                            query
+                                .split('&')
+                                .find_map(|pair| pair.strip_prefix("range="))
+                        })
+                        .unwrap();
+                    settings
+                        .query_received_header_range
+                        .store(header("range: bytes=").is_some(), Ordering::SeqCst);
+                    let (start, last) = query_range.split_once('-').unwrap();
+                    let start = start.parse::<usize>().unwrap();
+                    settings.range_starts.lock().unwrap().push(start);
+                    if start > 0 && settings.fail_nonzero_ranges.load(Ordering::SeqCst) {
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_vec()
+                    } else {
+                        if start > 0 && !settings.delay_nonzero_range.is_zero() {
+                            std::thread::sleep(settings.delay_nonzero_range);
+                        }
+                        let end = (last.parse::<usize>().unwrap() + 1).min(body.len());
+                        if start == 900_000 {
+                            settings
+                                .query_saw_saved_offset
+                                .store(true, Ordering::SeqCst);
+                        }
+                        let selected = &body[start..end];
+                        let content_length = if settings.query_length_mismatch {
+                            selected.len().saturating_add(1)
+                        } else {
+                            selected.len()
+                        };
+                        let mut response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {content_length}\r\nconnection: close\r\n\r\n"
+                    )
+                    .into_bytes();
+                        response.extend_from_slice(selected);
+                        response
+                    }
                 } else if settings.ignore_ranges || !current {
                     let mut response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -605,27 +780,36 @@ mod tests {
                     let range = header("range: bytes=").unwrap();
                     let (start, last) = range.split_once('-').unwrap();
                     let start = start.parse::<usize>().unwrap();
-                    let end = (last.parse::<usize>().unwrap() + 1).min(body.len());
-                    let mut response = format!(
+                    settings.range_starts.lock().unwrap().push(start);
+                    if start > 0 && settings.fail_nonzero_ranges.load(Ordering::SeqCst) {
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_vec()
+                    } else {
+                        if start > 0 && !settings.delay_nonzero_range.is_zero() {
+                            std::thread::sleep(settings.delay_nonzero_range);
+                        }
+                        let end = (last.parse::<usize>().unwrap() + 1).min(body.len());
+                        let mut response = format!(
                         "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\ncontent-range: bytes {start}-{}/{}\r\netag: {tag}\r\nconnection: close\r\n\r\n",
                         end - start,
                         end - 1,
                         body.len()
                     )
                     .into_bytes();
-                    let broken = settings
-                        .broken_responses
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                            left.checked_sub(1)
-                        })
-                        .is_ok();
-                    let sent = if broken {
-                        (end - start) / 2
-                    } else {
-                        end - start
-                    };
-                    response.extend_from_slice(&body[start..start + sent]);
-                    response
+                        let broken = settings
+                            .broken_responses
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                                left.checked_sub(1)
+                            })
+                            .is_ok();
+                        let sent = if broken {
+                            (end - start) / 2
+                        } else {
+                            end - start
+                        };
+                        response.extend_from_slice(&body[start..start + sent]);
+                        response
+                    }
                 };
                 let _ = connection.write_all(&response);
             }
@@ -647,6 +831,17 @@ mod tests {
         )
     }
 
+    fn query_request(server: &Server, total_length: u64, chunk: u64) -> SeekableHttpRequest {
+        SeekableHttpRequest::new_query_param(
+            Client::new(),
+            server.url.clone(),
+            HeaderMap::new(),
+            total_length,
+            chunk,
+            None,
+        )
+    }
+
     const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
 
     #[test]
@@ -658,7 +853,7 @@ mod tests {
     }
 
     async fn open(server: &Server, chunk: u64) -> SeekableHttpSource {
-        SeekableHttpSource::spawn(request(server, chunk).open().await.unwrap())
+        SeekableHttpSource::spawn(request(server, chunk).open().await.unwrap(), None)
     }
 
     /// Decoders read from blocking threads, so the tests do the same.
@@ -667,6 +862,243 @@ mod tests {
             .await
             .expect("the source must not block forever")
             .unwrap()
+    }
+
+    async fn parsed_restored_input(
+        server: &Server,
+        total_length: usize,
+        query_ranges: bool,
+        cancellation: CancellationToken,
+        buffer_limit: Arc<AtomicUsize>,
+    ) -> Input {
+        let request = if query_ranges {
+            SeekableHttpRequest::new_query_param(
+                Client::new(),
+                server.url.clone(),
+                HeaderMap::new(),
+                total_length as u64,
+                16 * 1024,
+                Some(cancellation),
+            )
+        } else {
+            SeekableHttpRequest::new(
+                Client::new(),
+                server.url.clone(),
+                HeaderMap::new(),
+                16 * 1024,
+                Some(cancellation),
+            )
+        }
+        .with_startup_buffer_limit(buffer_limit);
+        Input::from(request)
+            .make_playable_async(get_codec_registry(), get_probe())
+            .await
+            .expect("fixture input should parse before the restored seek")
+    }
+
+    async fn decode_samples(input: Input) -> (Vec<f32>, usize, u32) {
+        let Input::Live(LiveInput::Parsed(parsed), _) = input
+            .make_playable_async(get_codec_registry(), get_probe())
+            .await
+            .expect("fixture input should decode")
+        else {
+            panic!("decoded fixture should be parsed");
+        };
+        blocking(move || {
+            let mut samples = Vec::new();
+            let mut channels = 0;
+            let mut sample_rate = 0;
+            let mut parsed = parsed;
+            loop {
+                let packet = match parsed.format.next_packet() {
+                    Ok(packet) => packet,
+                    Err(DecodeError::IoError(error))
+                        if error.kind() == ErrorKind::UnexpectedEof =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("fixture decode failed: {error}"),
+                };
+                if packet.track_id() != parsed.track_id {
+                    continue;
+                }
+                let decoded = match parsed.decoder.decode(&packet) {
+                    Ok(decoded) => decoded,
+                    Err(DecodeError::DecodeError(_)) => continue,
+                    Err(error) => panic!("fixture packet decode failed: {error}"),
+                };
+                channels = decoded.spec().channels.count();
+                sample_rate = decoded.spec().rate;
+                let mut buffer =
+                    SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+                buffer.copy_interleaved_ref(decoded);
+                samples.extend_from_slice(buffer.samples());
+            }
+            (samples, channels, sample_rate)
+        })
+        .await
+    }
+
+    async fn assert_restored_seek_uses_late_ranges(
+        name: &str,
+        body: &'static [u8],
+        duration: Duration,
+        start: Duration,
+        query_ranges: bool,
+    ) {
+        let server = serve(
+            body,
+            ServerOptions {
+                query_ranges,
+                ..ServerOptions::default()
+            },
+        );
+        let cancellation = CancellationToken::new();
+        let buffer_limit = Arc::new(AtomicUsize::new(STARTUP_BUFFER_BYTES));
+        let input = parsed_restored_input(
+            &server,
+            body.len(),
+            query_ranges,
+            cancellation.clone(),
+            buffer_limit.clone(),
+        )
+        .await;
+        // Opening the file also reads its index and its last 64 KB.
+        let requests_while_opening = server.options.range_starts.lock().unwrap().len();
+        let restored = build_seeked_input_with_equalizer(
+            input,
+            start,
+            None,
+            cancellation,
+            buffer_limit,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        let (actual, channels, sample_rate) = decode_samples(restored).await;
+        let (reference, reference_channels, reference_rate) =
+            decode_samples(Input::from(body.to_vec())).await;
+        assert_eq!(sample_rate, reference_rate, "{name}");
+        // The restored path may turn mono into stereo, so compare one channel.
+        let actual = actual.into_iter().step_by(channels).collect::<Vec<_>>();
+        let reference = reference
+            .into_iter()
+            .step_by(reference_channels)
+            .collect::<Vec<_>>();
+        let channels = 1;
+        let first_frame = (start.as_secs_f64() * f64::from(sample_rate)).round() as usize;
+        let sample_start = first_frame * channels;
+        let compare_samples = (channels * 256).min(actual.len());
+        let reference = &reference[sample_start..sample_start + compare_samples];
+        let max_difference = actual[..compare_samples]
+            .iter()
+            .zip(reference)
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_difference < 0.12,
+            "{name}: max sample difference {max_difference}, actual={:?}, reference={:?}",
+            &actual[..compare_samples.min(12)],
+            &reference[..compare_samples.min(12)]
+        );
+
+        let estimated_target_offset =
+            (body.len() as f64 * start.as_secs_f64() / duration.as_secs_f64()) as usize;
+        let header_region_end = 32 * 1024;
+        let target_region_start = estimated_target_offset.saturating_sub(32 * 1024);
+        let target_region_end = estimated_target_offset
+            .saturating_add(32 * 1024)
+            .min(body.len());
+        let range_starts = server.options.range_starts.lock().unwrap();
+        assert!(
+            range_starts[requests_while_opening..]
+                .iter()
+                .all(|offset| { *offset <= header_region_end || *offset >= target_region_start }),
+            "{name}: a range started between the header and target regions: {range_starts:?}"
+        );
+        assert!(
+            range_starts[requests_while_opening..]
+                .iter()
+                .any(|offset| { *offset >= target_region_start && *offset <= target_region_end }),
+            "{name}: no range started near the saved position: {range_starts:?}"
+        );
+        assert!(
+            server.requests.load(Ordering::SeqCst) <= 16,
+            "{name}: too many requests were needed to seek: {}",
+            server.requests.load(Ordering::SeqCst)
+        );
+    }
+
+    async fn assert_memory_restored_samples(name: &str, body: &'static [u8], start: Duration) {
+        let cancellation = CancellationToken::new();
+        let buffer_limit = Arc::new(AtomicUsize::new(STARTUP_BUFFER_BYTES));
+        let parsed = Input::from(body.to_vec())
+            .make_playable_async(get_codec_registry(), get_probe())
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let restored = build_seeked_input_with_equalizer(
+            parsed,
+            start,
+            None,
+            cancellation,
+            buffer_limit,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        let (actual, channels, sample_rate) = decode_samples(restored).await;
+        let (reference, reference_channels, reference_rate) =
+            decode_samples(Input::from(body.to_vec())).await;
+        assert_eq!(sample_rate, reference_rate, "{name}");
+        let sample_start = (start.as_secs_f64() * f64::from(sample_rate)).round() as isize;
+        let compare_frames = (actual.len() / channels).min(256);
+        let mut best_offset = 0_isize;
+        let mut best_rms = f64::INFINITY;
+        for offset in -2_000_isize..=2_000 {
+            let shifted_start = sample_start + offset;
+            if shifted_start < 0
+                || (shifted_start as usize + compare_frames) * reference_channels > reference.len()
+            {
+                continue;
+            }
+            let mut square_error = 0.0;
+            for frame in 0..compare_frames {
+                for channel in 0..channels {
+                    let actual = actual[frame * channels + channel];
+                    let expected_channel = channel.min(reference_channels - 1);
+                    let expected = reference
+                        [(shifted_start as usize + frame) * reference_channels + expected_channel];
+                    square_error += f64::from((actual - expected).powi(2));
+                }
+            }
+            let rms = square_error / (compare_frames * channels) as f64;
+            if rms < best_rms {
+                best_rms = rms;
+                best_offset = offset;
+            }
+        }
+        let aligned_start = (sample_start + best_offset) as usize * reference_channels;
+        let mut max_difference = 0.0_f32;
+        for frame in 0..compare_frames {
+            for channel in 0..channels {
+                let expected_channel = channel.min(reference_channels - 1);
+                let difference = (actual[frame * channels + channel]
+                    - reference
+                        [(sample_start as usize + frame) * reference_channels + expected_channel])
+                    .abs();
+                max_difference = max_difference.max(difference);
+            }
+        }
+        assert!(
+            max_difference < 0.12,
+            "{name}: max sample difference={max_difference}, best offset={best_offset} frames rms={best_rms}, actual={:?}, reference={:?}, aligned reference={:?}",
+            &actual[..(compare_frames * channels).min(12)],
+            &reference[sample_start as usize * reference_channels
+                ..sample_start as usize * reference_channels
+                    + (compare_frames * reference_channels).min(12)],
+            &reference
+                [aligned_start..aligned_start + (compare_frames * reference_channels).min(12)]
+        );
     }
 
     #[tokio::test]
@@ -705,6 +1137,247 @@ mod tests {
             assert_eq!(source.read(&mut four).unwrap(), 0);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn query_param_source_reads_from_a_saved_offset_without_a_range_header() {
+        let body = (0..1_000_000)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let body: &'static [u8] = Box::leak(body.into_boxed_slice());
+        let server = serve(
+            body,
+            ServerOptions {
+                query_ranges: true,
+                ..ServerOptions::default()
+            },
+        );
+        let reader = query_request(&server, body.len() as u64, 4_096)
+            .open()
+            .await
+            .unwrap();
+        let mut source = SeekableHttpSource::spawn(reader, None);
+        blocking(move || {
+            let start = 900_000_u64;
+            assert_eq!(source.seek(SeekFrom::Start(start)).unwrap(), start);
+            let mut first_audio_bytes = [0; 4];
+            source.read_exact(&mut first_audio_bytes).unwrap();
+            assert_eq!(
+                first_audio_bytes,
+                [
+                    (start % 251) as u8,
+                    ((start + 1) % 251) as u8,
+                    ((start + 2) % 251) as u8,
+                    ((start + 3) % 251) as u8,
+                ]
+            );
+        })
+        .await;
+        assert!(
+            !server
+                .options
+                .query_received_header_range
+                .load(Ordering::SeqCst)
+        );
+        assert!(server.options.query_saw_saved_offset.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn query_param_source_rejects_a_response_with_the_wrong_chunk_length() {
+        let server = serve(
+            LETTERS,
+            ServerOptions {
+                query_ranges: true,
+                query_length_mismatch: true,
+                ..ServerOptions::default()
+            },
+        );
+        assert!(
+            query_request(&server, LETTERS.len() as u64, 5)
+                .open()
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_container_seek_reads_from_late_webm_m4a_and_mp3_offsets() {
+        assert_restored_seek_uses_late_ranges(
+            "WebM/Opus",
+            include_bytes!("../fixtures/attachments/restore-seek.webm"),
+            Duration::from_secs(30),
+            Duration::from_secs(27),
+            true,
+        )
+        .await;
+        assert_restored_seek_uses_late_ranges(
+            "M4A/AAC",
+            include_bytes!("../fixtures/attachments/restore-seek.m4a"),
+            Duration::from_secs(30),
+            Duration::from_secs(27),
+            true,
+        )
+        .await;
+        assert_restored_seek_uses_late_ranges(
+            "MP3 upload",
+            include_bytes!("../fixtures/attachments/restore-upload.mp3"),
+            Duration::from_millis(8_040),
+            Duration::from_millis(7_200),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restored_container_seek_first_samples_match_the_reference() {
+        assert_memory_restored_samples(
+            "WebM/Opus",
+            include_bytes!("../fixtures/attachments/restore-seek.webm"),
+            Duration::from_secs(27),
+        )
+        .await;
+        assert_memory_restored_samples(
+            "M4A/AAC",
+            include_bytes!("../fixtures/attachments/restore-seek.m4a"),
+            Duration::from_secs(27),
+        )
+        .await;
+        assert_memory_restored_samples(
+            "MP3 upload",
+            include_bytes!("../fixtures/attachments/restore-upload.mp3"),
+            Duration::from_millis(7_200),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restored_container_seek_timeout_cancels_the_source() {
+        let body = include_bytes!("../fixtures/attachments/restore-seek.m4a");
+        let server = serve(
+            body,
+            ServerOptions {
+                query_ranges: true,
+                delay_nonzero_range: Duration::from_millis(250),
+                ..ServerOptions::default()
+            },
+        );
+        let cancellation = CancellationToken::new();
+        let buffer_limit = Arc::new(AtomicUsize::new(STARTUP_BUFFER_BYTES));
+        let input = parsed_restored_input(
+            &server,
+            body.len(),
+            true,
+            cancellation.clone(),
+            buffer_limit.clone(),
+        )
+        .await;
+
+        let error = match build_seeked_input_with_equalizer(
+            input,
+            Duration::from_secs(27),
+            None,
+            cancellation.clone(),
+            buffer_limit,
+            Duration::from_millis(50),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a delayed late range must time out before startup"),
+        };
+
+        assert!(error.message.contains("exceeded its deadline"));
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn restored_source_open_length_mismatch_is_a_redacted_restore_error() {
+        let body = include_bytes!("../fixtures/attachments/restore-seek.m4a");
+        let server = serve(
+            body,
+            ServerOptions {
+                query_ranges: true,
+                query_length_mismatch: true,
+                ..ServerOptions::default()
+            },
+        );
+        let cancellation = CancellationToken::new();
+        let buffer_limit = Arc::new(AtomicUsize::new(STARTUP_BUFFER_BYTES));
+        let request = SeekableHttpRequest::new_query_param(
+            Client::new(),
+            server.url.clone(),
+            HeaderMap::new(),
+            body.len() as u64,
+            16 * 1024,
+            Some(cancellation.clone()),
+        )
+        .with_startup_buffer_limit(buffer_limit.clone());
+
+        let result = prepare_track_input(
+            Input::Lazy(Box::new(request)),
+            TrackStartOptions {
+                source_start: Duration::from_secs(27),
+                seek_container_before_playback: true,
+                ..TrackStartOptions::default()
+            },
+            Some(cancellation),
+            Some(buffer_limit),
+            EqualizerControl::new(false, None),
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("a mismatched query-range length must fail while opening"),
+        };
+        let runtime = SongbirdRuntime::new(Songbird::serenity()).unwrap();
+
+        assert!(runtime.is_restored_source_start_error(&error));
+        assert!(!error.to_string().contains(&server.url));
+        assert!(!error.to_string().contains("hm=secret"));
+    }
+
+    #[tokio::test]
+    async fn restored_container_seek_error_returns_before_audio_start() {
+        let body = include_bytes!("../fixtures/attachments/restore-seek.m4a");
+        let server = serve(
+            body,
+            ServerOptions {
+                query_ranges: true,
+                fail_nonzero_ranges: AtomicBool::new(false),
+                ..ServerOptions::default()
+            },
+        );
+        let cancellation = CancellationToken::new();
+        let buffer_limit = Arc::new(AtomicUsize::new(STARTUP_BUFFER_BYTES));
+        let input = parsed_restored_input(
+            &server,
+            body.len(),
+            true,
+            cancellation.clone(),
+            buffer_limit.clone(),
+        )
+        .await;
+        server
+            .options
+            .fail_nonzero_ranges
+            .store(true, Ordering::SeqCst);
+
+        let error = match build_seeked_input_with_equalizer(
+            input,
+            Duration::from_secs(27),
+            None,
+            cancellation.clone(),
+            buffer_limit,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a rejected late range must fail before startup"),
+        };
+
+        assert_eq!(error.http_status, Some(416));
+        assert!(cancellation.is_cancelled());
     }
 
     #[tokio::test]
@@ -813,7 +1486,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let mut request = request(&server, 5);
         request.cancellation = Some(cancellation.clone());
-        let mut source = SeekableHttpSource::spawn(request.open().await.unwrap());
+        let mut source = SeekableHttpSource::spawn(request.open().await.unwrap(), None);
         cancellation.cancel();
         blocking(move || {
             for _ in 0..2 {

@@ -1,12 +1,13 @@
 use std::{
     collections::VecDeque,
     error::Error,
+    io::ErrorKind,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 use wotoha_core::{
     QueuePreview, TrackMetadata, TrackRequest, TrackRequestId,
@@ -95,6 +96,24 @@ pub enum TrackEndReason {
     Stopped,
 }
 
+/// What the live media source reported when Songbird finished consuming it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrackEndSourceOutcome {
+    Complete,
+    Failed(ErrorKind),
+    Incomplete,
+    Unknown,
+}
+
+impl TrackEndSourceOutcome {
+    pub const fn error_kind(self) -> Option<ErrorKind> {
+        match self {
+            Self::Failed(kind) => Some(kind),
+            Self::Complete | Self::Incomplete | Self::Unknown => None,
+        }
+    }
+}
+
 /// A coarse, secret-safe category for user-facing playback failures.
 ///
 /// Providers and runtimes keep their detailed diagnostics private; the
@@ -102,6 +121,7 @@ pub enum TrackEndReason {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaybackFailureKind {
     TemporarySource,
+    NotLive,
     AgeVerificationRequired,
     AuthenticationRequired,
     AccessRestricted,
@@ -122,6 +142,8 @@ pub enum PlaybackRuntimeEvent {
         session_id: u64,
         playback_id: PlaybackId,
         reason: TrackEndReason,
+        position: Option<Duration>,
+        source_outcome: TrackEndSourceOutcome,
     },
     TransitionDue {
         guild_id: GuildKey,
@@ -165,6 +187,8 @@ pub enum PlaybackRuntimeEvent {
         session_id: u64,
         playback_id: PlaybackId,
         message: Arc<str>,
+        position: Option<Duration>,
+        source_outcome: TrackEndSourceOutcome,
     },
     VoiceDisconnected {
         guild_id: GuildKey,
@@ -552,6 +576,8 @@ pub struct TrackStartOptions {
     pub prefetch_after: Option<Duration>,
     pub transition_after: Option<Duration>,
     pub source_start: Duration,
+    /// Seek a restored source's container before audio is handed to Songbird.
+    pub seek_container_before_playback: bool,
     pub tempo_envelope: Option<TempoEnvelope>,
     pub equalizer_enabled: bool,
     pub equalizer_transition: Option<EqTransition>,
@@ -564,6 +590,7 @@ impl Default for TrackStartOptions {
             prefetch_after: None,
             transition_after: None,
             source_start: Duration::ZERO,
+            seek_container_before_playback: false,
             tempo_envelope: None,
             equalizer_enabled: false,
             equalizer_transition: None,
@@ -603,6 +630,12 @@ pub trait VoiceRuntime: Clone + Send + Sync + 'static {
     /// obtaining a fresh provider source.  The playback layer enforces the
     /// one-refresh limit; runtimes must not perform retries themselves.
     fn is_retryable_playback_error(&self, _error: &Self::Error) -> bool {
+        false
+    }
+
+    /// Returns true when a restored source failed before its first audio was
+    /// handed to Songbird and should be retried from the beginning.
+    fn is_restored_source_start_error(&self, _error: &Self::Error) -> bool {
         false
     }
 
@@ -719,6 +752,11 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
     /// Publish an initial or refreshed state snapshot to best-effort listeners.
     fn notify_state_update(&self, _guild_id: GuildKey) {}
 
+    /// Bounded best-effort notices for failures that could not be resumed.
+    fn subscribe_playback_notices(&self) -> Option<PlaybackNoticeReceiver> {
+        None
+    }
+
     /// Check a source without joining voice or enqueueing it. Lightweight
     /// implementations may keep the default when they have no media resolver.
     async fn preflight_source(&self, _source_url: &str) -> Result<(), Self::Error> {
@@ -776,6 +814,10 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
         None
     }
     fn has_current_track(&self, guild_id: GuildKey) -> bool;
+    /// Current in-memory voice session identity, if one exists.
+    fn current_voice_session_id(&self, _guild_id: GuildKey) -> Option<u64> {
+        None
+    }
     async fn toggle_shuffle(&self, guild_id: GuildKey) -> Option<bool>;
     async fn toggle_shuffle_for_request(
         &self,
@@ -855,6 +897,16 @@ pub trait PlaybackService: Clone + Send + Sync + 'static {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlaybackNotice {
+    pub guild_id: GuildKey,
+    pub title: Arc<str>,
+    pub next_track_follows: bool,
+    pub looping: bool,
+}
+
+pub type PlaybackNoticeReceiver = broadcast::Receiver<PlaybackNotice>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,6 +956,8 @@ mod tests {
             session_id: 1,
             playback_id: PlaybackId::new(1),
             reason: TrackEndReason::Completed,
+            position: None,
+            source_outcome: TrackEndSourceOutcome::Unknown,
         };
         assert!(sink.send(critical.clone()).is_ok());
         for _ in 0..RUNTIME_EVENT_INGRESS_CAPACITY {

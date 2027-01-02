@@ -19,6 +19,7 @@ import {
   verifyCsrf,
 } from "./security";
 import { GuildRoom } from "./durable-room";
+import { renderSessionHistoryPage, sessionHistoryNotFound, type SessionHistoryPayload } from "./session-history-page";
 
 export { GuildRoom };
 
@@ -48,6 +49,9 @@ const ACTIVITY_ARTWORK_CONTENT_TYPES = new Set([
   "image/png",
   "image/webp",
 ]);
+const HISTORY_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
+const HISTORY_MAX_BYTES = 1024 * 1024;
+const PARKED_PAGES = new Set(["/login", "/servers", "/history", "/likes", "/replay", "/discover", "/activity"]);
 
 interface GuildMemberProfile {
   user_id: string;
@@ -1196,11 +1200,172 @@ async function saveRecap(env: Env, value: Record<string, unknown>, user: boolean
   return json({ ok: true }, 201);
 }
 
+function validHistoryUrl(value: unknown, artwork = false): value is string {
+  if (typeof value !== "string" || value.length > 1024) return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+    const privateQueryKeys = new Set([
+      "token", "access_token", "refresh_token", "oauth_token", "client_secret", "sig", "signature",
+      "auth", "auth_key", "key", "secret", "credential", "policy", "jwt", "hdnea", "expires", "exp",
+      "download_token", "secret_token",
+    ]);
+    if ([...url.searchParams.keys()].some((key) => {
+      const lowered = key.toLowerCase();
+      return privateQueryKeys.has(lowered) || lowered.startsWith("x-amz-") || lowered.startsWith("x-goog-") || lowered.startsWith("x-ms-");
+    })) return false;
+    const host = url.hostname.toLowerCase();
+    if (artwork) return host !== "cdn.discordapp.com" && host !== "media.discordapp.net";
+    return host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be" ||
+      host === "soundcloud.com" || host.endsWith(".soundcloud.com") ||
+      host === "spotify.com" || host.endsWith(".spotify.com") || host === "spotify.link" ||
+      host === "music.apple.com" || host === "bandcamp.com" || host.endsWith(".bandcamp.com") ||
+      host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com") ||
+      host === "vimeo.com" || host.endsWith(".vimeo.com") || host === "twitch.tv" || host.endsWith(".twitch.tv") ||
+      host === "nicovideo.jp" || host.endsWith(".nicovideo.jp") || host === "nico.ms";
+  } catch {
+    return false;
+  }
+}
+
+function validSessionHistory(value: unknown): value is SessionHistoryPayload {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const payload = value as Record<string, unknown>;
+  if (Object.keys(payload).some((key) => !["schema_version", "revision", "created_at_ms", "updated_at_ms", "total_played_ms", "play_count", "dropped_count", "entries"].includes(key))) return false;
+  if (payload.schema_version !== 1 || !Number.isSafeInteger(payload.revision) || Number(payload.revision) < 1 ||
+      !Number.isSafeInteger(payload.created_at_ms) || Number(payload.created_at_ms) < 0 || Number(payload.created_at_ms) > 8_640_000_000_000_000 ||
+      !Number.isSafeInteger(payload.updated_at_ms) || Number(payload.updated_at_ms) < Number(payload.created_at_ms) || Number(payload.updated_at_ms) > 8_640_000_000_000_000 ||
+      !Number.isSafeInteger(payload.total_played_ms) || Number(payload.total_played_ms) < 0 ||
+      !Number.isSafeInteger(payload.play_count) || Number(payload.play_count) < 0 ||
+      !Number.isSafeInteger(payload.dropped_count) || Number(payload.dropped_count) < 0 ||
+      !Array.isArray(payload.entries) || payload.entries.length > 1000) return false;
+  return payload.entries.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const entry = item as Record<string, unknown>;
+    if (Object.keys(entry).some((key) => !["title", "artist", "provider_id", "page_url", "artwork_url", "duration_ms", "started_at_ms", "play_count", "played_ms"].includes(key))) return false;
+    return typeof entry.title === "string" && [...entry.title].length <= 300 &&
+      (entry.artist === null || (typeof entry.artist === "string" && [...entry.artist].length <= 200)) &&
+      typeof entry.provider_id === "string" && entry.provider_id.length > 0 && entry.provider_id.length <= 64 &&
+      (entry.page_url === null || (typeof entry.page_url === "string" && entry.page_url.length <= 16_384)) &&
+      (entry.artwork_url === null || (typeof entry.artwork_url === "string" && entry.artwork_url.length <= 16_384)) &&
+      (entry.duration_ms === null || (Number.isSafeInteger(entry.duration_ms) && Number(entry.duration_ms) >= 0)) &&
+      Number.isSafeInteger(entry.started_at_ms) && Number(entry.started_at_ms) >= 0 && Number(entry.started_at_ms) <= 8_640_000_000_000_000 &&
+      Number.isSafeInteger(entry.play_count) && Number(entry.play_count) >= 1 &&
+      Number.isSafeInteger(entry.played_ms) && Number(entry.played_ms) >= 0;
+  });
+}
+
+function sanitizeHistoryUrls(payload: SessionHistoryPayload): SessionHistoryPayload {
+  return {
+    ...payload,
+    entries: payload.entries.map((entry) => ({
+      ...entry,
+      page_url: entry.page_url && validHistoryUrl(entry.page_url) ? entry.page_url : null,
+      artwork_url: entry.artwork_url && validHistoryUrl(entry.artwork_url, true) ? entry.artwork_url : null,
+    })),
+  };
+}
+
+async function readBoundedJson(request: Request, limit: number): Promise<unknown> {
+  const reader = request.body?.getReader();
+  if (!reader) throw new HttpError(400, "invalid_body");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new HttpError(413, "body_too_large");
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid_json");
+  }
+}
+
+async function putSessionHistory(request: Request, env: Env, id: string): Promise<Response> {
+  const token = env.SESSION_HISTORY_TOKEN ?? "";
+  const supplied = request.headers.get("Authorization")?.replace(/^Bearer\s+/iu, "") ?? "";
+  if (token.length < 32 || token === env.INTERNAL_BOT_TOKEN || !constantTimeSecretEqual(supplied, token)) {
+    throw new HttpError(401, "unauthorized");
+  }
+  if (!HISTORY_ID_PATTERN.test(id)) throw new HttpError(400, "invalid_session_id");
+  if ((request.headers.get("Content-Type") ?? "").split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+    throw new HttpError(415, "unsupported_media_type");
+  }
+  const rawPayload = await readBoundedJson(request, HISTORY_MAX_BYTES);
+  if (!validSessionHistory(rawPayload)) throw new HttpError(400, "invalid_session_history");
+  const payload = sanitizeHistoryUrls(rawPayload);
+  const now = Date.now();
+  await env.DB.prepare(`INSERT INTO session_histories (id, revision, created_at_ms, updated_at_ms, payload_json)
+    VALUES (?1, ?2, ?3, ?4, ?5)
+    ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, created_at_ms=excluded.created_at_ms,
+      updated_at_ms=excluded.updated_at_ms, payload_json=excluded.payload_json
+    WHERE excluded.revision >= session_histories.revision`)
+    .bind(id, payload.revision, payload.created_at_ms, Math.max(payload.created_at_ms, Math.min(payload.updated_at_ms, now)), JSON.stringify(payload)).run();
+  return json({ ok: true });
+}
+
+async function getSessionHistory(request: Request, env: Env, id: string): Promise<Response> {
+  if (!HISTORY_ID_PATTERN.test(id)) throw new HttpError(404, "このセッション履歴は見つかりません");
+  const row = await env.DB.prepare("SELECT payload_json FROM session_histories WHERE id = ?1").bind(id).first<{ payload_json: string }>();
+  if (!row) throw new HttpError(404, "このセッション履歴は見つかりません");
+  let payload: unknown;
+  try { payload = JSON.parse(row.payload_json) as unknown; } catch { payload = null; }
+  if (!validSessionHistory(payload)) throw new HttpError(404, "このセッション履歴は見つかりません");
+  return renderSessionHistoryPage(request, sanitizeHistoryUrls(payload));
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
-    const isWorkerRoute = path === "/api" || path.startsWith("/api/") ||
+    if (path.startsWith("/s/")) {
+      const id = path.slice(3);
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response(null, { status: 405, headers: { Allow: "GET, HEAD", "Cache-Control": "private, no-store" } });
+      }
+      try {
+        return await getSessionHistory(request, env, id);
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 404) {
+          return sessionHistoryNotFound(request);
+        }
+        return errorResponse(error);
+      }
+    }
+    const historyPut = path.match(/^\/internal\/session-history\/([^/]+)$/u);
+    if (historyPut && request.method === "PUT") {
+      try {
+        return await putSessionHistory(request, env, historyPut[1]!);
+      } catch (error) {
+        return errorResponse(error);
+      }
+    }
+    const isApiOrInternal = path === "/api" || path.startsWith("/api/") ||
       path === "/internal" || path.startsWith("/internal/");
+    if (env.WEB_APP_ENABLED !== "true") {
+      if (isApiOrInternal) return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+      if (path === "/") {
+        const introUrl = new URL(request.url);
+        introUrl.pathname = "/intro/";
+        return env.ASSETS.fetch(new Request(introUrl, request));
+      }
+      if (PARKED_PAGES.has(path.replace(/\/$/u, ""))) {
+        return new Response(null, { status: 302, headers: { Location: "/", "Cache-Control": "no-store" } });
+      }
+    }
+    const isWorkerRoute = isApiOrInternal;
     if (!isWorkerRoute) return env.ASSETS.fetch(request);
 
     const origin = request.headers.get("Origin");

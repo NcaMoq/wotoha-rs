@@ -7,6 +7,7 @@ mod cancellable_http;
 mod discord;
 mod embedded_rten;
 mod hls_security;
+mod mpeg_ts;
 mod neural_resampler;
 mod niconico_hls;
 mod play_request;
@@ -15,6 +16,7 @@ mod ranged_http;
 mod reconnect;
 mod seekable_http;
 mod songbird;
+mod source_observer;
 mod stream_error;
 mod tempo_stretch;
 mod transition_dsp;
@@ -42,6 +44,7 @@ pub use beat_this_analysis::{
     track_analysis_v2_from_legacy_with_neural_rhythm,
 };
 pub use discord::{DiscordGateway, recommended_cache_settings};
+pub use reconnect::reconnect_sidecar_path;
 pub use reconnect::{reconnect_self_check_read, reconnect_self_check_write};
 pub use songbird::{SongbirdRuntime, SongbirdRuntimeError};
 pub use wotoha_core::analysis::TrackAnalysisV2;

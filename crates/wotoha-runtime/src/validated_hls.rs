@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use url::ParseError;
 
 use crate::hls_security::{filtered_headers, validate_provider_url};
+use crate::mpeg_ts::{MpegTsError, demux_mpeg_ts_audio};
 
 const HLS_MAX_RETRIES: usize = 12;
 const PLAYLIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,6 +37,7 @@ const SEGMENT_LINK_CAPACITY: usize = 512;
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_PLAYLIST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HLS_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONSECUTIVE_DEMUX_FAILURES: usize = 5;
 
 #[derive(Clone, Debug)]
 pub struct ValidatedHlsRequest {
@@ -140,6 +142,7 @@ async fn bytes_forwarder(
     stop_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    let mut demux_failures = DemuxFailureBudget::default();
     loop {
         let item = tokio::select! {
             item = segment_rx.recv() => item,
@@ -165,14 +168,16 @@ async fn bytes_forwarder(
                 )
                 .await
                 {
-                    Ok(SegmentDownload::Completed) => {}
+                    Ok(SegmentDownload::Completed) => demux_failures.reset(),
                     Ok(SegmentDownload::Stopped) => break,
                     Err(error) => {
                         tracing::warn!(
                             reason = error.reason(),
                             "validated hls segment download failed after retry"
                         );
-                        break;
+                        if demux_failures.should_stop(&error) {
+                            break;
+                        }
                     }
                 }
             }
@@ -197,6 +202,7 @@ enum SegmentDownloadFailure {
     Body(reqwest::Error),
     BodyTimeout,
     TooLarge,
+    Demux(MpegTsError),
     Writer,
 }
 
@@ -208,7 +214,7 @@ impl SegmentDownloadFailure {
             }
             Self::HttpStatus(status) => status.as_u16() == 429 || status.is_server_error(),
             Self::BodyTimeout => true,
-            Self::TooLarge | Self::Writer => false,
+            Self::TooLarge | Self::Demux(_) | Self::Writer => false,
         }
     }
 
@@ -225,7 +231,32 @@ impl SegmentDownloadFailure {
             Self::Body(_) => "body_error",
             Self::BodyTimeout => "body_timeout",
             Self::TooLarge => "segment_too_large",
+            Self::Demux(error) => error.reason(),
             Self::Writer => "audio_pipe_write_error",
+        }
+    }
+}
+
+#[derive(Default)]
+struct DemuxFailureBudget {
+    consecutive: usize,
+}
+
+impl DemuxFailureBudget {
+    fn reset(&mut self) {
+        self.consecutive = 0;
+    }
+
+    fn should_stop(&mut self, failure: &SegmentDownloadFailure) -> bool {
+        match failure {
+            SegmentDownloadFailure::Demux(
+                MpegTsError::UnsupportedAudio | MpegTsError::UnsupportedEncryption,
+            ) => true,
+            SegmentDownloadFailure::Demux(_) => {
+                self.consecutive = self.consecutive.saturating_add(1);
+                self.consecutive >= MAX_CONSECUTIVE_DEMUX_FAILURES
+            }
+            _ => true,
         }
     }
 }
@@ -332,9 +363,22 @@ async fn download_segment(
         }
     }
 
+    let demuxed_body = match demux_mpeg_ts_audio(&body) {
+        Ok(None) => body,
+        Ok(Some(audio)) if audio.is_empty() => {
+            tracing::debug!(
+                reason = "mpeg_ts_without_aac_audio",
+                "skipping empty HLS segment"
+            );
+            audio
+        }
+        Ok(Some(audio)) => audio,
+        Err(error) => return Err(SegmentDownloadFailure::Demux(error)),
+    };
+
     let write_result = loop {
         tokio::select! {
-            result = writer.write_all(&body) => break result,
+            result = writer.write_all(&demuxed_body) => break result,
             changed = stop_rx.changed() => {
                 if changed.is_err() || stop_requested(stop_rx) {
                     return Ok(SegmentDownload::Stopped);
@@ -885,12 +929,14 @@ mod tests {
     };
 
     use super::{
-        HLS_MAX_PLAYLIST_RELOAD, HLS_MIN_PLAYLIST_RELOAD, HlsWatcher, RecentSegmentLinks,
-        SEGMENT_QUEUE_CAPACITY, STREAM_BUFFER_BYTES, SegmentDownloadFailure, SegmentQueue,
-        SegmentRequest, ValidatedHlsAsyncSource, bounded_playlist_reload, bytes_forwarder,
+        DemuxFailureBudget, HLS_MAX_PLAYLIST_RELOAD, HLS_MIN_PLAYLIST_RELOAD, HlsWatcher,
+        MAX_CONSECUTIVE_DEMUX_FAILURES, RecentSegmentLinks, SEGMENT_QUEUE_CAPACITY,
+        STREAM_BUFFER_BYTES, SegmentDownloadFailure, SegmentQueue, SegmentRequest,
+        ValidatedHlsAsyncSource, bounded_playlist_reload, bytes_forwarder,
         initialization_map_request, parse_media_playlist, request_stop, resolve_child_url,
         select_master_variant, send_queue_item, sleep_or_stop,
     };
+    use crate::mpeg_ts::MpegTsError;
     use hls_m3u8::MasterPlaylist;
     use reqwest::{Client, Url, header::HeaderMap};
     use tokio::{
@@ -1022,6 +1068,41 @@ mod tests {
         assert!(!SegmentDownloadFailure::HttpStatus(reqwest::StatusCode::FORBIDDEN).retryable());
         assert!(!SegmentDownloadFailure::HttpStatus(reqwest::StatusCode::NOT_FOUND).retryable());
         assert!(!SegmentDownloadFailure::TooLarge.retryable());
+    }
+
+    #[test]
+    fn damaged_segments_are_skipped_until_five_consecutive_failures() {
+        let mut budget = DemuxFailureBudget::default();
+        let damaged = SegmentDownloadFailure::Demux(MpegTsError::InvalidSection);
+
+        for _ in 0..MAX_CONSECUTIVE_DEMUX_FAILURES - 1 {
+            assert!(!budget.should_stop(&damaged));
+        }
+        assert!(budget.should_stop(&damaged));
+    }
+
+    #[test]
+    fn successful_segment_resets_demux_failure_budget() {
+        let mut budget = DemuxFailureBudget::default();
+        let damaged = SegmentDownloadFailure::Demux(MpegTsError::CorruptPacket);
+        for _ in 0..MAX_CONSECUTIVE_DEMUX_FAILURES - 1 {
+            assert!(!budget.should_stop(&damaged));
+        }
+        budget.reset();
+        for _ in 0..MAX_CONSECUTIVE_DEMUX_FAILURES - 1 {
+            assert!(!budget.should_stop(&damaged));
+        }
+    }
+
+    #[test]
+    fn unsupported_audio_and_encryption_stop_immediately_with_clear_reasons() {
+        let mut budget = DemuxFailureBudget::default();
+        let unsupported_audio = SegmentDownloadFailure::Demux(MpegTsError::UnsupportedAudio);
+        let encrypted = SegmentDownloadFailure::Demux(MpegTsError::UnsupportedEncryption);
+        assert!(budget.should_stop(&unsupported_audio));
+        assert_eq!(unsupported_audio.reason(), "mpeg_ts_unsupported_audio");
+        assert!(budget.should_stop(&encrypted));
+        assert_eq!(encrypted.reason(), "mpeg_ts_encrypted");
     }
 
     #[test]

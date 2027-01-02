@@ -16,6 +16,16 @@ pub fn validate_provider_url(provider_id: &str, raw_url: &str) -> Result<(), Aud
     }
 }
 
+pub fn is_allowed_provider_redirect(
+    provider_id: &str,
+    origin_url: Option<&str>,
+    target_url: &str,
+) -> bool {
+    is_allowed_prepared_url(provider_id, target_url)
+        && (provider_id != "niconico"
+            || origin_url.is_some_and(|origin| same_url_origin(origin, target_url)))
+}
+
 pub fn filtered_headers(origin_url: &str, target_url: &str, headers: &HeaderMap) -> HeaderMap {
     if same_url_origin(origin_url, target_url) {
         return headers.clone();
@@ -39,7 +49,7 @@ fn allows_cross_host_header(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{filtered_headers, validate_provider_url};
+    use super::{filtered_headers, is_allowed_provider_redirect, validate_provider_url};
     use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
 
     #[test]
@@ -75,6 +85,20 @@ mod tests {
     }
 
     #[test]
+    fn niconico_cookie_is_not_sent_to_an_absolute_cross_origin_child_uri() {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static("sid=fixture"));
+
+        let filtered = filtered_headers(
+            "https://delivery.domand.nicovideo.jp/audio.m3u8",
+            "https://asset.domand.nicovideo.jp/segment.ts",
+            &headers,
+        );
+
+        assert!(!filtered.contains_key(COOKIE));
+    }
+
+    #[test]
     fn strips_sensitive_headers_when_only_the_port_changes() {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, HeaderValue::from_static("user_session=secret"));
@@ -93,6 +117,25 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("Mozilla/5.0")
         );
+    }
+
+    #[test]
+    fn niconico_redirects_cannot_change_origin() {
+        assert!(is_allowed_provider_redirect(
+            "niconico",
+            Some("https://delivery.domand.nicovideo.jp/video.m3u8"),
+            "https://delivery.domand.nicovideo.jp/redirected.m3u8",
+        ));
+        assert!(!is_allowed_provider_redirect(
+            "niconico",
+            Some("https://delivery.domand.nicovideo.jp/video.m3u8"),
+            "https://asset.domand.nicovideo.jp/video.m3u8",
+        ));
+        assert!(!is_allowed_provider_redirect(
+            "niconico",
+            Some("https://delivery.domand.nicovideo.jp/video.m3u8"),
+            "https://example.net/video.m3u8",
+        ));
     }
 
     #[test]

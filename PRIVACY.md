@@ -19,3 +19,11 @@ Each playback record can include Discord guild and requester IDs, actual and req
 The Web Worker stores account-linked Likes and other web records in the D1 database for that environment. Production and development data are separate. Discord and media providers receive requests needed for login, Bot operation, and playback.
 
 Operators control local Bot data and logs. The project currently has no user-facing opt-out or automatic retention policy for playback records. Do not include tokens, private media URLs, or personal data in public issues. For a deployment-specific data request, contact that deployment's operator.
+
+## Public session history
+
+Public session history is independently off unless the Bot has a valid Worker URL and dedicated token. The public URL setting is optional and defaults to the Worker origin. When enabled, the Bot stores a bounded `session-history.json` beside `reconnect.json`. That local file contains guild IDs, session IDs, track titles and artists, provider IDs, public page IDs/links, artwork URLs, durations, start times, play counts, and played-time totals. It is saved while sessions are active so a restored voice connection can continue them. Ended sessions are removed after a successful upload; failed ended uploads are removed after the 24-hour retry period. Telemetry can stay off.
+
+Each uploaded session contains track title, artist, provider ID, a normalized public service page link when available, safe artwork URL when available, duration, first start time, play count, and total time played while the Bot was running. Consecutive repeats are grouped. It does not contain user, requester, member, or Discord name data, signed stream URLs, or Discord CDN artwork. Guild IDs stay in the local file and are not sent to the Worker. The Worker D1 row has no guild column.
+
+The Bot displays a link button after the upload succeeds. Anyone with that URL can view the Japanese history page without signing in. Links do not expire and there is no automatic deletion. A deployment operator can delete a page by removing the matching `session_histories` D1 row; the opaque row ID is the part after `/s/` in the URL. Do not share a link if the session's track list should remain private.
