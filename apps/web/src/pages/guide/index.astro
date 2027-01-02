@@ -6,6 +6,12 @@ import invite1 from "../../assets/guide/invite-1.webp";
 import invite2 from "../../assets/guide/invite-2.webp";
 import invite3 from "../../assets/guide/invite-3.webp";
 import invite4 from "../../assets/guide/invite-4.webp";
+import mobileInvite1 from "../../assets/guide/mobile-invite-1.webp";
+import mobileInvite2 from "../../assets/guide/mobile-invite-2.webp";
+import mobileInvite3 from "../../assets/guide/mobile-invite-3.webp";
+import mobileInvite4 from "../../assets/guide/mobile-invite-4.webp";
+import mobilePanel from "../../assets/guide/mobile-panel.webp";
+import mobilePlay from "../../assets/guide/mobile-play.webp";
 import panel from "../../assets/guide/panel.webp";
 import play from "../../assets/guide/play.webp";
 import Screenshot from "../../components/Screenshot.astro";
@@ -18,6 +24,7 @@ const page = publicPages.guide;
   <style is:inline slot="head">
     h1 { text-wrap: balance; } .nb { white-space: nowrap; }
     .toc { margin-top: 28px; padding: 18px 22px; border: 1px solid var(--line); border-radius: 8px; } .toc b { display: block; margin-bottom: 4px; } .toc li + li { margin-top: 2px; }
+    li figure { margin-left: -1.7em; } li:has(figure) + li { margin-top: 24px; }
     main .invite { margin-top: 32px; }
   </style>
 
@@ -102,17 +109,29 @@ const page = publicPages.guide;
   <h3>スマホで音葉を入れる</h3>
   <ol>
     <li><a href={INVITE_URL} rel="noopener noreferrer">音葉の招待リンク</a>をタップする</li>
-    <li>「サーバーに追加」を選ぶ</li>
-    <li>音葉を入れるサーバーを選び、「続行」をタップする</li>
-    <li>権限を確かめて、「認証」をタップする</li>
+    <li>「サーバーに追加」を選ぶ
+      <Screenshot src={mobileInvite1} alt="スマホで開いた音葉の招待画面。「サーバーに追加」を選ぶ" />
+    </li>
+    <li>音葉を入れるサーバーを選び、「続行」をタップする
+      <Screenshot src={mobileInvite2} alt="スマホで音葉を追加するサーバーを選ぶ画面" />
+    </li>
+    <li>権限を確かめて、「認証」をタップする
+      <Screenshot src={mobileInvite3} alt="スマホで音葉の権限を確かめる画面" />
+    </li>
   </ol>
+  <p class="after">「成功！」と出たら、音葉を使えます。</p>
+  <Screenshot src={mobileInvite4} alt="スマホで音葉の追加が終わった画面" />
   <h3>スマホで YouTube の曲を流す</h3>
   <ol>
     <li>YouTube アプリで曲を開き、「共有」からリンクをコピーする</li>
     <li>Discord アプリで、聴きたいボイスチャンネルに入る</li>
-    <li>テキストチャンネルで <b>/play</b> と入力し、リンクを貼って送る</li>
+    <li>テキストチャンネルで <b>/play</b> と入力し、リンクを貼って送る
+      <Screenshot src={mobilePlay} alt="スマホの Discord アプリで /play に YouTube のリンクを貼ったところ" />
+    </li>
   </ol>
-  <p class="after">投稿された mp3 や動画を流すときは、メッセージを長押しして「アプリ」→「音葉で再生」を選びます。</p>
+  <p class="after">曲が流れると、スマホにも操作パネルが出ます。</p>
+  <Screenshot src={mobilePanel} alt="スマホの Discord アプリに出た音葉の操作パネル" />
+  <p>投稿された mp3 や動画を流すときは、メッセージを長押しして「アプリ」→「音葉で再生」を選びます。</p>
 
   <h2 id="stop">曲の止め方</h2>
   <p>次の曲へ進むときは、操作パネルのスキップを押します。最後の曲でスキップすると、再生が終わります。</p>
