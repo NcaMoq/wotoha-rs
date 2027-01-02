@@ -68,6 +68,7 @@ use crate::{
     niconico_hls::NiconicoHlsRequest,
     ranged_http::RangedHttpRequest,
     seekable_http::{STARTUP_BUFFER_BYTES, SeekableHttpRequest},
+    source_observer::{SourceObservation, observe_live_input},
     stream_error::HttpStreamError,
     tempo_stretch::{
         StretchTimeline, build_seeked_input_with_equalizer, build_stretched_input_with_equalizer,
@@ -108,6 +109,26 @@ const CLASSICAL_FALLBACK_RETRY_TTL: Duration = Duration::from_secs(60);
 struct CancelAnalysisOnDrop {
     cancelled: Arc<AtomicBool>,
     cancellation: CancellationToken,
+}
+
+struct DropGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> DropGuard<F> {
+    fn new(cleanup: F) -> Self {
+        Self(Some(cleanup))
+    }
+
+    fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl<F: FnOnce()> Drop for DropGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
 }
 
 struct CancelPreviewOnDrop {
@@ -489,6 +510,12 @@ impl SongbirdRuntime {
             options.seek_container_before_playback,
             startup_buffer_limit.clone(),
         )?;
+        let known_byte_len = match &request.prepared {
+            PreparedSource::Http { content_length, .. } => *content_length,
+            PreparedSource::Hls { .. } => None,
+        };
+        let (input, source_observation) =
+            observe_live_input(input, source_cancellation.clone(), known_byte_len);
         let equalizer =
             EqualizerControl::new(options.equalizer_enabled, options.equalizer_transition);
         let (input, stretch_timeline) = prepare_track_input(
@@ -499,6 +526,7 @@ impl SongbirdRuntime {
             equalizer.clone(),
         )
         .await?;
+        source_observation.finish_startup_cancellation_filter();
         let transition_events = events.clone();
         let prefetch_events = events.clone();
         let frame_slot = Arc::new(Mutex::new(None));
@@ -570,6 +598,10 @@ impl SongbirdRuntime {
             );
             call.play(track)
         };
+        let cleanup_handle = handle.clone();
+        let start_drop_guard = DropGuard::new(move || {
+            let _ = cleanup_handle.stop();
+        });
         let lifecycle = Arc::new(TrackLifecycle::default());
         let playback_events = events.clone();
         let error_events = events.clone();
@@ -583,6 +615,9 @@ impl SongbirdRuntime {
                     events,
                     lifecycle: lifecycle.clone(),
                     frame_slot: frame_slot.clone(),
+                    source_observation: source_observation.clone(),
+                    source_start: options.source_start,
+                    stretch_timeline,
                 },
             )?;
             handle.add_event(
@@ -609,12 +644,14 @@ impl SongbirdRuntime {
                     events: error_events,
                     lifecycle: lifecycle.clone(),
                     frame_slot: frame_slot.clone(),
+                    source_observation,
+                    source_start: options.source_start,
+                    stretch_timeline,
                 },
             )?;
             Ok(())
         })();
         if let Err(error) = listener_result {
-            let _ = handle.stop();
             return Err(SongbirdRuntimeError::TrackEvent(error.to_string()));
         }
         // `Track::pause()` prevents audio from being mixed, but it does not
@@ -624,7 +661,6 @@ impl SongbirdRuntime {
         // failed/underflowing source visible while the outgoing deck is still
         // active, so BeatMatched is never claimed for an unready deck.
         if let Err(error) = handle.make_playable_async().await {
-            let _ = handle.stop();
             let error = track_ready_error(error);
             return Err(if restored_start {
                 match error {
@@ -657,6 +693,7 @@ impl SongbirdRuntime {
             frame_slot,
             registry: Arc::downgrade(&self.tracks),
         });
+        start_drop_guard.disarm();
         if let Ok(mut tracks) = self.tracks.lock() {
             tracks.insert(identity, Arc::downgrade(&concrete));
         }
@@ -1786,6 +1823,19 @@ fn runtime_track_position(
     ))
 }
 
+fn track_event_position(
+    ctx: &EventContext<'_>,
+    source_start: Duration,
+    stretch_timeline: Option<&StretchTimeline>,
+) -> Option<Duration> {
+    match ctx {
+        EventContext::Track([(state, _)]) => {
+            runtime_track_position(state, source_start, stretch_timeline)
+        }
+        _ => None,
+    }
+}
+
 impl SongbirdTrackHandle {
     fn track_position_for_source(&self, source_position: Duration) -> Duration {
         self.stretch_timeline.map_or_else(
@@ -1818,26 +1868,34 @@ struct TrackEndNotifier {
     events: RuntimeEventSink,
     lifecycle: Arc<TrackLifecycle>,
     frame_slot: Arc<Mutex<Option<ArmedFrameTransition>>>,
+    source_observation: SourceObservation,
+    source_start: Duration,
+    stretch_timeline: Option<StretchTimeline>,
 }
 
 #[serenity::async_trait]
 impl VoiceEventHandler for TrackEndNotifier {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         if let Ok(mut slot) = self.frame_slot.lock() {
             *slot = None;
         }
         let reason = self.lifecycle.finish_reason()?;
+        let position = track_event_position(ctx, self.source_start, self.stretch_timeline.as_ref());
+        let source_outcome = self.source_observation.outcome();
         append_debug_log(format!(
-            "runtime: track end guild_id={} session_id={} playback_id={} reason={reason:?}",
+            "runtime: track end guild_id={} session_id={} playback_id={} reason={reason:?} position_ms={:?} source_outcome={source_outcome:?}",
             self.guild_id.get(),
             self.session_id,
-            self.playback_id.get()
+            self.playback_id.get(),
+            position.map(|position| position.as_millis())
         ));
         let _ = self.events.send(PlaybackRuntimeEvent::TrackEnded {
             guild_id: self.guild_id,
             session_id: self.session_id,
             playback_id: self.playback_id,
             reason,
+            position,
+            source_outcome,
         });
         None
     }
@@ -2135,6 +2193,9 @@ struct TrackErrorLogger {
     events: RuntimeEventSink,
     lifecycle: Arc<TrackLifecycle>,
     frame_slot: Arc<Mutex<Option<ArmedFrameTransition>>>,
+    source_observation: SourceObservation,
+    source_start: Duration,
+    stretch_timeline: Option<StretchTimeline>,
 }
 
 #[cfg(test)]
@@ -2387,6 +2448,8 @@ impl VoiceEventHandler for TrackErrorLogger {
             },
             _ => "track failed during playback".to_owned(),
         };
+        let position = track_event_position(ctx, self.source_start, self.stretch_timeline.as_ref());
+        let source_outcome = self.source_observation.outcome();
         append_debug_log(format!(
             "runtime: track error guild_id={} session_id={} playback_id={} provider={} key={} title={} message={}",
             self.guild_id.get(),
@@ -2402,6 +2465,8 @@ impl VoiceEventHandler for TrackErrorLogger {
             session_id: self.session_id,
             playback_id: self.playback_id,
             message: message.clone().into(),
+            position,
+            source_outcome,
         });
         if let EventContext::Track([(state, _)]) = ctx {
             warn!(
@@ -2436,6 +2501,7 @@ impl VoiceEventHandler for TrackErrorLogger {
 mod tests {
     use std::{
         sync::Arc,
+        sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
 
@@ -2453,10 +2519,10 @@ mod tests {
 
     use super::{
         AnalysisBackend, AnalysisCacheKey, AnalysisOutcome, CLASSICAL_FALLBACK_RETRY_TTL,
-        ClassicalFallback, MAX_ANALYSIS_DURATION, MAX_V2_SHADOW_CACHE_ENTRIES, SongbirdRuntime,
-        SongbirdRuntimeError, TrackEndReason, TrackLifecycle, analysis_outcome_to_v2,
-        analysis_source_supported, build_headers, build_input, runtime_track_position,
-        should_use_ranged_request,
+        ClassicalFallback, DropGuard, MAX_ANALYSIS_DURATION, MAX_V2_SHADOW_CACHE_ENTRIES,
+        SongbirdRuntime, SongbirdRuntimeError, TrackEndReason, TrackLifecycle,
+        analysis_outcome_to_v2, analysis_source_supported, build_headers, build_input,
+        runtime_track_position, should_use_ranged_request,
     };
     use crate::stream_error::HttpStreamError;
 
@@ -2549,6 +2615,24 @@ mod tests {
         assert!(lifecycle.mark_error());
         assert_eq!(lifecycle.finish_reason(), None);
         assert!(!lifecycle.mark_error());
+    }
+
+    #[test]
+    fn track_start_drop_guard_stops_an_unreturned_handle() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let on_drop = stopped.clone();
+        drop(DropGuard::new(move || {
+            on_drop.store(true, Ordering::Release)
+        }));
+        assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn track_start_drop_guard_can_be_disarmed_after_success() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let on_drop = stopped.clone();
+        DropGuard::new(move || on_drop.store(true, Ordering::Release)).disarm();
+        assert!(!stopped.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2827,5 +2911,149 @@ mod tests {
         ));
 
         assert!(build_input(&client, &request).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod early_end_http_tests {
+    use std::{future::Future, io::ErrorKind, sync::mpsc, thread, time::Duration};
+
+    use reqwest::header::HeaderMap;
+    use songbird::input::{
+        Input, LiveInput,
+        codecs::{get_codec_registry, get_probe},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use wotoha_contracts::TrackEndSourceOutcome;
+
+    use crate::{cancellable_http::CancellableHttpRequest, source_observer::observe_live_input};
+
+    fn run_current_thread_with_timeout(future: impl Future<Output = ()> + Send + 'static) {
+        let (completion, result) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread test runtime should build");
+            let finished = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), future)
+                    .await
+                    .is_ok()
+            });
+            let _ = completion.send(finished);
+        });
+        match result.recv_timeout(Duration::from_secs(11)) {
+            Ok(true) => {}
+            Ok(false) => panic!("truncated HTTP Songbird test exceeded ten seconds"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("truncated HTTP Songbird test blocked the current-thread runtime")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("truncated HTTP Songbird test task panicked")
+            }
+        }
+    }
+
+    fn truncated_wave() -> (Vec<u8>, u64) {
+        let data_length = 4 * 1024 * 1024_u32;
+        let delivered_data_length = 512 * 1024_usize;
+        let mut bytes = Vec::with_capacity(44 + delivered_data_length);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_length).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&44_100_u32.to_le_bytes());
+        bytes.extend_from_slice(&176_400_u32.to_le_bytes());
+        bytes.extend_from_slice(&4_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_length.to_le_bytes());
+        bytes.resize(44 + delivered_data_length, 0);
+        (bytes, u64::from(data_length) + 44)
+    }
+
+    #[test]
+    fn demuxer_read_error_at_truncated_http_end_is_observed() {
+        run_current_thread_with_timeout(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("local HTTP test server should bind");
+            let address = listener.local_addr().unwrap();
+            let (body, declared_length) = truncated_wave();
+            let delivered_length = body.len() as u64;
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("HTTP client should connect");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = socket.read(&mut chunk).await.expect("read HTTP request");
+                    assert!(
+                        count > 0,
+                        "HTTP client closed before completing its request"
+                    );
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n"
+                );
+                socket
+                    .write_all(headers.as_bytes())
+                    .await
+                    .expect("write HTTP response headers");
+                socket
+                    .write_all(&body)
+                    .await
+                    .expect("write partial WAV body");
+                socket
+                    .shutdown()
+                    .await
+                    .expect("close truncated HTTP response");
+            });
+
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("HTTP test client should build");
+            let input = CancellableHttpRequest::new_with_headers(
+                client,
+                format!("http://{address}/audio.wav"),
+                HeaderMap::new(),
+                None,
+                None,
+            )
+            .into();
+            let (input, observation) = observe_live_input(input, None, Some(declared_length));
+            let Input::Live(LiveInput::Parsed(parsed), _) = input
+                .make_playable_async(get_codec_registry(), get_probe())
+                .await
+                .expect("truncated WAV should parse before its body ends")
+            else {
+                panic!("WAV fixture should produce a parsed Songbird input");
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut parsed = parsed;
+                let mut packets = 0;
+                while parsed.format.next_packet().is_ok() {
+                    packets += 1;
+                }
+                (packets, observation.outcome())
+            })
+            .await
+            .expect("Songbird demux task should finish");
+            server.await.expect("HTTP server task should finish");
+
+            assert!(outcome.0 > 0, "the demuxer should consume part of the body");
+            assert!(
+                matches!(outcome.1, TrackEndSourceOutcome::Failed(kind) if kind != ErrorKind::Interrupted),
+                "expected terminal HTTP body error, got {:?}",
+                outcome.1
+            );
+            assert!(declared_length > delivered_length);
+        });
     }
 }

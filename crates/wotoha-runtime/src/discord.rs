@@ -33,9 +33,9 @@ use songbird::{SerenityInit, Songbird};
 use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 use wotoha_contracts::{
-    ChannelKey, GuildKey, PlaybackFailureKind, PlaybackService, UserKey, VoiceActionAccess,
-    VoiceGatewayEvent, VoiceGatewayRuntime, VoiceGatewayServerUpdate, VoiceGatewayStateUpdate,
-    VoicePeerSnapshot, VoiceUpdateDecision,
+    ChannelKey, GuildKey, PlaybackFailureKind, PlaybackNotice, PlaybackService, UserKey,
+    VoiceActionAccess, VoiceGatewayEvent, VoiceGatewayRuntime, VoiceGatewayServerUpdate,
+    VoiceGatewayStateUpdate, VoicePeerSnapshot, VoiceUpdateDecision,
 };
 use wotoha_control::{ComponentAction, ComponentOutcome, ControlService};
 use wotoha_core::{
@@ -87,6 +87,7 @@ const PLAYER_PANEL_NO_PLAYBACK_GRACE: Duration = Duration::from_millis(1_500);
 const PLAYER_PANEL_END_FOLLOWUP_INTERVAL: Duration = Duration::from_secs(1);
 const PLAYER_PANEL_END_FOLLOWUP_LIMIT: usize = 15;
 const UPDATE_NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+const PLAYBACK_NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const EPHEMERAL_SUCCESS_REPLY_DELETE_DELAY: Duration = Duration::from_secs(5);
 // One-second lookups and four concurrent probes keep ten attachment checks
 // to about three seconds of added wait.
@@ -187,6 +188,7 @@ pub struct DiscordGateway<P: PlaybackService, R: VoiceGatewayRuntime> {
     mode_nickname_locks: Arc<DashMap<GuildKey, Arc<tokio::sync::Mutex<()>>>>,
     mode_nickname_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
     player_panel_updates: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<GuildKey>>>>,
+    playback_notices: Arc<tokio::sync::Mutex<Option<broadcast::Receiver<PlaybackNotice>>>>,
     session_history: Option<Arc<SessionHistory>>,
     reconnect_store: ReconnectStore,
     avatar_emojis: AvatarEmojiManager,
@@ -436,6 +438,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
         player_panel_updates: broadcast::Receiver<GuildKey>,
         session_history: Option<Arc<SessionHistory>>,
     ) -> Self {
+        let playback_notices = control.subscribe_playback_notices();
         let reconnect_store = ReconnectStore::from_env();
         let update_notes = UpdateNotes::new(
             reconnect_store.sidecar_path("update-notices.json"),
@@ -459,6 +462,7 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
             mode_nickname_locks: Arc::default(),
             mode_nickname_updates: Arc::new(tokio::sync::Mutex::new(Some(mode_nickname_updates))),
             player_panel_updates: Arc::new(tokio::sync::Mutex::new(Some(player_panel_updates))),
+            playback_notices: Arc::new(tokio::sync::Mutex::new(playback_notices)),
             session_history,
             reconnect_store,
             avatar_emojis: AvatarEmojiManager::default(),
@@ -1437,6 +1441,63 @@ impl<P: PlaybackService, R: VoiceGatewayRuntime> DiscordGateway<P, R> {
                 }
             }
         });
+    }
+
+    async fn start_playback_notice_updates(&self, ctx: &Context) {
+        let Some(mut notices) = self.playback_notices.lock().await.take() else {
+            return;
+        };
+        let gateway = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                let notice = match notices.recv().await {
+                    Ok(notice) => notice,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "playback failure notice listener lagged");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if gateway.startup.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                gateway.send_playback_notice(&ctx, notice).await;
+            }
+        });
+    }
+
+    async fn send_playback_notice(&self, ctx: &Context, notice: PlaybackNotice) {
+        let Some(panel) = self.player_panels.get(notice.guild_id) else {
+            info!(
+                guild_id = notice.guild_id.get(),
+                "playback failure notice has no player panel"
+            );
+            return;
+        };
+        let text = playback_failure_notice_message(&notice);
+        let result = tokio::time::timeout(
+            PLAYBACK_NOTICE_SEND_TIMEOUT,
+            panel.channel_id.send_message(
+                &ctx.http,
+                CreateMessage::new()
+                    .embed(error_embed(&text))
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => warn!(
+                guild_id = notice.guild_id.get(),
+                error = %sanitize_log_message(&error.to_string()),
+                "failed to send playback failure notice"
+            ),
+            Err(_) => warn!(
+                guild_id = notice.guild_id.get(),
+                "playback failure notice send timed out"
+            ),
+        }
     }
 
     async fn start_history_panel_updates(&self, ctx: &Context) {
@@ -3325,6 +3386,7 @@ where
             .await;
         self.start_mode_nickname_updates(&ctx).await;
         self.start_player_panel_updates(&ctx).await;
+        self.start_playback_notice_updates(&ctx).await;
         self.start_history_panel_updates(&ctx).await;
         self.schedule_avatar_emoji_load(&ctx);
         self.start_avatar_emoji_cleanup_task(&ctx);
@@ -3632,6 +3694,15 @@ fn error_embed(message: &str) -> CreateEmbed {
     CreateEmbed::new()
         .description(message)
         .color(Colour::new(COLOR_ERROR))
+}
+
+fn playback_failure_notice_message(notice: &PlaybackNotice) -> String {
+    let title = escape_markdown(&display_text(&notice.title, 120));
+    if notice.next_track_follows && !notice.looping {
+        format!("「{title}」の再生が途中で止まったため、次の曲に進みます。")
+    } else {
+        format!("「{title}」の再生が途中で止まりました。")
+    }
 }
 
 fn direct_play_input_error_message(error: DirectPlayInputError) -> &'static str {
@@ -4062,14 +4133,15 @@ mod tests {
         guild_delete_is_removal, matches_file_option, matches_message_play_command,
         matches_play_option, message_play_command, message_play_summary, ordered_bounded_map,
         panel_finalization_decision, play_command, play_reply_embed, playback_failure_message,
-        queue_addition_reply, queue_lines, render_mode_nickname, reply_title,
-        should_send_version_activity, truncate_embed_text, update_notice_message, version_activity,
+        playback_failure_notice_message, queue_addition_reply, queue_lines, render_mode_nickname,
+        reply_title, should_send_version_activity, truncate_embed_text, update_notice_message,
+        version_activity,
     };
     use serenity::all::{
         ActivityType, Command, CreateAllowedMentions, CreateInteractionResponseMessage,
-        MessageFlags,
+        CreateMessage, MessageFlags,
     };
-    use wotoha_contracts::PlaybackFailureKind;
+    use wotoha_contracts::{GuildKey, PlaybackFailureKind, PlaybackNotice};
     use wotoha_control::ComponentAction;
     use wotoha_core::{
         GuildPlayerState, PreparedSource, TrackMetadata, TrackRequest,
@@ -4320,6 +4392,61 @@ mod tests {
         let title = reply_title(&track("*".repeat(140), 0));
         assert!(title.starts_with("\\*"));
         assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn playback_failure_notice_uses_panel_title_rules_and_expected_text() {
+        let notice = PlaybackNotice {
+            guild_id: GuildKey::new(1),
+            title: "*broken*\ntrack".into(),
+            next_track_follows: true,
+            looping: false,
+        };
+        assert_eq!(
+            playback_failure_notice_message(&notice),
+            "「\\*broken\\* track」の再生が途中で止まったため、次の曲に進みます。"
+        );
+        let no_next = PlaybackNotice {
+            next_track_follows: false,
+            ..notice.clone()
+        };
+        assert_eq!(
+            playback_failure_notice_message(&no_next),
+            "「\\*broken\\* track」の再生が途中で止まりました。"
+        );
+        let looping = PlaybackNotice {
+            next_track_follows: true,
+            looping: true,
+            ..notice
+        };
+        assert_eq!(
+            playback_failure_notice_message(&looping),
+            "「\\*broken\\* track」の再生が途中で止まりました。"
+        );
+    }
+
+    #[test]
+    fn playback_failure_notice_embed_is_red_and_disables_mentions() {
+        let message = playback_failure_notice_message(&PlaybackNotice {
+            guild_id: GuildKey::new(1),
+            title: "@everyone".into(),
+            next_track_follows: false,
+            looping: false,
+        });
+        let payload = serde_json::to_value(
+            CreateMessage::new()
+                .embed(super::error_embed(&message))
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .unwrap();
+        assert_eq!(payload["embeds"][0]["color"], COLOR_ERROR);
+        assert_eq!(payload["embeds"][0]["description"], message);
+        assert!(
+            payload["allowed_mentions"]["parse"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

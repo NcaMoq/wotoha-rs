@@ -21,9 +21,10 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use wotoha_contracts::{
     ChannelKey, EnqueueOutcome, FrameScheduledTransitionSupport, GuildKey, NowPlayingSnapshot,
-    PlaybackFailureKind, PlaybackId, PlaybackRestartSnapshot, PlaybackService, RuntimeEventSink,
-    RuntimeTrackHandle, TrackStartOptions, TransitionArmResult, UserKey, VoiceActionAccess,
-    VoiceGatewayEvent, VoiceGatewayRuntime, VoicePeerSnapshot, VoiceRuntime, VoiceUpdateDecision,
+    PlaybackFailureKind, PlaybackId, PlaybackNotice, PlaybackRestartSnapshot, PlaybackService,
+    RuntimeEventSink, RuntimeTrackHandle, TrackStartOptions, TransitionArmResult, UserKey,
+    VoiceActionAccess, VoiceGatewayEvent, VoiceGatewayRuntime, VoicePeerSnapshot, VoiceRuntime,
+    VoiceUpdateDecision,
 };
 use wotoha_control::ControlService;
 use wotoha_core::{
@@ -887,6 +888,12 @@ where
 
     fn notify_state_update(&self, guild_id: GuildKey) {
         self.inner.notify_state_update(guild_id);
+    }
+
+    fn subscribe_playback_notices(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PlaybackNotice>> {
+        self.inner.subscribe_playback_notices()
     }
 
     async fn preflight_source(&self, source_url: &str) -> Result<(), Self::Error> {

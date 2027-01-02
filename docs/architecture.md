@@ -70,6 +70,8 @@ D1 is never used as the live audio state authority. Telemetry and D1 synchroniza
 
 Browser WebSockets receive room state. Playback commands use the HTTP API. External seek is not exposed.
 
+Live playback observes source reads at the demuxer boundary so a read failure that Songbird reports as a normal end can be distinguished from a completed track. Seekable tracks resume from the interrupted source position within bounded retry and progress limits; if recovery is unavailable, the Bot advances and sends one red player-panel notice. A resumed section remains part of the same playback history entry.
+
 ## Telemetry and Recap path
 
 Playback telemetry is disabled by default. Set `WOTOHA_TELEMETRY_ENABLED=true` in the Bot environment to record playback and per-listener data. Valid Cloudflare bridge settings also sync telemetry; the live room bridge works independently. The development Compose file enables telemetry for its isolated Bot. See [Privacy](../PRIVACY.md) for what the Bot processes and records.

@@ -16,6 +16,7 @@ mod ranged_http;
 mod reconnect;
 mod seekable_http;
 mod songbird;
+mod source_observer;
 mod stream_error;
 mod tempo_stretch;
 mod transition_dsp;

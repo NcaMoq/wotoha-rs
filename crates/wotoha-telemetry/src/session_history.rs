@@ -709,6 +709,47 @@ impl SessionHistory {
         self.notify(guild_id);
     }
 
+    /// Rebinds one open play to a replacement runtime deck while preserving
+    /// its original start time and its single play count.
+    pub fn track_continued(
+        &self,
+        guild_id: u64,
+        voice_session_id: u64,
+        previous_playback_id: u64,
+        resumed_playback_id: u64,
+    ) {
+        if self.inner.frozen.load(Ordering::Acquire) {
+            return;
+        }
+        let voice_sessions = lock_state(&self.inner.voice_sessions);
+        let Some(session_id) = voice_sessions
+            .history_by_voice
+            .get(&(guild_id, voice_session_id))
+        else {
+            return;
+        };
+        if voice_sessions.ended.contains(&(guild_id, voice_session_id)) {
+            return;
+        }
+        let mut state = lock_state(&self.inner.state);
+        if self.inner.frozen.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return;
+        };
+        if session.ended {
+            return;
+        }
+        if let Some(open) = session
+            .open_tracks
+            .iter_mut()
+            .find(|open| open.playback_id == previous_playback_id)
+        {
+            open.playback_id = resumed_playback_id;
+        }
+    }
+
     /// Marks the current history session complete at queue idle or disconnect.
     pub fn end_session(&self, guild_id: u64, voice_session_id: u64) {
         if self.inner.frozen.load(Ordering::Acquire) {

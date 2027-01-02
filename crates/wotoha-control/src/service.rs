@@ -1,7 +1,7 @@
 use wotoha_contracts::{
     ChannelKey, EnqueueOutcome, GuildKey, NowPlayingSnapshot, PlaybackFailureKind,
-    PlaybackRestartSnapshot, PlaybackService, UserKey, VoiceActionAccess, VoicePeerSnapshot,
-    VoiceUpdateDecision,
+    PlaybackNoticeReceiver, PlaybackRestartSnapshot, PlaybackService, UserKey, VoiceActionAccess,
+    VoicePeerSnapshot, VoiceUpdateDecision,
 };
 use wotoha_core::{QueuePreview, TrackRequestId};
 
@@ -38,6 +38,10 @@ impl<P: PlaybackService> ControlService<P> {
 
     pub fn notify_state_update(&self, guild_id: GuildKey) {
         self.playback.notify_state_update(guild_id);
+    }
+
+    pub fn subscribe_playback_notices(&self) -> Option<PlaybackNoticeReceiver> {
+        self.playback.subscribe_playback_notices()
     }
 
     pub async fn preflight_source(&self, source_url: &str) -> Result<(), P::Error> {
