@@ -1,0 +1,54 @@
+---
+// Head, header and footer shared by the public text pages.
+import introFontUrl from "../assets/fonts/noto-sans-jp-intro.woff2?url";
+import SiteHeader from "../components/SiteHeader.astro";
+import landingCss from "../styles/landing.css?raw";
+const { path, title, description } = Astro.props;
+const url = `https://wotoha.ncamoq.com${path}`;
+const inviteUrl = "https://discord.com/oauth2/authorize?client_id=1238488423208063107";
+const landingStyle = landingCss.replace("__INTRO_FONT_URL__", introFontUrl);
+---
+
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#17191c" />
+    <meta name="description" content={description} />
+    <link rel="canonical" href={url} />
+    <link rel="preload" href={introFontUrl} as="font" type="font/woff2" crossorigin />
+    <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="article" />
+    <meta property="og:locale" content="ja_JP" />
+    <meta property="og:site_name" content="音葉" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={url} />
+    <meta property="og:image" content="https://wotoha.ncamoq.com/wotoha-icon-512.png" />
+    <meta name="twitter:card" content="summary" />
+    <title>{title}</title>
+    <style is:inline set:html={landingStyle}></style>
+    <style is:inline>
+      .page { width: min(100% - 48px, 720px); margin-inline: auto; padding-bottom: 64px; }
+      h1 { margin-top: 48px; font-size: clamp(30px, 5vw, 42px); font-weight: 800; line-height: 1.35; letter-spacing: -.01em; font-feature-settings: "palt"; }
+      h2 { margin: 52px 0 10px; font-size: 23px; font-weight: 700; line-height: 1.5; font-feature-settings: "palt"; }
+      main p { text-wrap: pretty; } main p + p { margin-top: 12px; }
+      ol { padding-left: 1.5em; } li { padding-left: .2em; } li + li { margin-top: 8px; } b { font-weight: 700; }
+      table { width: 100%; margin: 4px 0 18px; border-collapse: collapse; line-height: 1.6; }
+      th, td { padding: 12px 12px 12px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; } th { width: 38%; font-weight: 700; }
+      .end { margin-top: 48px; } .note { margin-top: 32px; font-size: 14px; }
+    </style>
+  </head>
+  <body>
+    <SiteHeader current={path} />
+    <div class="page">
+      <main>
+        <slot />
+        <p class="end"><a class="add" href={inviteUrl} rel="noopener noreferrer">音葉をサーバーに追加する</a></p>
+        <p class="note">音葉は個人が開発している Bot です。Discord や各配信サイトの公式サービスではありません。</p>
+      </main>
+    </div>
+  </body>
+</html>
