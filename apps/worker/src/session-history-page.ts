@@ -287,6 +287,7 @@ function renderDocument(request: Request, nonce: string, title: string, content:
   const html = '<!doctype html><html lang="ja" class="session-history-document"><head>' +
     '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<meta name="theme-color" content="#53596a"><meta name="robots" content="noindex">' +
+    '<link rel="icon" type="image/png" sizes="96x96" href="/favicon-96.png" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" />' +
     (socialMetadata ? '<meta property="og:title" content="音葉のセッション履歴"><meta property="og:description" content="音葉で再生した曲のセッション履歴です。">' : "") +
     '<title>' + escapeHtml(title) + "</title><style nonce=\"" + nonce + "\">" + PAGE_STYLES + "</style></head>" +
     '<body><main class="session-history-page"><div class="session-history-content">' + content + "</div></main>" +
